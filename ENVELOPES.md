@@ -1,7 +1,9 @@
 # Toloo Protocol 1.0 — Envelope Specification
 
 Status: Draft — Toloo Protocol 1.0
-Scope: Envelope classes, type registry, binary layouts, validation, and serialization
+Scope: Data/envelope layer: envelope classes, type registry, binary layouts,
+validation, and serialization. Wire framing, transport, and request APIs are
+separate layers with independent versions.
 
 ## 1. Conventions and terminology
 
@@ -1321,3 +1323,63 @@ Maximum total sizes: 4,096 bytes for EVENT, USER, TRUST, ROOM, and DIRECTORY;
 | `MAX_FUTURE_SKEW_MS` | `300,000` | Max author timestamp ahead of relay clock |
 | `MAX_POW_BITS` | `32` | Max `RoomRules.min_pow_bits` |
 | `DM_TAG_EPOCH_MS` | `86,400,000` | One day for rotating DM tag epoch |
+
+## 12. Layering and version independence
+
+Toloo is organized into independently versioned layers. A change in one layer
+must not require changing the wire format or stored data of another layer.
+
+| Layer | Responsibility | Independence rule |
+| --- | --- | --- |
+| **Data/envelope** (this document) | Envelope shell, global types, payload schemas, signatures, IDs, class semantics | Versioned as the data protocol; changes to existing definitions require a new protocol major; new features use new type IDs |
+| **Request/API** | Client↔relay requests: submit/fetch envelopes, sync ranges, subscriptions, report submission, capabilities | Versioned/negotiated independently; request formats are not envelopes |
+| **Transport/wire** | Noise_IKpsk2 handshake, stealth headers, UDP/TCP framing, padding, mutex streams, compression, resume/replay protection | Versioned independently; carries opaque envelope slices and API messages; never parses envelope types or payloads |
+| **File/URI serialization** | `.toloo` 4-byte record framing, `toloo://` compressed encoding, QR pagination | Versioned independently as outer serialization; carries opaque envelope bytes |
+| **Application release** | Client/server binaries and UI | Independent of all wire/data protocol versions |
+
+### 12.1 Boundary rules
+
+- Wire frames carry **opaque envelope byte slices** or API messages. A
+  transport implementation MUST NOT inspect or depend on envelope type IDs,
+  payload layouts, or class semantics.
+- The envelope layer MUST NOT depend on a specific transport (UDP, TCP,
+  WebSocket, steam relay, or future transports). Transport-specific features
+  such as compression, padding, segmentation, retransmission, and framing stay
+  below this layer.
+- Compression is a transport/serialization concern; envelopes are defined in
+  uncompressed serialized form.
+- Message batching, multiplexing, stream ordering, acknowledgements, and flow
+  control belong to the transport API/framing layer, not to envelope layouts.
+- A relay may implement both layers in one process; that does not couple their
+  wire formats or version numbers.
+- Browser deployments can bind the same data/API layers to a WebSocket
+  transport without changing envelopes or type schemas.
+
+### 12.2 Version negotiation
+
+- The transport handshake negotiates **transport version** and advertises
+  supported **data protocol version(s)** and **API capabilities**.
+- Data protocol versions describe envelope/type semantics. Type IDs remain
+  globally unique and are never reused across data protocol majors.
+- API capability flags negotiate request features (for example sync slicing,
+  compression modes, report endpoints). API changes do not change envelope
+  definitions.
+- A transport bug fix or framing upgrade increments the transport version only.
+  Existing envelopes, stored data, `.toloo` files, and `toloo://` payloads
+  remain valid and require no migration or re-signing.
+- A data schema change creates a new type ID or (for breaking core changes) a
+  new data protocol major version; it does not require a transport rewrite.
+- A file/URI serialization change increments the outer file/URI format version
+  only; the envelopes inside remain unchanged.
+
+### 12.3 Failure-domain examples
+
+| Change | Required version bump | No change needed |
+| --- | --- | --- |
+| Fix UDP packet padding/replay window | Transport version | Envelopes, signatures, stored data, URIs |
+| Replace TCP multiplexing with another stream transport | Transport version (+ API negotiation if needed) | Data/envelope protocol, type IDs |
+| Add a new EVENT payload type | New global type ID | Transport version, envelope shell |
+| Change `Message` payload layout | New type ID or data protocol major | Transport version |
+| Change `toloo://` compression envelope | File/URI format version | Envelopes, transport, stored data |
+| Add a new sync request field | API version/capability flag | Data/envelope protocol |
+| Change noise handshake or stealth framing | Transport version | Stored envelopes, type registry |
