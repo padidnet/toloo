@@ -1,0 +1,93 @@
+name: Update Arch package
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Toloo release tag to package
+        required: true
+        type: string
+    secrets:
+      PACKAGES_ARCHLINUX_DEPLOY_KEY:
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Toloo release tag to package
+        required: true
+        default: v0.1.0
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    name: Update PKGBUILD in packages-archlinux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+
+    steps:
+      - name: Validate release tag
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+(\.[0-9]+)+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "error: invalid release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
+
+      - name: Checkout packages-archlinux with deploy key
+        env:
+          PACKAGES_ARCHLINUX_DEPLOY_KEY: ${{ secrets.PACKAGES_ARCHLINUX_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PACKAGES_ARCHLINUX_DEPLOY_KEY:-}" ]; then
+            echo "error: PACKAGES_ARCHLINUX_DEPLOY_KEY secret is missing" >&2
+            exit 1
+          fi
+
+          install -d -m 700 "$HOME/.ssh"
+          key_path="$HOME/.ssh/packages_archlinux"
+          printf '%s\n' "$PACKAGES_ARCHLINUX_DEPLOY_KEY" > "$key_path"
+          chmod 600 "$key_path"
+          ssh-keyscan github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null
+
+          export GIT_SSH_COMMAND="ssh -i $key_path -o IdentitiesOnly=yes"
+          git clone --branch main git@github.com:padidnet/packages-archlinux.git packages-archlinux
+
+          cd packages-archlinux
+          git config user.name padidadmin
+          git config user.email 362358943+padidadmin@users.noreply.github.com
+          git config gpg.format ssh
+          git config user.signingkey "$key_path"
+          git config commit.gpgsign true
+
+      - name: Update toloo-bin PKGBUILD
+        run: |
+          set -euo pipefail
+          bash packages-archlinux/scripts/update-toloo.sh "$RELEASE_TAG"
+
+      - name: Commit and push PKGBUILD update
+        run: |
+          set -euo pipefail
+          cd packages-archlinux
+          if git diff --quiet -- packages/toloo-bin/PKGBUILD; then
+            echo "PKGBUILD already matches $RELEASE_TAG; nothing to push."
+            exit 0
+          fi
+
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/packages_archlinux -o IdentitiesOnly=yes"
+          git add packages/toloo-bin/PKGBUILD
+          git commit -m "Update toloo-bin to ${RELEASE_TAG}"
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then
+              echo "Pushed toloo-bin update for $RELEASE_TAG."
+              exit 0
+            fi
+            echo "Push failed (attempt $attempt); rebasing on latest main..." >&2
+            git pull --rebase origin main
+          done
+          echo "error: failed to push package update" >&2
+          exit 1

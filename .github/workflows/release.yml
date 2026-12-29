@@ -109,3 +109,11 @@ jobs:
           files: dist/toloo-${{ github.ref_name }}-*
           generate_release_notes: true
           fail_on_unmatched_files: true
+
+  sync-arch-package:
+    name: Update Arch package
+    needs: publish
+    uses: ./.github/workflows/update-arch-package.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets: inherit
