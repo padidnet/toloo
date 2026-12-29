@@ -11,6 +11,9 @@ This first milestone is a standalone desktop client backed by a deterministic in
 - **RTL and bidi coverage.** Persian, Arabic, Urdu, and Hebrew rooms include right-to-left messages plus deliberate LTR+RTL mixed messages. Mixed rooms combine scripts as well.
 - **Emoji coverage.** Every room contains at least one single-emoji message and at least one inline-emoji message.
 - **Local sending.** Type in the composer and press `Enter` (or click **Send**) to append a message to the active room. The room preview, timestamp, and message list update immediately. Empty messages are ignored.
+- **Selectable message text.** Message bodies use native GPUI text selection, so dragging selects partial text inside a message (or across visible messages) and copies it with the platform copy shortcut.
+- **Message multi-selection.** Click messages to toggle selection, Shift-click to select a contiguous range, or hover a row to reveal its checkbox. Selected messages show a highlighted row/bubble and a selection toolbar with **Cancel**, **Copy**, and **Delete** actions.
+- **Message actions and shortcuts.** Right-click any message for a context menu with copy, select/deselect, and bulk-selection actions. `Escape` clears selection, `Delete`/`Backspace` deletes selected messages, and the platform copy shortcut copies selected messages.
 - **Virtualized lists everywhere.** The 150-room sidebar is a fixed-height `uniform_list`. The message history uses GPUI's variable-height `list` with bottom alignment and `FollowMode::Tail`, so only visible messages are rendered and new messages keep the view pinned to the bottom.
 - **Precomputed summaries.** Room titles, previews, timestamps, avatars, membership counts, direction flags, language badges, header/row metadata, and sender initials are stored once instead of being recalculated on every frame.
 - **Lightweight typing path.** Typing only updates the composer `InputState`; the chat view subscribes to `InputEvent::PressEnter` so keystrokes do not re-render the room list or message history.
@@ -53,7 +56,8 @@ The test suite covers:
 
 - Unicode direction detection, emoji detection, and mixed-script detection.
 - Corpus invariants: room count, language count, per-room message count, unique IDs, single-emoji messages, inline emoji, RTL+LTR coverage, mixed-language room coverage, precomputed display fields, and deterministic generation.
-- Room selection, unread clearing, local sending, whitespace-only rejection, preview updates, RTL outgoing messages, and room isolation.
+- Room selection, unread clearing, local sending, whitespace-only rejection, preview updates, RTL outgoing messages, room isolation, and message deletion preview/time updates.
+- Message text selection and copy, multi-select click/hover/checkbox/shift-range behavior, selection toolbar copy/delete, keyboard shortcuts, and the message context menu.
 - Headless GPUI interaction tests for switching rooms, typing, pressing Enter to send, clicking Send, Shift+Enter/empty-message behavior, and clearing the composer.
 - IME composition tests: marked Japanese preedit stays in the composer without sending; committed text sends only on Enter.
 - List virtualization assertions: only visible room and message rows register in the frame, and the message viewport occupies the space between header and composer.
@@ -71,8 +75,8 @@ The crate stays deliberately small and flat:
 | `src/theme.rs` | Dark palette and avatar tones. |
 | `src/bidi.rs` | Unicode first-strong direction helpers and emoji detection. |
 | `src/data.rs` | Language packs, deterministic mock generator, message and room types. |
-| `src/store.rs` | `ChatStore`: room selection, local sends, summary updates. |
-| `src/ui.rs` | `ChatView`: sidebar, header, virtualized message list, composer. |
+| `src/store.rs` | `ChatStore`: room selection, local sends, message deletion, summary updates. |
+| `src/ui.rs` | `ChatView`: sidebar, header/selection toolbar, virtualized message list, message selection/actions, composer. |
 | `tests/chat_view.rs` | Headless GPUI UI interaction, IME, virtualization, and scroll tests. |
 | `tests/performance.rs` | Headless frame-budget benchmarks for scroll, room switch, and send. |
 
