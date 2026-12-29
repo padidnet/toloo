@@ -10,7 +10,8 @@ pub use noise::{
     read_response_packet, write_data_packet, write_init_packet, write_response_packet,
 };
 pub use stealth::{
-    FRAME_HEADER_LEN, FrameHeader, MAGIC_DATA, MAGIC_HANDSHAKE_INIT, MAGIC_HANDSHAKE_RESPONSE,
-    MAGIC_RESUME, MimicTemplate, RelayConfig, RelayUri, ReplayFilter, ResumeBody, StealthConfig,
-    StealthError, SyncSlice, decode_b64url, encode_b64url,
+    FRAME_HEADER_LEN, FRAME_TYPE_DATA, FRAME_TYPE_RESUME, FRAME_TYPE_SYNC_SLICE, FrameHeader,
+    MAGIC_DATA, MAGIC_HANDSHAKE_INIT, MAGIC_HANDSHAKE_RESPONSE, MAGIC_RESUME, MimicTemplate,
+    RESUME_BODY_LEN, RESUME_PACKET_LEN, RelayConfig, RelayUri, ReplayFilter, ResumeBody,
+    SYNC_SLICE_LEN, StealthConfig, StealthError, SyncSlice, decode_b64url, encode_b64url,
 };
