@@ -25,6 +25,19 @@ Requirements: a recent stable Rust toolchain and the GPUI native dependencies fo
 cargo run --release
 ```
 
+## Install on Arch Linux
+
+Toloo is distributed as the signed `toloo-bin` package from the [Paddi.net Arch Linux repository](https://github.com/padidnet/packages-archlinux):
+
+```bash
+curl -fsSL https://padidnet.github.io/packages-archlinux/padidnet.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key AD498A4ABC52213509261D7B92BEAFCA822B21ED
+curl -fsSL https://padidnet.github.io/packages-archlinux/add-repo.sh | sudo bash
+sudo pacman -Syu toloo-bin
+```
+
+The repository setup script is idempotent and skips adding `[padidnet]` to `/etc/pacman.conf` when an active section is already configured.
+
 ## Test
 
 All checks run through GitHub Actions; see `.github/workflows/ci.yml`. The `quality` job runs the formatting, lint, and test gates; the `performance` job runs the release-profile frame-budget gate and uploads a `perf-report` artifact.
