@@ -159,7 +159,7 @@ fn scrolling_and_room_switches_stay_within_frame_budget(cx: &mut TestAppContext)
     let (scroll_budget, switch_budget, send_budget) = if debug {
         (400.0, 2_000.0, 2_000.0)
     } else {
-        (16.7, 50.0, 50.0)
+        (4.0, 10.0, 10.0)
     };
 
     assert!(

@@ -12,9 +12,10 @@ This first milestone is a standalone desktop client backed by a deterministic in
 - **Emoji coverage.** Every room contains at least one single-emoji message and at least one inline-emoji message.
 - **Local sending.** Type in the composer and press `Enter` (or click **Send**) to append a message to the active room. The room preview, timestamp, and message list update immediately. Empty messages are ignored.
 - **Virtualized lists everywhere.** The 150-room sidebar is a fixed-height `uniform_list`. The message history uses GPUI's variable-height `list` with bottom alignment and `FollowMode::Tail`, so only visible messages are rendered and new messages keep the view pinned to the bottom.
-- **Precomputed summaries.** Room titles, previews, timestamps, avatars, membership counts, and direction flags are stored once instead of being recalculated on every frame.
+- **Precomputed summaries.** Room titles, previews, timestamps, avatars, membership counts, direction flags, language badges, header/row metadata, and sender initials are stored once instead of being recalculated on every frame.
 - **Lightweight typing path.** Typing only updates the composer `InputState`; the chat view subscribes to `InputEvent::PressEnter` so keystrokes do not re-render the room list or message history.
 - **RTL-aware bubbles.** First-strong-character detection decides message direction; RTL bodies are right-aligned inside bubbles and shaped by GPUI's text system.
+- **IME-safe composition.** Composer composition text is handled by `InputState`; preedit remains local to the composer and only a committed message on `Enter` or **Send** appends to the room.
 
 ## Run
 
@@ -26,20 +27,25 @@ cargo run --release
 
 ## Test
 
-All checks run through GitHub Actions; see `.github/workflows/ci.yml`.
+All checks run through GitHub Actions; see `.github/workflows/ci.yml`. The `quality` job runs the formatting, lint, and test gates; the `performance` job runs the release-profile frame-budget gate and uploads a `perf-report` artifact.
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo test --release --locked --test performance -- --nocapture
 ```
 
 The test suite covers:
 
 - Unicode direction detection, emoji detection, and mixed-script detection.
-- Corpus invariants: room count, language count, per-room message count, unique IDs, single-emoji messages, inline emoji, RTL+LTR coverage, mixed-language room coverage, and deterministic generation.
+- Corpus invariants: room count, language count, per-room message count, unique IDs, single-emoji messages, inline emoji, RTL+LTR coverage, mixed-language room coverage, precomputed display fields, and deterministic generation.
 - Room selection, unread clearing, local sending, whitespace-only rejection, preview updates, RTL outgoing messages, and room isolation.
-- Headless GPUI interaction tests for switching rooms, typing, pressing Enter to send, and clearing the composer.
+- Headless GPUI interaction tests for switching rooms, typing, pressing Enter to send, clicking Send, Shift+Enter/empty-message behavior, and clearing the composer.
+- IME composition tests: marked Japanese preedit stays in the composer without sending; committed text sends only on Enter.
+- List virtualization assertions: only visible room and message rows register in the frame, and the message viewport occupies the space between header and composer.
+- Scroll/follow behavior: scrolling up pauses tail follow, scrolling back to the bottom resumes it, and switching rooms resets the message list to the new room's tail.
+- Release-profile performance gate in `tests/performance.rs`.
 
 ## Layout
 
@@ -54,7 +60,8 @@ The crate stays deliberately small and flat:
 | `src/data.rs` | Language packs, deterministic mock generator, message and room types. |
 | `src/store.rs` | `ChatStore`: room selection, local sends, summary updates. |
 | `src/ui.rs` | `ChatView`: sidebar, header, virtualized message list, composer. |
-| `tests/chat_view.rs` | Headless GPUI UI interaction tests. |
+| `tests/chat_view.rs` | Headless GPUI UI interaction, IME, virtualization, and scroll tests. |
+| `tests/performance.rs` | Headless frame-budget benchmarks for scroll, room switch, and send. |
 
 ## Design notes
 
@@ -63,6 +70,31 @@ The crate stays deliberately small and flat:
 - **Variable-height message rows:** bubbles wrap naturally, and `ListState` measures only the visible range plus a small overdraw.
 - **Incremental updates:** sending a message splices exactly one item into `ListState` (`splice(old..old, 1)`) and re-engages tail following instead of resetting the entire list. Switching rooms resets the list with a uniform height hint and tail-follows the newest message.
 - **Stable mock data:** generation uses a small SplitMix64 PRNG with fixed seeds, so rooms, messages, emoji placement, and timestamps are identical on every run.
+
+## Performance evidence
+
+The release-performance job builds with the optimized release profile and runs headless GPUI tests that measure complete render/layout/text-shaping frames without a GPU rasterizer. On the GitHub Actions Ubuntu 24.04 runner (2026-12-29, run `52500976535`):
+
+| Measurement | Result |
+| --- | --- |
+| Registered room rows / message rows per frame | 9 / 8 out of 150 rooms and up to 40 messages |
+| Message scroll frame, average (240 samples) | 0.500 ms |
+| Message scroll frame, p95 / max | 0.519 ms / 0.571 ms |
+| Room switch including pointer dispatch and full frames, average (40 samples) | 2.523 ms |
+| Local message send end-to-end including composer clear and frame, average (30 samples) | 2.071 ms |
+
+Release gates in `tests/performance.rs` fail if average scroll frames exceed 4 ms (p95 over 8 ms), or if average room switches or sends exceed 10 ms. These numbers cover CPU-side GPUI rendering, layout, shaping, and state updates in a headless harness; they do not measure GPU presentation or real-device frame pacing. Physical desktop/mobile devices must still be checked before making hardware-specific FPS claims. The report is uploaded as the `perf-report` artifact for every CI run.
+
+## Release
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`. The matrix builds and packages release binaries for Linux x86_64, macOS arm64, and Windows x86_64, uploads each archive as a workflow artifact, and then a single `publish` job downloads all assets and creates one GitHub release with generated release notes:
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+Expected assets: `toloo-v0.1.0-linux-x86_64.tar.gz`, `toloo-v0.1.0-macos-arm64.tar.gz`, and `toloo-v0.1.0-windows-x86_64.zip`.
 
 ## Roadmap
 
