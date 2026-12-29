@@ -280,6 +280,8 @@ impl ChatView {
         div()
             .id("message-list")
             .test_support()
+            .flex()
+            .flex_col()
             .flex_1()
             .min_h_0()
             .w_full()

@@ -208,7 +208,13 @@ fn long_lists_only_render_their_visible_window(cx: &mut TestAppContext) {
             "visible message rows: {messages}"
         );
         assert!(window.try_find(("room-row", 120usize)).is_none());
-        assert!(window.find("message-list").visible());
+        let message_list = window.find("message-list");
+        assert!(message_list.visible());
+        assert!(
+            message_list.bounds().size.height > px(400.),
+            "message viewport should fill the area between header and composer, got {:?}",
+            message_list.bounds()
+        );
     })
     .unwrap();
 
