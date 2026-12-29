@@ -278,11 +278,8 @@ mod tests {
         let init2 = write_init_packet(&relay.stealth, &mut client2, 99).unwrap();
         let mut mismatch = build_responder(&relay.private_key, &wrong_psk).unwrap();
         read_init_packet(&relay.stealth, &mut mismatch, &init2).unwrap();
-        match write_response_packet(&relay.stealth, &mut mismatch, 1) {
-            Ok(bad_response) => {
-                assert!(read_response_packet(&relay.stealth, &mut client2, &bad_response).is_err());
-            }
-            Err(_) => {}
+        if let Ok(bad_response) = write_response_packet(&relay.stealth, &mut mismatch, 1) {
+            assert!(read_response_packet(&relay.stealth, &mut client2, &bad_response).is_err());
         }
         assert_eq!(client_public.len(), 32);
     }

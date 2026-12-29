@@ -31,13 +31,33 @@ pub use envelope::{
 pub const ZSTD_DICTIONARY_SIZE: usize = 4096;
 pub static ZSTD_DICTIONARY: &[u8; ZSTD_DICTIONARY_SIZE] = include_bytes!("zstd_dict.bin");
 
+/// Compress bytes with the compiled-in 4 KiB zstd dictionary.
+pub fn compress_with_dictionary(input: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut compressor = zstd::bulk::Compressor::with_dictionary(3, ZSTD_DICTIONARY)?;
+    compressor.compress(input)
+}
+
+/// Decompress bytes produced with [`compress_with_dictionary`].
+pub fn decompress_with_dictionary(
+    input: &[u8],
+    max_plaintext_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut decompressor = zstd::bulk::Decompressor::with_dictionary(ZSTD_DICTIONARY)?;
+    decompressor.decompress(input, max_plaintext_bytes)
+}
+
 #[cfg(test)]
 mod dictionary_tests {
     use super::*;
 
     #[test]
-    fn static_zstd_dictionary_is_4k() {
+    fn static_zstd_dictionary_is_4k_and_roundtrips() {
         assert_eq!(ZSTD_DICTIONARY.len(), ZSTD_DICTIONARY_SIZE);
         assert_eq!(ZSTD_DICTIONARY_SIZE, 4096);
+        let plaintext = b"hello world hello world toloo relay message delivered";
+        let compressed = compress_with_dictionary(plaintext).unwrap();
+        assert!(compressed.len() < plaintext.len());
+        let decompressed = decompress_with_dictionary(&compressed, 1024).unwrap();
+        assert_eq!(decompressed, plaintext);
     }
 }
