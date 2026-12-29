@@ -14,9 +14,8 @@ use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Entity, FollowMode, FontWeight, Hsla,
-    KeyDownEvent, ListAlignment, ListState, Render, SharedString, Subscription,
-    TestSupportExt as _, TextAlign, TextStyleRefinement, WeakEntity, Window, div, list, px,
-    relative, uniform_list,
+    ListAlignment, ListState, Modifiers, Render, SharedString, Subscription, TestSupportExt as _,
+    TextAlign, TextStyleRefinement, WeakEntity, Window, div, list, px, relative, uniform_list,
 };
 
 use crate::store::ChatStore;
@@ -76,6 +75,20 @@ impl ChatView {
             crate::data::LANGUAGE_COUNT
         ));
 
+        let weak = cx.weak_entity();
+        let key_interceptor = cx.intercept_keystrokes(move |event, _window, cx| {
+            let key = event.keystroke.key.as_str();
+            let modifiers = event.keystroke.modifiers;
+            let handled = weak
+                .update(cx, |this, cx| {
+                    this.handle_selection_key(key, &modifiers, cx)
+                })
+                .unwrap_or(false);
+            if handled {
+                cx.stop_propagation();
+            }
+        });
+
         Self {
             store,
             input,
@@ -83,7 +96,7 @@ impl ChatView {
             sidebar_summary,
             selected_messages: BTreeSet::new(),
             selection_anchor: None,
-            _subscriptions: vec![subscription],
+            _subscriptions: vec![subscription, key_interceptor],
         }
     }
 
@@ -212,28 +225,26 @@ impl ChatView {
         cx.notify();
     }
 
-    fn handle_key_down(
+    fn handle_selection_key(
         &mut self,
-        event: &KeyDownEvent,
-        _window: &mut Window,
+        key: &str,
+        modifiers: &Modifiers,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.selected_messages.is_empty() {
-            return;
+            return false;
         }
-        let key = event.keystroke.key.as_str();
-        let modifiers = &event.keystroke.modifiers;
         if key == "escape" {
             self.clear_selection(cx);
-            cx.stop_propagation();
-        } else if key == "delete" || key == "backspace" {
-            if !modifiers.modified() {
-                self.delete_selected(cx);
-                cx.stop_propagation();
-            }
+            true
+        } else if (key == "delete" || key == "backspace") && !modifiers.modified() {
+            self.delete_selected(cx);
+            true
         } else if modifiers.secondary(cx) && key.eq_ignore_ascii_case("c") {
             self.copy_selected(cx);
-            cx.stop_propagation();
+            true
+        } else {
+            false
         }
     }
 
@@ -574,7 +585,6 @@ impl Render for ChatView {
             .h_full()
             .bg(theme::canvas())
             .text_color(theme::text_primary())
-            .capture_key_down(cx.listener(Self::handle_key_down))
             .child(TextSelectionLayer)
             .child(self.render_sidebar(cx))
             .child(self.render_main(cx))
