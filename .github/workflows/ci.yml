@@ -65,6 +65,39 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  server:
+    name: Server-only protocol tests and binary
+    needs: quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: server-only
+
+      - name: Clippy server-only build
+        run: cargo clippy --locked --no-default-features --features server --bin toloo-server -- -D warnings
+
+      - name: Test protocol core without client feature
+        run: cargo test --locked --no-default-features --features server --lib
+
+      - name: Build release server binary
+        run: cargo build --release --locked --no-default-features --features server --bin toloo-server
+
+      - name: Smoke test server help and version
+        run: |
+          ./target/release/toloo-server --help | grep -q 'Usage: toloo-server'
+          ./target/release/toloo-server --version | grep -q 'toloo-server '
+
   performance:
     name: Release performance gate
     needs: quality
