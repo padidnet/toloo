@@ -219,7 +219,7 @@ pub fn parse_envelope(bytes: &[u8]) -> Result<Envelope<'_>, EnvelopeError> {
     let (header_bytes, payload) = bytes.split_at(HEADER_LEN);
     let header =
         EnvelopeHeader::ref_from_bytes(header_bytes).map_err(|_| EnvelopeError::InvalidHeader)?;
-    let payload_len = header.payload_len() as usize;
+    let payload_len = header.payload_len();
     if payload_len > MAX_PAYLOAD_BYTES {
         return Err(EnvelopeError::PayloadTooLarge);
     }

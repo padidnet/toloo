@@ -4,6 +4,8 @@
 //! corpus, tracks the active room, and appends locally sent messages. The view
 //! layer decides when a change needs a re-render.
 
+#![allow(clippy::result_large_err)]
+
 use std::collections::BTreeSet;
 use std::path::Path;
 
