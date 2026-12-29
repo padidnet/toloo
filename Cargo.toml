@@ -11,7 +11,7 @@ publish = false
 [features]
 default = ["client"]
 client = ["dep:gpui-kit", "dep:redb"]
-server = ["dep:ratatui", "dep:crossterm", "dep:memmap2"]
+server = ["dep:ratatui", "dep:crossterm", "dep:memmap2", "dep:libc"]
 
 # End-user GPUI desktop/mobile app (built by default via `cargo build --release`)
 [[bin]]
@@ -34,6 +34,7 @@ chacha20poly1305 = "0.10"
 snow = "0.9"
 zerocopy = { version = "0.8", features = ["derive"] }
 zstd = "0.13"
+getrandom = "0.2"
 
 # Client-only dependencies
 gpui-kit = { version = "1.2.0", optional = true }
@@ -43,6 +44,7 @@ redb = { version = "2", optional = true }
 ratatui = { version = "0.29", optional = true }
 crossterm = { version = "0.28", optional = true }
 memmap2 = { version = "0.9", optional = true }
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 gpui-kit = { version = "1.2.0", features = ["test-support"] }

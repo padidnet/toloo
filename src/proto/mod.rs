@@ -26,3 +26,18 @@ pub use envelope::{
     parse_envelope, pow_leading_zero_bits, sign_depth1, sign_depth2, sign_depth3,
     verify_depth1_batch,
 };
+
+/// Pre-shared 4 KiB static zstd dictionary compiled into the protocol crate.
+pub const ZSTD_DICTIONARY_SIZE: usize = 4096;
+pub static ZSTD_DICTIONARY: &[u8; ZSTD_DICTIONARY_SIZE] = include_bytes!("zstd_dict.bin");
+
+#[cfg(test)]
+mod dictionary_tests {
+    use super::*;
+
+    #[test]
+    fn static_zstd_dictionary_is_4k() {
+        assert_eq!(ZSTD_DICTIONARY.len(), ZSTD_DICTIONARY_SIZE);
+        assert_eq!(ZSTD_DICTIONARY_SIZE, 4096);
+    }
+}

@@ -4,20 +4,88 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create or update (for example v0.2.2)"
+        required: true
+        type: string
+      linux:
+        description: "Build/publish Linux client (and update Arch package)"
+        required: false
+        default: true
+        type: boolean
+      macos:
+        description: "Build/publish macOS x86_64 client"
+        required: false
+        default: true
+        type: boolean
+      windows:
+        description: "Build/publish Windows x86_64 client"
+        required: false
+        default: true
+        type: boolean
+      server:
+        description: "Build/publish static musl toloo-server"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    name: Prepare release tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+
+    steps:
+      - name: Resolve release tag
+        id: meta
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="${{ inputs.tag }}"
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+(\.[0-9]+)+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "error: invalid release tag: $tag" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Create tag if missing
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/$GH_REPO/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG already exists; reusing it."
+          else
+            gh api -X POST "repos/$GH_REPO/git/refs" \
+              -f ref="refs/tags/$TAG" \
+              -f sha="$GITHUB_SHA" >/dev/null
+            echo "Created tag $TAG at $GITHUB_SHA."
+          fi
+
   build-linux:
     name: Build linux-x86_64
+    needs: prepare
+    if: ${{ github.event_name == 'push' || inputs.linux }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
 
@@ -51,23 +119,26 @@ jobs:
         run: cargo build --release --locked
 
       - name: Package
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p dist
           cp target/release/toloo dist/toloo
-          tar -czf "toloo-${{ github.ref_name }}-linux-x86_64.tar.gz" -C dist toloo
+          tar -czf "toloo-${TAG}-linux-x86_64.tar.gz" -C dist toloo
 
       - name: Upload packaged artifact
         uses: actions/upload-artifact@v4
         with:
           name: toloo-linux-x86_64
-          path: toloo-${{ github.ref_name }}-linux-x86_64.tar.gz
+          path: toloo-${{ needs.prepare.outputs.tag }}-linux-x86_64.tar.gz
           if-no-files-found: error
           retention-days: 7
 
   publish-linux:
     name: Publish Linux release
-    needs: build-linux
+    needs: [prepare, build-linux]
+    if: ${{ needs.build-linux.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
 
@@ -82,7 +153,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
           ls -l dist
@@ -90,11 +161,28 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$asset" --clobber
           else
-            gh release create "$TAG" "$asset" --verify-tag --title "$TAG" --generate-notes
+            if ! gh release create "$TAG" "$asset" --verify-tag --title "$TAG" --generate-notes; then
+              if gh release view "$TAG" >/dev/null 2>&1; then
+                gh release upload "$TAG" "$asset" --clobber
+              else
+                exit 1
+              fi
+            fi
           fi
+
+  sync-arch-package:
+    name: Update Arch package
+    needs: [prepare, publish-linux]
+    if: ${{ needs.publish-linux.result == 'success' }}
+    uses: ./.github/workflows/update-arch-package.yml
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+    secrets: inherit
 
   build-server:
     name: Build linux-x86_64-musl server
+    needs: prepare
+    if: ${{ github.event_name == 'push' || inputs.server }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
 
@@ -125,24 +213,27 @@ jobs:
         run: cargo build --release --locked --no-default-features --features server --target x86_64-unknown-linux-musl --bin toloo-server
 
       - name: Package server binary
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p dist
           cp target/x86_64-unknown-linux-musl/release/toloo-server dist/toloo-server
           file dist/toloo-server | grep -Eq 'statically linked|static-pie linked'
-          tar -czf "toloo-server-${{ github.ref_name }}-linux-x86_64-musl.tar.gz" -C dist toloo-server
+          tar -czf "toloo-server-${TAG}-linux-x86_64-musl.tar.gz" -C dist toloo-server
 
       - name: Upload packaged server artifact
         uses: actions/upload-artifact@v4
         with:
           name: toloo-server-linux-x86_64-musl
-          path: toloo-server-${{ github.ref_name }}-linux-x86_64-musl.tar.gz
+          path: toloo-server-${{ needs.prepare.outputs.tag }}-linux-x86_64-musl.tar.gz
           if-no-files-found: error
           retention-days: 7
 
   publish-server:
     name: Publish static server release
-    needs: [publish-linux, build-server]
+    needs: [prepare, build-server]
+    if: ${{ needs.build-server.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
 
@@ -157,34 +248,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
           ls -l dist
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            if ! gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes; then
+              gh release view "$TAG" >/dev/null 2>&1
+            fi
+          fi
           gh release upload "$TAG" "dist/toloo-server-${TAG}-linux-x86_64-musl.tar.gz" --clobber
 
-  sync-arch-package:
-    name: Update Arch package
-    needs: publish-linux
-    uses: ./.github/workflows/update-arch-package.yml
-    with:
-      tag: ${{ github.ref_name }}
-    secrets: inherit
-
-  build-extras:
-    name: Build ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
+  build-macos:
+    name: Build macos-x86_64
+    needs: prepare
+    if: ${{ github.event_name == 'push' || inputs.macos }}
+    runs-on: macos-15-intel
     timeout-minutes: 60
     continue-on-error: true
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15-intel
-            name: macos-x86_64
-          - os: windows-latest
-            name: windows-x86_64
 
     steps:
       - uses: actions/checkout@v4
@@ -195,75 +276,121 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.name }}
+          key: release-macos-x86_64
 
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Package (Unix)
-        if: runner.os != 'Windows'
-        shell: bash
+      - name: Package
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p dist
           cp target/release/toloo dist/toloo
-          tar -czf "toloo-${{ github.ref_name }}-${{ matrix.name }}.tar.gz" -C dist toloo
-
-      - name: Package (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target\release\toloo.exe dist\toloo.exe
-          Compress-Archive -Path dist\toloo.exe -DestinationPath "toloo-${{ github.ref_name }}-${{ matrix.name }}.zip" -Force
+          tar -czf "toloo-${TAG}-macos-x86_64.tar.gz" -C dist toloo
 
       - name: Upload packaged artifact
         uses: actions/upload-artifact@v4
         with:
-          name: toloo-${{ matrix.name }}
-          path: toloo-${{ github.ref_name }}-${{ matrix.name }}.*
+          name: toloo-macos-x86_64
+          path: toloo-${{ needs.prepare.outputs.tag }}-macos-x86_64.tar.gz
           if-no-files-found: error
           retention-days: 7
 
-  publish-extras:
-    name: Publish macOS and Windows releases
-    needs: [publish-linux, build-extras]
-    if: ${{ always() && needs.publish-linux.result == 'success' }}
+  publish-macos:
+    name: Publish macOS release
+    needs: [prepare, build-macos]
+    if: ${{ needs.build-macos.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
 
     steps:
-      - name: Download macOS artifact
+      - name: Download macOS asset
         uses: actions/download-artifact@v4
-        continue-on-error: true
         with:
           name: toloo-macos-x86_64
           path: dist
 
-      - name: Download Windows artifact
+      - name: Upload macOS release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            if ! gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes; then
+              gh release view "$TAG" >/dev/null 2>&1
+            fi
+          fi
+          gh release upload "$TAG" "dist/toloo-${TAG}-macos-x86_64.tar.gz" --clobber
+
+  build-windows:
+    name: Build windows-x86_64
+    needs: prepare
+    if: ${{ github.event_name == 'push' || inputs.windows }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    continue-on-error: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows-x86_64
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package
+        shell: pwsh
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\toloo.exe dist\toloo.exe
+          Compress-Archive -Path dist\toloo.exe -DestinationPath "toloo-$env:TAG-windows-x86_64.zip" -Force
+
+      - name: Upload packaged artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: toloo-windows-x86_64
+          path: toloo-${{ needs.prepare.outputs.tag }}-windows-x86_64.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-windows:
+    name: Publish Windows release
+    needs: [prepare, build-windows]
+    if: ${{ needs.build-windows.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Download Windows asset
         uses: actions/download-artifact@v4
-        continue-on-error: true
         with:
           name: toloo-windows-x86_64
           path: dist
 
-      - name: Upload available extra platform assets
+      - name: Upload Windows release asset
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
-          existing=()
-          for file in \
-            "dist/toloo-${TAG}-macos-x86_64.tar.gz" \
-            "dist/toloo-${TAG}-windows-x86_64.zip"; do
-            if [ -f "$file" ]; then
-              existing+=("$file")
+          ls -l dist
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            if ! gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes; then
+              gh release view "$TAG" >/dev/null 2>&1
             fi
-          done
-          if [ "${#existing[@]}" -eq 0 ]; then
-            echo "No macOS or Windows artifacts were built; skipping upload."
-            exit 0
           fi
-          gh release upload "$TAG" "${existing[@]}" --clobber
+          gh release upload "$TAG" "dist/toloo-${TAG}-windows-x86_64.zip" --clobber
