@@ -93,6 +93,76 @@ jobs:
             gh release create "$TAG" "$asset" --verify-tag --title "$TAG" --generate-notes
           fi
 
+  build-server:
+    name: Build linux-x86_64-musl server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Add musl target
+        run: rustup target add x86_64-unknown-linux-musl
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-server-musl
+
+      - name: Build static musl server binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          AR_x86_64_unknown_linux_musl: ar
+          RANLIB_x86_64_unknown_linux_musl: ranlib
+        run: cargo build --release --locked --no-default-features --features server --target x86_64-unknown-linux-musl --bin toloo-server
+
+      - name: Package server binary
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-musl/release/toloo-server dist/toloo-server
+          file dist/toloo-server | grep -q 'statically linked'
+          tar -czf "toloo-server-${{ github.ref_name }}-linux-x86_64-musl.tar.gz" -C dist toloo-server
+
+      - name: Upload packaged server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: toloo-server-linux-x86_64-musl
+          path: toloo-server-${{ github.ref_name }}-linux-x86_64-musl.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-server:
+    name: Publish static server release
+    needs: [publish-linux, build-server]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Download server release asset
+        uses: actions/download-artifact@v4
+        with:
+          name: toloo-server-linux-x86_64-musl
+          path: dist
+
+      - name: Upload server release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+          gh release upload "$TAG" "dist/toloo-server-${TAG}-linux-x86_64-musl.tar.gz" --clobber
+
   sync-arch-package:
     name: Update Arch package
     needs: publish-linux

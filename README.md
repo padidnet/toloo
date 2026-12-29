@@ -150,7 +150,7 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-Expected assets: `toloo-v0.1.0-linux-x86_64.tar.gz`, `toloo-v0.1.0-macos-x86_64.tar.gz`, and `toloo-v0.1.0-windows-x86_64.zip`.
+Expected assets: `toloo-v0.1.0-linux-x86_64.tar.gz`, `toloo-v0.1.0-macos-x86_64.tar.gz`, `toloo-v0.1.0-windows-x86_64.zip`, and the static `toloo-server-v0.1.0-linux-x86_64-musl.tar.gz`.
 
 The `sync-arch-package` job calls `.github/workflows/update-arch-package.yml` with a write-enabled deploy key (`PACKAGES_ARCHLINUX_DEPLOY_KEY`). It updates `toloo-bin`'s version and checksums in `padidnet/packages-archlinux` as soon as the Linux release asset exists, pushes the commit as `padidadmin`, and that push triggers the signed Arch package build, Pages deployment, and live installation verification.
 

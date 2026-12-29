@@ -103,6 +103,9 @@ pub fn recover_recipient_pub(
     public_key
 }
 
+/// Derive the 96-bit AEAD nonce from the random per-message salt. Because the
+/// key is also derived from the salt, each message gets a unique nonce/key pair
+/// without storing an extra nonce field.
 fn nonce_for_salt(salt: &[u8; 32]) -> Nonce {
     Nonce::from_slice(&salt[..12]).to_owned()
 }

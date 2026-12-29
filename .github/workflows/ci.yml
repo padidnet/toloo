@@ -87,13 +87,31 @@ jobs:
       - name: Clippy server-only build
         run: cargo clippy --locked --no-default-features --features server --bin toloo-server -- -D warnings
 
+      - name: Install musl tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Add musl target
+        run: rustup target add x86_64-unknown-linux-musl
+
       - name: Build release server binary
         run: cargo build --release --locked --no-default-features --features server --bin toloo-server
+
+      - name: Build static musl server binary
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          AR_x86_64_unknown_linux_musl: ar
+          RANLIB_x86_64_unknown_linux_musl: ranlib
+        run: cargo build --release --locked --no-default-features --features server --target x86_64-unknown-linux-musl --bin toloo-server
 
       - name: Smoke test server help and version
         run: |
           ./target/release/toloo-server --help | grep -q 'Usage: toloo-server'
           ./target/release/toloo-server --version | grep -q 'toloo-server '
+          file target/x86_64-unknown-linux-musl/release/toloo-server | grep -q 'statically linked'
+          target/x86_64-unknown-linux-musl/release/toloo-server --help | grep -q 'Usage: toloo-server'
+          target/x86_64-unknown-linux-musl/release/toloo-server --version | grep -q 'toloo-server '
 
   performance:
     name: Release performance gate
