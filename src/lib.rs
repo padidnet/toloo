@@ -1,11 +1,14 @@
-//! Toloo — a blazing-fast, text-first chat client.
+//! Toloo — shared protocol, transport, client, and relay crates.
 //!
-//! The library surface is shared by the desktop binary and the headless GPUI
-//! tests. The current milestone runs entirely on a deterministic in-memory mock
-//! corpus.
+//! The protocol and transport modules are always compiled and stay free of
+//! GUI and OS-specific dependencies. The GPUI client lives behind the default
+//! `client` feature, while the bare-metal relay lives behind `server`.
 
-pub mod bidi;
-pub mod data;
-pub mod store;
-pub mod theme;
-pub mod ui;
+pub mod net;
+pub mod proto;
+
+#[cfg(feature = "client")]
+pub mod client;
+
+#[cfg(feature = "server")]
+pub mod server;

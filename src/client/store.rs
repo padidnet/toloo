@@ -5,11 +5,13 @@
 //! layer decides when a change needs a re-render.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use gpui_kit::SharedString;
+use redb::{Database, ReadableTable, TableDefinition};
 
-use crate::bidi::{first_strong_direction, is_single_emoji};
-use crate::data::{Message, Room, generate_corpus, initial_of};
+use crate::client::bidi::{first_strong_direction, is_single_emoji};
+use crate::client::data::{Message, Room, generate_corpus, initial_of};
 
 /// The complete client state for the mock milestone.
 pub struct ChatStore {
@@ -19,6 +21,15 @@ pub struct ChatStore {
 }
 
 impl ChatStore {
+    /// Build an empty store for a normal client launch without `--mock`.
+    pub fn empty() -> Self {
+        Self {
+            rooms: Vec::new(),
+            active: 0,
+            next_message_id: 1,
+        }
+    }
+
     /// Build a fresh store from the deterministic mock corpus.
     pub fn seeded() -> Self {
         let rooms = generate_corpus();
@@ -52,6 +63,16 @@ impl ChatStore {
         &self.rooms[self.active]
     }
 
+    /// The currently selected room, if any rooms exist.
+    pub fn active_room_opt(&self) -> Option<&Room> {
+        self.rooms.get(self.active)
+    }
+
+    /// Whether the store has no rooms.
+    pub fn is_empty(&self) -> bool {
+        self.rooms.is_empty()
+    }
+
     /// Number of rooms in the store.
     pub fn room_count(&self) -> usize {
         self.rooms.len()
@@ -79,6 +100,10 @@ impl ChatStore {
     pub fn send_to_active(&mut self, raw: &str) -> Option<Message> {
         let normalized = normalize(raw);
         if normalized.is_empty() {
+            return None;
+        }
+
+        if self.rooms.is_empty() {
             return None;
         }
 
@@ -120,7 +145,9 @@ impl ChatStore {
         }
 
         let active = self.active;
-        let room = &mut self.rooms[active];
+        let Some(room) = self.rooms.get_mut(active) else {
+            return 0;
+        };
         let before = room.messages.len();
         room.messages.retain(|message| !ids.contains(&message.id));
         let removed = before - room.messages.len();
@@ -140,6 +167,167 @@ impl ChatStore {
     }
 }
 
+const IDENTITY_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("identity_keys");
+const PAIR_KEY_TABLE: TableDefinition<&[u8; 32], &[u8; 32]> =
+    TableDefinition::new("x25519_pair_keys");
+const TOFU_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("tofu_pins");
+const ROOM_MESSAGE_TABLE: TableDefinition<[u8; 40], &[u8]> = TableDefinition::new("room_messages");
+const SYNC_CURSOR_TABLE: TableDefinition<&[u8; 32], u64> = TableDefinition::new("sync_cursors");
+
+/// Local redb persistence backend.
+///
+/// redb uses a 4 KiB page-aligned B-tree by default, matching the fixed 4 KiB
+/// envelope page budget. The backend stores identity keys, cached X25519 pair
+/// keys, TOFU pins, room message payloads keyed by `(room_pubkey, seq)`, and
+/// byte-offset sync cursors. The live client can feed appended room rows into
+/// `ChatStore` and splice them into the GPUI `ListState` incrementally.
+pub struct LocalStore {
+    db: Database,
+}
+
+impl LocalStore {
+    /// Open or create a local redb database at `path`.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, redb::Error> {
+        let db = Database::builder().create(path)?;
+        let store = Self { db };
+        store.init()?;
+        Ok(store)
+    }
+
+    fn init(&self) -> Result<(), redb::Error> {
+        let write = self.db.begin_write()?;
+        {
+            write.open_table(IDENTITY_TABLE)?;
+            write.open_table(PAIR_KEY_TABLE)?;
+            write.open_table(TOFU_TABLE)?;
+            write.open_table(ROOM_MESSAGE_TABLE)?;
+            write.open_table(SYNC_CURSOR_TABLE)?;
+        }
+        write.commit()?;
+        Ok(())
+    }
+
+    /// Store an identity key blob under a logical name (e.g. `ed25519`).
+    pub fn put_identity(&self, kind: &str, bytes: &[u8]) -> Result<(), redb::Error> {
+        let write = self.db.begin_write()?;
+        {
+            let mut table = write.open_table(IDENTITY_TABLE)?;
+            table.insert(kind, bytes)?;
+        }
+        write.commit()?;
+        Ok(())
+    }
+
+    /// Load an identity key blob, if present.
+    pub fn get_identity(&self, kind: &str) -> Result<Option<Vec<u8>>, redb::Error> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(IDENTITY_TABLE)?;
+        Ok(table.get(kind)?.map(|value| value.value().to_vec()))
+    }
+
+    /// Cache a commutative X25519 pair key for a room/DM routing tag.
+    pub fn put_pair_key(
+        &self,
+        room_or_tag: &[u8; 32],
+        pair_key: &[u8; 32],
+    ) -> Result<(), redb::Error> {
+        let write = self.db.begin_write()?;
+        {
+            let mut table = write.open_table(PAIR_KEY_TABLE)?;
+            table.insert(room_or_tag, pair_key)?;
+        }
+        write.commit()?;
+        Ok(())
+    }
+
+    /// Load a cached X25519 pair key.
+    pub fn get_pair_key(&self, room_or_tag: &[u8; 32]) -> Result<Option<[u8; 32]>, redb::Error> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(PAIR_KEY_TABLE)?;
+        Ok(table.get(room_or_tag)?.map(|value| *value.value()))
+    }
+
+    /// Store a TOFU pin for a peer public key.
+    pub fn put_tofu_pin(&self, peer_pub: &[u8; 32], pin: &[u8]) -> Result<(), redb::Error> {
+        let write = self.db.begin_write()?;
+        {
+            let mut table = write.open_table(TOFU_TABLE)?;
+            table.insert(peer_pub, pin)?;
+        }
+        write.commit()?;
+        Ok(())
+    }
+
+    /// Load a TOFU pin for a peer public key.
+    pub fn get_tofu_pin(&self, peer_pub: &[u8; 32]) -> Result<Option<Vec<u8>>, redb::Error> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(TOFU_TABLE)?;
+        Ok(table.get(peer_pub)?.map(|value| value.value().to_vec()))
+    }
+
+    /// Append a stored message payload for `room_or_tag` at sequence `seq`.
+    pub fn append_room_message(
+        &self,
+        room_or_tag: &[u8; 32],
+        seq: u64,
+        payload: &[u8],
+    ) -> Result<(), redb::Error> {
+        let mut key = [0u8; 40];
+        key[..32].copy_from_slice(room_or_tag);
+        key[32..].copy_from_slice(&seq.to_le_bytes());
+        let write = self.db.begin_write()?;
+        {
+            let mut table = write.open_table(ROOM_MESSAGE_TABLE)?;
+            table.insert(key, payload)?;
+        }
+        write.commit()?;
+        Ok(())
+    }
+
+    /// Load all stored message payloads for a room in sequence order.
+    pub fn room_messages(
+        &self,
+        room_or_tag: &[u8; 32],
+    ) -> Result<Vec<(u64, Vec<u8>)>, redb::Error> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(ROOM_MESSAGE_TABLE)?;
+        let mut rows = Vec::new();
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            let key = key.value();
+            if key[..32] == room_or_tag[..] {
+                let mut seq_bytes = [0u8; 8];
+                seq_bytes.copy_from_slice(&key[32..]);
+                rows.push((u64::from_le_bytes(seq_bytes), value.value().to_vec()));
+            }
+        }
+        rows.sort_by_key(|(seq, _)| *seq);
+        Ok(rows)
+    }
+
+    /// Persist the latest synced byte offset for a room.
+    pub fn set_sync_cursor(
+        &self,
+        room_or_tag: &[u8; 32],
+        byte_offset: u64,
+    ) -> Result<(), redb::Error> {
+        let write = self.db.begin_write()?;
+        {
+            let mut table = write.open_table(SYNC_CURSOR_TABLE)?;
+            table.insert(room_or_tag, byte_offset)?;
+        }
+        write.commit()?;
+        Ok(())
+    }
+
+    /// Load the latest synced byte offset for a room.
+    pub fn get_sync_cursor(&self, room_or_tag: &[u8; 32]) -> Result<Option<u64>, redb::Error> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(SYNC_CURSOR_TABLE)?;
+        Ok(table.get(room_or_tag)?.map(|value| value.value()))
+    }
+}
+
 impl Default for ChatStore {
     fn default() -> Self {
         Self::seeded()
@@ -153,8 +341,8 @@ fn normalize(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bidi::Direction;
-    use crate::data::{ROOM_COUNT, RoomKind};
+    use crate::client::bidi::Direction;
+    use crate::client::data::{ROOM_COUNT, RoomKind};
 
     #[test]
     fn seeded_store_has_full_corpus() {
@@ -200,7 +388,7 @@ mod tests {
         assert_eq!(sent.text, "Hello world again");
         assert!(sent.own);
         assert_eq!(sent.author, you);
-        assert_eq!(sent.sender_initial, crate::data::initial_of(&you));
+        assert_eq!(sent.sender_initial, crate::client::data::initial_of(&you));
         assert_eq!(sent.time, "now");
         assert_eq!(sent.direction, Direction::Ltr);
         assert!(!sent.single_emoji);
@@ -309,5 +497,39 @@ mod tests {
         assert!(first.id > existing_last);
         assert!(second.id > first.id);
         assert_ne!(first.id, second.id);
+    }
+    #[test]
+    fn local_store_roundtrips_identity_messages_and_cursors() {
+        let path = std::env::temp_dir().join(format!(
+            "toloo-local-store-{}-{}.redb",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let store = LocalStore::open(&path).unwrap();
+            store.put_identity("ed25519", &[7u8; 32]).unwrap();
+            assert_eq!(store.get_identity("ed25519").unwrap(), Some(vec![7u8; 32]));
+            let room = [9u8; 32];
+            let pair = [3u8; 32];
+            store.put_pair_key(&room, &pair).unwrap();
+            assert_eq!(store.get_pair_key(&room).unwrap(), Some(pair));
+            store.put_tofu_pin(&[1u8; 32], b"pin").unwrap();
+            assert_eq!(
+                store.get_tofu_pin(&[1u8; 32]).unwrap(),
+                Some(b"pin".to_vec())
+            );
+            store.append_room_message(&room, 2, b"two").unwrap();
+            store.append_room_message(&room, 1, b"one").unwrap();
+            assert_eq!(
+                store.room_messages(&room).unwrap(),
+                vec![(1, b"one".to_vec()), (2, b"two".to_vec())]
+            );
+            store.set_sync_cursor(&room, 8192).unwrap();
+            assert_eq!(store.get_sync_cursor(&room).unwrap(), Some(8192));
+        }
+        let _ = std::fs::remove_file(path);
     }
 }

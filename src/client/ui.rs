@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use gpui_kit::base::{SelectableText, TextSelection, TextSelectionLayer};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use gpui_kit::component::progress::ProgressCircle;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Entity, FollowMode, FontWeight, Hsla,
@@ -18,12 +19,20 @@ use gpui_kit::{
     TextAlign, TextStyleRefinement, WeakEntity, Window, div, list, px, relative, uniform_list,
 };
 
-use crate::store::ChatStore;
-use crate::theme;
+use crate::client::store::ChatStore;
+use crate::client::theme;
+use crate::proto::{BudgetStatus, ChatMode, measure_message_budget};
 
 const SIDEBAR_WIDTH: f32 = 312.0;
 const ROOM_ROW_HEIGHT: f32 = 78.0;
 const MESSAGE_HEIGHT_HINT: f32 = 54.0;
+
+/// Options for constructing the desktop client view.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ClientOptions {
+    /// Launch with the deterministic offline mock corpus instead of an empty store.
+    pub mock: bool,
+}
 
 pub struct ChatView {
     store: ChatStore,
@@ -32,39 +41,61 @@ pub struct ChatView {
     sidebar_summary: SharedString,
     selected_messages: BTreeSet<u64>,
     selection_anchor: Option<u64>,
+    chat_mode: ChatMode,
+    budget: BudgetStatus,
     _subscriptions: Vec<Subscription>,
 }
 
 impl ChatView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let store = ChatStore::seeded();
+        // Existing GPUI tests call `new`; the app entry point chooses `--mock`
+        // explicitly through `new_with_options`.
+        Self::new_with_options(window, cx, ClientOptions { mock: true })
+    }
+
+    pub fn new_with_options(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        options: ClientOptions,
+    ) -> Self {
+        let store = if options.mock {
+            ChatStore::seeded()
+        } else {
+            ChatStore::empty()
+        };
+        let chat_mode = ChatMode::PublicRoom;
+        let budget = measure_message_budget("", chat_mode);
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Write a message…")
                 .submit_on_enter(true)
         });
 
-        let message_list = ListState::new(
-            store.active_room().messages.len(),
-            ListAlignment::Bottom,
-            px(80.),
-        );
-        message_list
-            .reset_with_uniform_height(store.active_room().messages.len(), px(MESSAGE_HEIGHT_HINT));
+        let initial_message_count = store
+            .active_room_opt()
+            .map_or(0, |room| room.messages.len());
+        let message_list = ListState::new(initial_message_count, ListAlignment::Bottom, px(80.));
+        message_list.reset_with_uniform_height(initial_message_count, px(MESSAGE_HEIGHT_HINT));
         message_list.set_follow_mode(FollowMode::Tail);
         message_list.scroll_to_end();
 
         let subscription = cx.subscribe_in(
             &input,
             window,
-            move |this: &mut ChatView, input, event: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { secondary, shift } = event {
+            move |this: &mut ChatView, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let value = input.read(cx).value();
+                    this.update_budget(&value);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { secondary, shift } => {
                     if *secondary || *shift {
                         return;
                     }
                     let value = input.read(cx).value();
                     this.send_message(&value, window, cx);
                 }
+                _ => {}
             },
         );
 
@@ -72,7 +103,7 @@ impl ChatView {
         let sidebar_summary = SharedString::from(format!(
             "{} rooms · {} languages",
             store.room_count(),
-            crate::data::LANGUAGE_COUNT
+            crate::client::data::LANGUAGE_COUNT
         ));
 
         let weak = cx.weak_entity();
@@ -96,6 +127,8 @@ impl ChatView {
             sidebar_summary,
             selected_messages: BTreeSet::new(),
             selection_anchor: None,
+            chat_mode,
+            budget,
             _subscriptions: vec![subscription, key_interceptor],
         }
     }
@@ -131,6 +164,31 @@ impl ChatView {
         self.selected_messages.contains(&id)
     }
 
+    /// Live composer byte-budget status.
+    pub fn budget(&self) -> BudgetStatus {
+        self.budget
+    }
+
+    /// Current budget mode (public room or encrypted DM).
+    pub fn chat_mode(&self) -> ChatMode {
+        self.chat_mode
+    }
+
+    /// Switch the composer between public-room and encrypted-DM budgeting.
+    pub fn set_chat_mode(&mut self, mode: ChatMode, cx: &mut Context<Self>) {
+        if self.chat_mode == mode {
+            return;
+        }
+        self.chat_mode = mode;
+        let value = self.input.read(cx).value();
+        self.update_budget(&value);
+        cx.notify();
+    }
+
+    fn update_budget(&mut self, text: &str) {
+        self.budget = measure_message_budget(text, self.chat_mode);
+    }
+
     fn select_room(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if !self.store.select_room(index) {
             return;
@@ -138,7 +196,10 @@ impl ChatView {
 
         self.selected_messages.clear();
         self.selection_anchor = None;
-        let count = self.store.active_room().messages.len();
+        let count = self
+            .store
+            .active_room_opt()
+            .map_or(0, |room| room.messages.len());
         self.message_list
             .reset_with_uniform_height(count, px(MESSAGE_HEIGHT_HINT));
         self.message_list.set_follow_mode(FollowMode::Tail);
@@ -262,6 +323,7 @@ impl ChatView {
             input.set_value("", window, cx);
             input.focus(window, cx);
         });
+        self.update_budget("");
         cx.notify();
     }
 
@@ -329,7 +391,25 @@ impl ChatView {
             return self.render_selection_header(cx);
         }
 
-        let room = self.store.active_room();
+        let Some(room) = self.store.active_room_opt() else {
+            return div()
+                .h(px(76.))
+                .w_full()
+                .flex_shrink_0()
+                .px(px(24.))
+                .flex()
+                .items_center()
+                .bg(theme::header())
+                .border_b_1()
+                .border_color(theme::border())
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child("No rooms yet"),
+                );
+        };
         let direction_label = room.direction.label();
         let direction_bg = if room.direction.is_rtl() {
             theme::warm_soft()
@@ -483,6 +563,27 @@ impl ChatView {
     }
 
     fn render_messages(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.store.is_empty() {
+            return div()
+                .id("message-list")
+                .test_support()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .bg(theme::canvas())
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme::text_muted())
+                        .child("No rooms yet. Launch with --mock for the offline demo corpus."),
+                )
+                .into_any_element();
+        }
+
         let weak = cx.entity().downgrade();
         let message_list = list(
             self.message_list.clone(),
@@ -541,26 +642,84 @@ impl ChatView {
             )
             .child(
                 div()
-                    .id("send-button")
-                    .test_support()
-                    .h(px(40.))
-                    .px(px(18.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
                     .flex_shrink_0()
-                    .rounded(px(12.))
-                    .bg(theme::accent())
-                    .text_color(theme::accent_ink())
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme::accent_hover()))
-                    .on_click(cx.listener(|this: &mut Self, _: &ClickEvent, window, cx| {
-                        let value = this.input.read(cx).value();
-                        this.send_message(&value, window, cx);
-                    }))
-                    .child("Send"),
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(self.render_budget_indicator())
+                    .child(
+                        div()
+                            .id("send-button")
+                            .test_support()
+                            .h(px(40.))
+                            .px(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .rounded(px(12.))
+                            .bg(theme::accent())
+                            .text_color(theme::accent_ink())
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::accent_hover()))
+                            .on_click(cx.listener(|this: &mut Self, _: &ClickEvent, window, cx| {
+                                let value = this.input.read(cx).value();
+                                this.send_message(&value, window, cx);
+                            }))
+                            .child("Send"),
+                    ),
+            )
+    }
+
+    fn render_budget_indicator(&self) -> Div {
+        let status = self.budget;
+        let color = if status.is_exceeded() {
+            theme::danger()
+        } else if status.is_warning() {
+            theme::warm()
+        } else {
+            theme::accent()
+        };
+        let label_color = if status.is_exceeded() {
+            theme::danger()
+        } else if status.is_warning() {
+            theme::warm()
+        } else {
+            theme::text_muted()
+        };
+
+        div()
+            .id("composer-budget")
+            .test_support()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(2.))
+            .child(
+                div()
+                    .id("composer-budget-ring")
+                    .test_support()
+                    .w(px(28.))
+                    .h(px(28.))
+                    .child(
+                        ProgressCircle::new("composer-budget-progress")
+                            .value(status.percent())
+                            .color(color)
+                            .w(px(28.))
+                            .h(px(28.))
+                            .accessibility_label(status.parts_label()),
+                    ),
+            )
+            .child(
+                div()
+                    .id("composer-budget-parts")
+                    .test_support()
+                    .text_xs()
+                    .text_color(label_color)
+                    .child(status.parts_label()),
             )
     }
 

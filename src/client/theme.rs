@@ -118,6 +118,10 @@ pub fn text_selection() -> Hsla {
     accent().opacity(0.38)
 }
 
+pub fn danger() -> Hsla {
+    color(0xE5484D)
+}
+
 pub fn bubble_other() -> Hsla {
     color(0x172431)
 }

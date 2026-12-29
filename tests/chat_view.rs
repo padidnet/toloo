@@ -6,8 +6,8 @@ use gpui_kit::{
     App, ElementId, ElementInputHandler, Entity, Modifiers, ScrollDelta, TestAppContext, Window,
     WindowHandle, point, px, size,
 };
-use toloo::bidi::Direction;
-use toloo::ui::ChatView;
+use toloo::client::bidi::Direction;
+use toloo::client::ui::ChatView;
 
 fn mount(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<ChatView>) {
     cx.update(gpui_kit::init);

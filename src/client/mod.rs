@@ -1,0 +1,11 @@
+//! GPUI desktop/mobile client (enabled by the default `client` feature).
+//!
+//! The current milestone keeps the standalone mock corpus and message UI
+//! behind this module so a server-only build never pulls in GPUI or native
+//! windowing dependencies.
+
+pub mod bidi;
+pub mod data;
+pub mod store;
+pub mod theme;
+pub mod ui;

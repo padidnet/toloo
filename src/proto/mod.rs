@@ -1,0 +1,28 @@
+//! Frozen shared protocol core.
+//!
+//! This module is always compiled (including in server-only builds) and has no
+//! OS or GUI dependencies. The 296-byte envelope layout is intentionally
+//! frozen; see [`envelope::EnvelopeHeader`] for the field offsets.
+
+pub mod budget;
+pub mod dm;
+pub mod envelope;
+
+pub use budget::{
+    BudgetStatus, ChatMode, DM_MAX_PLAINTEXT_BYTES, PUBLIC_MAX_BYTES, measure_message_budget,
+};
+pub use dm::{
+    DM_HINT_LEN, DM_OVERHEAD, DM_SALT_LEN, DmError, decrypt_dm, derive_dm_key, derive_pair_key,
+    encrypt_dm, recipient_hint, recover_recipient_pub,
+};
+pub use envelope::{
+    EID_HEADER_END, EID_LEN, EVENT_TYPE_BOT_META, EVENT_TYPE_CUSTOM_EXTENSION_START,
+    EVENT_TYPE_ENCRYPTED_DM, EVENT_TYPE_MINI_APP_CARD, EVENT_TYPE_POLL, EVENT_TYPE_REACTION,
+    EVENT_TYPE_REPLY, EVENT_TYPE_SIGNED_AD, EVENT_TYPE_TEXT, EVENT_TYPE_TRUST_VOUCH,
+    EVENT_TYPE_VIDEO_MANIFEST, Envelope, EnvelopeError, EnvelopeHeader, FLAG_BOT_SENDER,
+    FLAG_BURN_AFTER_READ, FLAG_EPHEMERAL_NO_STORE, FLAG_IS_ENCRYPTED_DM, FLAG_IS_ZSTD_COMPRESSED,
+    FLAG_SPONSORED, HEADER_LEN, MAX_ENVELOPE_BYTES, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION,
+    build_depth1_envelope, compute_eid, depth1_digest, depth2_digest, depth3_digest, mine_pow,
+    parse_envelope, pow_leading_zero_bits, sign_depth1, sign_depth2, sign_depth3,
+    verify_depth1_batch,
+};

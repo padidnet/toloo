@@ -5,7 +5,7 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::prelude::*;
 use gpui_kit::test::{TestQueryExt, TestWindowExt};
 use gpui_kit::{App, ElementId, Entity, TestAppContext, Window, WindowHandle, px, size};
-use toloo::ui::ChatView;
+use toloo::client::ui::ChatView;
 
 fn mount(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<ChatView>) {
     cx.update(gpui_kit::init);
