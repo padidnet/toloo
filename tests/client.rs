@@ -73,8 +73,8 @@ mod theme {
 
 mod data {
     use toloo::client::bidi::{
-        contains_emoji, contains_ltr_letter, contains_rtl, has_inline_emoji, is_mixed_direction,
-        is_single_emoji,
+        Direction, contains_emoji, contains_ltr_letter, contains_rtl, first_strong_direction,
+        has_inline_emoji, is_mixed_direction, is_single_emoji,
     };
     use toloo::client::data::*;
 
