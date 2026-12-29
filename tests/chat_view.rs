@@ -645,7 +645,7 @@ fn composer_budget_tracks_public_and_private_limits(cx: &mut TestAppContext) {
     cx.update_window(handle.into(), |_, window, cx| {
         window.click("composer", cx);
         let input = view.read(cx).input().clone();
-        input.update(cx, |state, cx| state.set_value(long_text, window, cx));
+        input.update(cx, |state, cx| state.replace_all(long_text, window, cx));
     })
     .unwrap();
     cx.run_until_parked();
