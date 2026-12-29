@@ -7,7 +7,7 @@
 use gpui_kit::SharedString;
 
 use crate::bidi::{first_strong_direction, is_single_emoji};
-use crate::data::{Message, Room, generate_corpus};
+use crate::data::{Message, Room, generate_corpus, initial_of};
 
 /// The complete client state for the mock milestone.
 pub struct ChatStore {
@@ -87,9 +87,12 @@ impl ChatStore {
         let room = &mut self.rooms[active];
         let direction = first_strong_direction(&normalized);
         let text = SharedString::from(normalized);
+        let author = room.you_label.clone();
+        let sender_initial = initial_of(&author);
         let message = Message {
             id,
-            author: room.you_label.clone(),
+            author,
+            sender_initial,
             text: text.clone(),
             time: SharedString::from("now"),
             own: true,
@@ -166,6 +169,7 @@ mod tests {
         assert_eq!(sent.text, "Hello world again");
         assert!(sent.own);
         assert_eq!(sent.author, you);
+        assert_eq!(sent.sender_initial, crate::data::initial_of(&you));
         assert_eq!(sent.time, "now");
         assert_eq!(sent.direction, Direction::Ltr);
         assert!(!sent.single_emoji);

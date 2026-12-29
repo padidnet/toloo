@@ -25,6 +25,7 @@ pub struct ChatView {
     store: ChatStore,
     input: Entity<InputState>,
     message_list: ListState,
+    sidebar_summary: SharedString,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -62,11 +63,17 @@ impl ChatView {
         );
 
         input.update(cx, |input, cx| input.focus(window, cx));
+        let sidebar_summary = SharedString::from(format!(
+            "{} rooms · {} languages",
+            store.room_count(),
+            crate::data::LANGUAGE_COUNT
+        ));
 
         Self {
             store,
             input,
             message_list,
+            sidebar_summary,
             _subscriptions: vec![subscription],
         }
     }
@@ -75,6 +82,16 @@ impl ChatView {
     /// adapters.
     pub fn store(&self) -> &ChatStore {
         &self.store
+    }
+
+    /// The composer input state, exposed for IME and focus tests.
+    pub fn input(&self) -> &Entity<InputState> {
+        &self.input
+    }
+
+    /// The virtualized message list state, exposed for scroll and follow tests.
+    pub fn message_list(&self) -> &ListState {
+        &self.message_list
     }
 
     fn select_room(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -159,11 +176,7 @@ impl ChatView {
                                 div()
                                     .text_xs()
                                     .text_color(theme::text_muted())
-                                    .child(format!(
-                                        "{} rooms · {} languages",
-                                        self.store.room_count(),
-                                        crate::data::LANGUAGE_COUNT
-                                    )),
+                                    .child(self.sidebar_summary.clone()),
                             ),
                     )
                     .child(badge("Mock", theme::accent_soft(), theme::accent())),
@@ -234,12 +247,7 @@ impl ChatView {
                                     .text_xs()
                                     .text_color(theme::text_muted())
                                     .truncate()
-                                    .child(format!(
-                                        "{} · {} members · {}",
-                                        room.language_name,
-                                        room.members,
-                                        room.kind.label()
-                                    )),
+                                    .child(room.header_meta.clone()),
                             ),
                     ),
             )
@@ -250,7 +258,7 @@ impl ChatView {
                     .gap(px(8.))
                     .flex_shrink_0()
                     .child(badge(
-                        room.language_code.to_uppercase(),
+                        room.language_badge.clone(),
                         theme::chip_bg(),
                         theme::text_secondary(),
                     ))
@@ -270,6 +278,8 @@ impl ChatView {
         .w_full();
 
         div()
+            .id("message-list")
+            .test_support()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -368,8 +378,7 @@ fn render_room_row(this: &mut ChatView, ix: usize, weak: &WeakEntity<ChatView>) 
     let preview = room.preview.clone();
     let time = room.time.clone();
     let avatar = room.avatar.clone();
-    let language = room.language_name.clone();
-    let members = room.members;
+    let meta = room.row_meta.clone();
     let unread = room.unread;
     let avatar_tone = room.avatar_tone;
 
@@ -484,7 +493,7 @@ fn render_room_row(this: &mut ChatView, ix: usize, weak: &WeakEntity<ChatView>) 
                         .truncate()
                         .text_xs()
                         .text_color(theme::text_dim())
-                        .child(format!("{language} · {members} members")),
+                        .child(meta),
                 ),
         )
         .into_any_element()
@@ -496,7 +505,7 @@ fn render_message(this: &ChatView, ix: usize) -> AnyElement {
     let is_rtl = message.direction.is_rtl();
     let is_single_emoji = message.single_emoji;
     let author = message.author.clone();
-    let sender_initial = author.chars().next().unwrap_or('?').to_string();
+    let sender_initial = message.sender_initial.clone();
     let text = message.text.clone();
     let time = message.time.clone();
 
@@ -563,6 +572,8 @@ fn render_message(this: &ChatView, ix: usize) -> AnyElement {
         );
 
     let row = div()
+        .id(("message-row", ix))
+        .test_support()
         .w_full()
         .flex()
         .items_start()

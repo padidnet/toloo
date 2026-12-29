@@ -746,6 +746,7 @@ impl RoomKind {
 pub struct Message {
     pub id: u64,
     pub author: SharedString,
+    pub sender_initial: SharedString,
     pub text: SharedString,
     pub time: SharedString,
     pub own: bool,
@@ -759,6 +760,7 @@ pub struct Room {
     pub id: usize,
     pub language_code: &'static str,
     pub language_name: SharedString,
+    pub language_badge: SharedString,
     pub title: SharedString,
     pub kind: RoomKind,
     pub direction: Direction,
@@ -766,10 +768,17 @@ pub struct Room {
     pub avatar_tone: usize,
     pub avatar: SharedString,
     pub you_label: SharedString,
+    pub header_meta: SharedString,
+    pub row_meta: SharedString,
     pub messages: Vec<Message>,
     pub preview: SharedString,
     pub time: SharedString,
     pub unread: usize,
+}
+
+/// Precompute the single-character avatar label for a sender name.
+pub fn initial_of(name: &str) -> SharedString {
+    SharedString::from(name.chars().next().unwrap_or('?').to_string())
 }
 
 /// SplitMix64 — tiny, fast, and fully deterministic across platforms.
@@ -866,6 +875,7 @@ fn generate_room(room_id: usize, pack: &LanguagePack, variant: usize, kind: Room
         messages.push(Message {
             id: room_id as u64 * 1000 + index as u64 + 1,
             author: SharedString::from(author),
+            sender_initial: initial_of(author),
             text: SharedString::from(text),
             time: SharedString::from(time),
             own: false,
@@ -882,6 +892,14 @@ fn generate_room(room_id: usize, pack: &LanguagePack, variant: usize, kind: Room
     let avatar: SharedString = title.chars().next().unwrap_or('?').to_string().into();
     let last = messages.last().expect("rooms always have messages");
     let members = 6 + rng.range(360) as u32;
+    let language_badge = SharedString::from(pack.code.to_uppercase());
+    let header_meta = SharedString::from(format!(
+        "{} · {} members · {}",
+        pack.name,
+        members,
+        kind.label()
+    ));
+    let row_meta = SharedString::from(format!("{} · {members} members", pack.name));
     let unread = if room_id == 0 {
         0
     } else if rng.range(3) == 0 {
@@ -894,6 +912,7 @@ fn generate_room(room_id: usize, pack: &LanguagePack, variant: usize, kind: Room
         id: room_id,
         language_code: pack.code,
         language_name: SharedString::from(pack.name),
+        language_badge,
         title: SharedString::from(title),
         kind,
         direction,
@@ -901,6 +920,8 @@ fn generate_room(room_id: usize, pack: &LanguagePack, variant: usize, kind: Room
         avatar_tone: room_id % 6,
         avatar,
         you_label: SharedString::from(pack.you),
+        header_meta,
+        row_meta,
         preview: last.text.clone(),
         time: last.time.clone(),
         unread,
@@ -1094,6 +1115,36 @@ mod tests {
                 assert_eq!(ma.text, mb.text);
                 assert_eq!(ma.time, mb.time);
                 assert_eq!(ma.direction, mb.direction);
+            }
+        }
+    }
+
+    #[test]
+    fn precomputed_display_fields_match_source_data() {
+        let rooms = generate_corpus();
+        assert_eq!(rooms[0].language_badge.as_ref(), "EN");
+        for room in &rooms {
+            assert_eq!(
+                room.language_badge.as_ref(),
+                room.language_code.to_uppercase().as_str()
+            );
+            assert_eq!(
+                room.header_meta.as_ref(),
+                format!(
+                    "{} · {} members · {}",
+                    room.language_name,
+                    room.members,
+                    room.kind.label()
+                )
+                .as_str()
+            );
+            assert_eq!(
+                room.row_meta.as_ref(),
+                format!("{} · {} members", room.language_name, room.members).as_str()
+            );
+            for message in &room.messages {
+                let expected_initial = message.author.chars().next().unwrap().to_string();
+                assert_eq!(message.sender_initial.as_ref(), expected_initial.as_str());
             }
         }
     }

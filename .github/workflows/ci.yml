@@ -64,3 +64,50 @@ jobs:
           path: Cargo.lock
           if-no-files-found: ignore
           retention-days: 7
+
+  performance:
+    name: Release performance gate
+    needs: quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            libfontconfig-dev \
+            libwayland-dev \
+            libx11-xcb-dev \
+            libxcb-randr0-dev \
+            libxcb-xfixes0-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            mesa-vulkan-drivers
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-perf
+
+      - name: Run release performance tests
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --release --locked --test performance -- --nocapture | tee perf-report.txt
+
+      - name: Upload performance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-report
+          path: perf-report.txt
+          if-no-files-found: ignore
+          retention-days: 30

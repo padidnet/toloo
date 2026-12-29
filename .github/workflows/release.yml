@@ -64,6 +64,7 @@ jobs:
 
       - name: Package (Unix)
         if: runner.os != 'Windows'
+        shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -78,9 +79,33 @@ jobs:
           Copy-Item target\release\toloo.exe dist\toloo.exe
           Compress-Archive -Path dist\toloo.exe -DestinationPath "toloo-${{ github.ref_name }}-${{ matrix.name }}.zip" -Force
 
-      - name: Publish GitHub release asset
+      - name: Upload packaged artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: toloo-${{ matrix.name }}
+          path: toloo-${{ github.ref_name }}-${{ matrix.name }}.*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -l dist
+
+      - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          files: toloo-${{ github.ref_name }}-${{ matrix.name }}.*
+          files: dist/toloo-${{ github.ref_name }}-*
           generate_release_notes: true
           fail_on_unmatched_files: true
