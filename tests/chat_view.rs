@@ -489,8 +489,8 @@ fn clicking_and_hovering_messages_selects_multiple_with_range_support(cx: &mut T
     cx.update(|cx| {
         let view = view.read(cx);
         assert_eq!(view.selected_message_count(), 3);
-        for index in third_last..=last {
-            assert!(view.is_message_selected(ids[index]), "missing row {index}");
+        for (index, id) in ids.iter().enumerate().take(last + 1).skip(third_last) {
+            assert!(view.is_message_selected(*id), "missing row {index}");
         }
     });
 
