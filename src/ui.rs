@@ -10,8 +10,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FollowMode, FontWeight, Hsla, ListAlignment,
-    ListState, Render, SharedString, Subscription, WeakEntity, Window, div, list, px, relative,
-    uniform_list,
+    ListState, Render, SharedString, Subscription, TestSupportExt as _, WeakEntity, Window, div,
+    list, px, relative, uniform_list,
 };
 
 use crate::store::ChatStore;
@@ -312,6 +312,7 @@ impl ChatView {
             .child(
                 div()
                     .id("send-button")
+                    .test_support()
                     .h(px(40.))
                     .px(px(18.))
                     .flex()
@@ -379,6 +380,7 @@ fn render_room_row(this: &mut ChatView, ix: usize, weak: &WeakEntity<ChatView>) 
 
     div()
         .id(("room-row", ix))
+        .test_support()
         .h(px(ROOM_ROW_HEIGHT))
         .w_full()
         .px(px(14.))

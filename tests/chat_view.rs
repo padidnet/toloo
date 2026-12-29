@@ -20,41 +20,68 @@ fn mount(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<ChatView>) {
     (window, content.expect("window builder ran"))
 }
 
+fn click_room(cx: &mut TestAppContext, handle: WindowHandle<Root>, row: usize) {
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click(("room-row", row), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+fn composer_value(cx: &mut TestAppContext, handle: WindowHandle<Root>) -> String {
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .find("composer")
+            .value()
+            .unwrap_or_default()
+            .to_string()
+    })
+    .unwrap()
+}
+
 #[gpui_kit::test]
 fn clicking_sidebar_rows_switches_rooms_and_clears_unread(cx: &mut TestAppContext) {
     let (handle, view) = mount(cx);
 
-    cx.update_window(handle.into(), |_, window, cx| {
-        assert_eq!(view.read(cx).store().active_index(), 0);
+    cx.update(|cx| assert_eq!(view.read(cx).store().active_index(), 0));
 
-        window.click(("room-row", 3usize), cx);
+    click_room(cx, handle, 3);
+    cx.update(|cx| {
         assert_eq!(view.read(cx).store().active_index(), 3);
         assert_eq!(view.read(cx).store().active_room().unread, 0);
+    });
 
-        window.click(("room-row", 5usize), cx);
+    click_room(cx, handle, 5);
+    cx.update(|cx| {
         assert_eq!(view.read(cx).store().active_index(), 5);
         assert_eq!(view.read(cx).store().active_room().language_code, "fa");
         assert_eq!(
             view.read(cx).store().active_room().direction,
             Direction::Rtl
         );
-    })
-    .unwrap();
+    });
 }
 
 #[gpui_kit::test]
 fn typing_and_pressing_enter_sends_and_clears_the_composer(cx: &mut TestAppContext) {
     let (handle, view) = mount(cx);
+    let before_len = cx.update(|cx| view.read(cx).store().active_room().messages.len());
 
     cx.update_window(handle.into(), |_, window, cx| {
-        let before_len = view.read(cx).store().active_room().messages.len();
-
         window.click("composer", cx);
         window.input("Hello from GPUI", cx);
-        assert_eq!(window.find("composer").value(), Some("Hello from GPUI"));
+    })
+    .unwrap();
+    assert_eq!(composer_value(cx, handle), "Hello from GPUI");
 
+    cx.update_window(handle.into(), |_, window, cx| {
         window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
 
+    cx.update(|cx| {
         let store = view.read(cx).store();
         let room = store.active_room();
         assert_eq!(room.messages.len(), before_len + 1);
@@ -64,67 +91,80 @@ fn typing_and_pressing_enter_sends_and_clears_the_composer(cx: &mut TestAppConte
         assert_eq!(last.time, "now");
         assert_eq!(room.preview, "Hello from GPUI");
         assert_eq!(room.time, "now");
-        assert_eq!(window.find("composer").value(), Some(""));
-    })
-    .unwrap();
+    });
+    assert_eq!(composer_value(cx, handle), "");
 }
 
 #[gpui_kit::test]
 fn clicking_send_button_sends_the_message(cx: &mut TestAppContext) {
     let (handle, view) = mount(cx);
+    let before_len = cx.update(|cx| view.read(cx).store().active_room().messages.len());
 
     cx.update_window(handle.into(), |_, window, cx| {
-        let before_len = view.read(cx).store().active_room().messages.len();
-
         window.click("composer", cx);
         window.input("Sent with the button", cx);
         window.click("send-button", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
 
+    cx.update(|cx| {
         let room = view.read(cx).store().active_room();
         assert_eq!(room.messages.len(), before_len + 1);
         assert_eq!(room.messages.last().unwrap().text, "Sent with the button");
-        assert_eq!(window.find("composer").value(), Some(""));
-    })
-    .unwrap();
+    });
+    assert_eq!(composer_value(cx, handle), "");
 }
 
 #[gpui_kit::test]
 fn shift_enter_and_empty_messages_do_not_send(cx: &mut TestAppContext) {
     let (handle, view) = mount(cx);
+    let before_len = cx.update(|cx| view.read(cx).store().active_room().messages.len());
 
     cx.update_window(handle.into(), |_, window, cx| {
-        let before_len = view.read(cx).store().active_room().messages.len();
-
         window.click("composer", cx);
         window.press("enter", cx);
-        assert_eq!(
-            view.read(cx).store().active_room().messages.len(),
-            before_len
-        );
-
-        window.input("Still drafting", cx);
-        window.press("shift-enter", cx);
-        assert_eq!(
-            view.read(cx).store().active_room().messages.len(),
-            before_len
-        );
-        assert_eq!(window.find("composer").value(), Some("Still drafting"));
     })
     .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            view.read(cx).store().active_room().messages.len(),
+            before_len
+        );
+    });
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.input("Still drafting", cx);
+        window.press("shift-enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(
+            view.read(cx).store().active_room().messages.len(),
+            before_len
+        );
+    });
+    assert_eq!(composer_value(cx, handle), "Still drafting");
 }
 
 #[gpui_kit::test]
 fn sending_rtl_text_updates_direction_and_survives_room_switch_isolation(cx: &mut TestAppContext) {
     let (handle, view) = mount(cx);
+    let other_len = cx.update(|cx| view.read(cx).store().rooms()[0].messages.len());
+
+    click_room(cx, handle, 5);
 
     cx.update_window(handle.into(), |_, window, cx| {
-        window.click(("room-row", 5usize), cx);
-        let other_len = view.read(cx).store().rooms()[0].messages.len();
-
         window.click("composer", cx);
         window.input("سلام دنیا", cx);
         window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
 
+    cx.update(|cx| {
         let store = view.read(cx).store();
         let room = store.active_room();
         let last = room.messages.last().unwrap();
@@ -133,7 +173,6 @@ fn sending_rtl_text_updates_direction_and_survives_room_switch_isolation(cx: &mu
         assert!(last.own);
         assert_eq!(last.author, room.you_label);
         assert_eq!(store.rooms()[0].messages.len(), other_len);
-        assert_eq!(window.find("composer").value(), Some(""));
-    })
-    .unwrap();
+    });
+    assert_eq!(composer_value(cx, handle), "");
 }
