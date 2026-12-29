@@ -371,7 +371,7 @@ fn message_text_can_be_partially_selected_and_copied(cx: &mut TestAppContext) {
 
     let from = point(bounds.left() + px(4.), bounds.top() + px(10.));
     let to = point(
-        bounds.left() + px(bounds.size.width.0 * 0.45),
+        bounds.left() + bounds.size.width * 0.45,
         bounds.top() + px(10.),
     );
     cx.update_window(handle.into(), |_, window, cx| {
