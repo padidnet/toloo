@@ -421,11 +421,7 @@ fn run_tcp_loop(shared: Arc<Shared>, listener: TcpListener) {
 fn handle_tcp_connection(shared: Arc<Shared>, mut stream: TcpStream) {
     let _ = stream.set_nodelay(true);
     let mut session: Option<TcpSession> = None;
-    loop {
-        let packet = match read_tcp_packet(&mut stream, shared.tcp_mask) {
-            Ok(Some(packet)) => packet,
-            Ok(None) | Err(_) => break,
-        };
+    while let Ok(Some(packet)) = read_tcp_packet(&mut stream, shared.tcp_mask) {
         if !has_known_magic(&shared.config.stealth, &packet) {
             increment_dropped(&shared);
             continue;
