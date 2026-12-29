@@ -108,7 +108,7 @@ jobs:
       - name: Smoke test server help and version
         run: |
           ./target/release/toloo-server --help > /tmp/server-help.txt
-          grep -q 'Usage: toloo-server' /tmp/server-help.txt
+          grep -q 'toloo-server keygen' /tmp/server-help.txt
           ./target/release/toloo-server --version > /tmp/server-version.txt
           grep -q 'toloo-server ' /tmp/server-version.txt
           ./target/release/toloo-server keygen --host 127.0.0.1 --port 443 --out /tmp/relay.key > /tmp/relay.uri
@@ -118,7 +118,7 @@ jobs:
           file target/x86_64-unknown-linux-musl/release/toloo-server
           file target/x86_64-unknown-linux-musl/release/toloo-server | grep -Eq 'statically linked|static-pie linked'
           target/x86_64-unknown-linux-musl/release/toloo-server --help > /tmp/server-musl-help.txt
-          grep -q 'Usage: toloo-server' /tmp/server-musl-help.txt
+          grep -q 'toloo-server keygen' /tmp/server-musl-help.txt
           target/x86_64-unknown-linux-musl/release/toloo-server --version > /tmp/server-musl-version.txt
           grep -q 'toloo-server ' /tmp/server-musl-version.txt
 
