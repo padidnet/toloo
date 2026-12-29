@@ -157,9 +157,7 @@ fn validate_source(url: &str) -> Result<(), AssetError> {
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
     {
-        let host_end = rest
-            .find(|character| matches!(character, '/' | '?' | '#'))
-            .unwrap_or(rest.len());
+        let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         if host_end == 0 {
             return Err(AssetError::InvalidSource);
         }
