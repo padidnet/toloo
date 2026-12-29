@@ -7,7 +7,7 @@
 use gpui_kit::SharedString;
 
 use crate::bidi::{first_strong_direction, is_single_emoji};
-use crate::data::{Message, ROOM_COUNT, Room, generate_corpus};
+use crate::data::{Message, Room, generate_corpus};
 
 /// The complete client state for the mock milestone.
 pub struct ChatStore {
@@ -120,7 +120,7 @@ fn normalize(raw: &str) -> String {
 mod tests {
     use super::*;
     use crate::bidi::Direction;
-    use crate::data::RoomKind;
+    use crate::data::{ROOM_COUNT, RoomKind};
 
     #[test]
     fn seeded_store_has_full_corpus() {

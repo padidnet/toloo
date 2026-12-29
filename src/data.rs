@@ -860,6 +860,8 @@ fn generate_room(room_id: usize, pack: &LanguagePack, variant: usize, kind: Room
 
         let minutes = time_base + index as u32 * 2;
         let time = format!("{:02}:{:02}", (minutes / 60) % 24, minutes % 60);
+        let direction = first_strong_direction(&text);
+        let single_emoji = crate::bidi::is_single_emoji(&text);
 
         messages.push(Message {
             id: room_id as u64 * 1000 + index as u64 + 1,
@@ -867,8 +869,8 @@ fn generate_room(room_id: usize, pack: &LanguagePack, variant: usize, kind: Room
             text: SharedString::from(text),
             time: SharedString::from(time),
             own: false,
-            direction: first_strong_direction(&text),
-            single_emoji: crate::bidi::is_single_emoji(&text),
+            direction,
+            single_emoji,
         });
     }
 

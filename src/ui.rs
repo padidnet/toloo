@@ -6,7 +6,7 @@
 //! the composer's `InputState`; the view subscribes to `PressEnter` and room
 //! clicks, so keystrokes do not re-render the room or message lists.
 
-use gpui_kit::component::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FollowMode, FontWeight, Hsla, ListAlignment,
@@ -14,7 +14,6 @@ use gpui_kit::{
     uniform_list,
 };
 
-use crate::data::Room;
 use crate::store::ChatStore;
 use crate::theme;
 
@@ -114,11 +113,13 @@ impl ChatView {
         let room_list = uniform_list(
             "room-list",
             self.store.room_count(),
-            cx.processor(move |this: &mut ChatView, range, _window, _cx| {
-                range
-                    .map(|ix| render_room_row(this, ix, &weak))
-                    .collect::<Vec<_>>()
-            }),
+            cx.processor(
+                move |this: &mut ChatView, range: std::ops::Range<usize>, _window, _cx| {
+                    range
+                        .map(|ix| render_room_row(this, ix, &weak))
+                        .collect::<Vec<_>>()
+                },
+            ),
         )
         .w_full()
         .h_full();
@@ -160,7 +161,7 @@ impl ChatView {
                                     .text_color(theme::text_muted())
                                     .child(format!(
                                         "{} rooms · {} languages",
-                                        this.store.room_count(),
+                                        self.store.room_count(),
                                         crate::data::LANGUAGE_COUNT
                                     )),
                             ),
@@ -493,10 +494,11 @@ fn render_message(this: &ChatView, ix: usize) -> AnyElement {
     let is_rtl = message.direction.is_rtl();
     let is_single_emoji = message.single_emoji;
     let author = message.author.clone();
+    let sender_initial = author.chars().next().unwrap_or('?').to_string();
     let text = message.text.clone();
     let time = message.time.clone();
 
-    let mut bubble = div()
+    let bubble = div()
         .max_w(relative(0.68))
         .flex()
         .flex_col()
@@ -569,7 +571,6 @@ fn render_message(this: &ChatView, ix: usize) -> AnyElement {
     if is_own {
         row.justify_end().child(bubble)
     } else {
-        let sender_initial = author.chars().next().unwrap_or('?').to_string();
         row.justify_start()
             .child(
                 div()

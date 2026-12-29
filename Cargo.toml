@@ -6,7 +6,6 @@ rust-version = "1.85"
 description = "Toloo — a blazing-fast, text-first chat client"
 license = "MIT"
 repository = "https://github.com/padidnet/toloo"
-homepage = "https://github.com/padidnet/toloo"
 publish = false
 
 [dependencies]
