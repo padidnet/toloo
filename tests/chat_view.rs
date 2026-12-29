@@ -2,7 +2,7 @@ use gpui_kit::base::Root;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::prelude::*;
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::*;
+use gpui_kit::{App, Entity, TestAppContext, WindowHandle, px, size};
 use toloo::bidi::Direction;
 use toloo::ui::ChatView;
 
