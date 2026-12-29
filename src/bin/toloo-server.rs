@@ -237,8 +237,12 @@ fn run_daemon(options: Options) -> Result<(), String> {
         config
     };
 
-    let pool = StoragePool::open_with_capacity(&options.pool, options.capacity)
-        .map_err(|error| error.to_string())?;
+    let pool = StoragePool::open_with_snapshot(
+        &options.pool,
+        options.pool.with_file_name("index.snap"),
+        options.capacity,
+    )
+    .map_err(|error| error.to_string())?;
     let router = Router::for_profile(options.profile, options.max_devices);
     let stats = DashboardStats {
         pool_capacity_bytes: pool.stats().capacity_bytes,

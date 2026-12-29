@@ -172,14 +172,28 @@ pub struct StoragePool {
 }
 
 impl StoragePool {
-    /// Open or create a pool with the default 64 MiB capacity.
+    /// Open or create a pool with the default 64 MiB capacity and `index.snap`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, PoolError> {
-        Self::open_with_capacity(path, DEFAULT_CAPACITY)
+        let path = path.as_ref();
+        let snapshot_path = path.with_file_name("index.snap");
+        Self::open_with_snapshot(path, snapshot_path, DEFAULT_CAPACITY)
     }
 
     /// Open or create a pre-allocated pool of at least `capacity` bytes.
     pub fn open_with_capacity(path: impl AsRef<Path>, capacity: u64) -> Result<Self, PoolError> {
         let path = path.as_ref();
+        let snapshot_path = path.with_extension("snap");
+        Self::open_with_snapshot(path, snapshot_path, capacity)
+    }
+
+    /// Open or create a pool with an explicit snapshot path.
+    pub fn open_with_snapshot(
+        path: impl AsRef<Path>,
+        snapshot_path: impl AsRef<Path>,
+        capacity: u64,
+    ) -> Result<Self, PoolError> {
+        let path = path.as_ref();
+        let snapshot_path = snapshot_path.as_ref().to_path_buf();
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -198,7 +212,6 @@ impl StoragePool {
         }
         let mmap = unsafe { MmapOptions::new().len(capacity as usize).map_mut(&file)? };
 
-        let snapshot_path = path.with_extension("snap");
         let mut pool = Self {
             _file: file,
             mmap,
