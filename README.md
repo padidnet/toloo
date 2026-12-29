@@ -87,14 +87,14 @@ Release gates in `tests/performance.rs` fail if average scroll frames exceed 4 m
 
 ## Release
 
-Pushing a `v*` tag runs `.github/workflows/release.yml`. The matrix builds and packages release binaries for Linux x86_64, macOS arm64, and Windows x86_64, uploads each archive as a workflow artifact, and then a single `publish` job downloads all assets and creates one GitHub release with generated release notes:
+Pushing a `v*` tag runs `.github/workflows/release.yml`. The matrix builds and packages release binaries for Linux x86_64, macOS x86_64 (runs on Apple Silicon via Rosetta 2), and Windows x86_64, uploads each archive as a workflow artifact, and then a single `publish` job downloads all assets and creates one GitHub release with generated release notes:
 
 ```bash
 git tag v0.1.0
 git push origin v0.1.0
 ```
 
-Expected assets: `toloo-v0.1.0-linux-x86_64.tar.gz`, `toloo-v0.1.0-macos-arm64.tar.gz`, and `toloo-v0.1.0-windows-x86_64.zip`.
+Expected assets: `toloo-v0.1.0-linux-x86_64.tar.gz`, `toloo-v0.1.0-macos-x86_64.tar.gz`, and `toloo-v0.1.0-windows-x86_64.zip`.
 
 ## Roadmap
 
