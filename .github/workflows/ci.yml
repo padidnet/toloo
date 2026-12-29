@@ -112,7 +112,7 @@ jobs:
           ./target/release/toloo-server --version > /tmp/server-version.txt
           grep -q 'toloo-server ' /tmp/server-version.txt
           file target/x86_64-unknown-linux-musl/release/toloo-server
-          file target/x86_64-unknown-linux-musl/release/toloo-server | grep -q 'statically linked'
+          file target/x86_64-unknown-linux-musl/release/toloo-server | grep -Eq 'statically linked|static-pie linked'
           target/x86_64-unknown-linux-musl/release/toloo-server --help > /tmp/server-musl-help.txt
           grep -q 'Usage: toloo-server' /tmp/server-musl-help.txt
           target/x86_64-unknown-linux-musl/release/toloo-server --version > /tmp/server-musl-version.txt

@@ -129,7 +129,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           cp target/x86_64-unknown-linux-musl/release/toloo-server dist/toloo-server
-          file dist/toloo-server | grep -q 'statically linked'
+          file dist/toloo-server | grep -Eq 'statically linked|static-pie linked'
           tar -czf "toloo-server-${{ github.ref_name }}-linux-x86_64-musl.tar.gz" -C dist toloo-server
 
       - name: Upload packaged server artifact
