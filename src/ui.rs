@@ -266,7 +266,7 @@ impl ChatView {
             )
     }
 
-    fn render_messages(&self, cx: &mut Context<Self>) -> Div {
+    fn render_messages(&self, cx: &mut Context<Self>) -> AnyElement {
         let message_list = list(
             self.message_list.clone(),
             cx.processor(move |this: &mut ChatView, ix: usize, _window, _cx| {
@@ -285,6 +285,7 @@ impl ChatView {
             .w_full()
             .bg(theme::canvas())
             .child(message_list)
+            .into_any_element()
     }
 
     fn render_composer(&self, cx: &mut Context<Self>) -> Div {
