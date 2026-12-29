@@ -43,8 +43,8 @@ pub const EVENT_TYPE_CONTACT_CARD: u16 = 0x0007;
 pub const EVENT_TYPE_POLL: u16 = 0x0010;
 /// Core messaging: poll vote.
 pub const EVENT_TYPE_POLL_VOTE: u16 = 0x0011;
-/// Identity: node metadata.
-pub const EVENT_TYPE_NODE_META: u16 = 0x0101;
+/// Identity: user metadata.
+pub const EVENT_TYPE_USER_META: u16 = 0x0101;
 /// Trust: vouch for a target public key.
 pub const EVENT_TYPE_TRUST_VOUCH: u16 = 0x0102;
 /// Trust: flag a target public key.
@@ -95,8 +95,8 @@ pub enum EventType {
     Poll,
     /// `0x0011` poll vote.
     PollVote,
-    /// `0x0101` node metadata.
-    NodeMeta,
+    /// `0x0101` user metadata.
+    UserMeta,
     /// `0x0102` trust vouch.
     TrustVouch,
     /// `0x0103` trust flag.
@@ -138,7 +138,7 @@ impl EventType {
             EVENT_TYPE_CONTACT_CARD => Some(Self::ContactCard),
             EVENT_TYPE_POLL => Some(Self::Poll),
             EVENT_TYPE_POLL_VOTE => Some(Self::PollVote),
-            EVENT_TYPE_NODE_META => Some(Self::NodeMeta),
+            EVENT_TYPE_USER_META => Some(Self::UserMeta),
             EVENT_TYPE_TRUST_VOUCH => Some(Self::TrustVouch),
             EVENT_TYPE_TRUST_FLAG => Some(Self::TrustFlag),
             EVENT_TYPE_CURATOR_LIST => Some(Self::CuratorList),
@@ -168,7 +168,7 @@ impl EventType {
             Self::ContactCard => EVENT_TYPE_CONTACT_CARD,
             Self::Poll => EVENT_TYPE_POLL,
             Self::PollVote => EVENT_TYPE_POLL_VOTE,
-            Self::NodeMeta => EVENT_TYPE_NODE_META,
+            Self::UserMeta => EVENT_TYPE_USER_META,
             Self::TrustVouch => EVENT_TYPE_TRUST_VOUCH,
             Self::TrustFlag => EVENT_TYPE_TRUST_FLAG,
             Self::CuratorList => EVENT_TYPE_CURATOR_LIST,

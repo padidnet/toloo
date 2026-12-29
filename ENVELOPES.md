@@ -16,9 +16,8 @@ The short version:
   still an `EVENT`; a large `ROOM` state checkpoint is still a `ROOM` envelope.
 - Wire session requests, storage index entries, cache files, and QR pagination
   fragments are transport/internal framing, not envelopes.
-- There is no `BUNDLE` envelope and no `ASSET_CHUNK` envelope. A `.toloo` file is
-  a serialization of envelope(s), and `toloo://` is URL-safe serialization of
-  envelope(s). Media/assets live outside envelopes behind `AssetSource`
+- `.toloo` files and `toloo://` URIs are two serialization forms of envelopes,
+  not separate objects. Media bytes live outside envelopes behind `AssetSource`
   references.
 
 ---
@@ -96,7 +95,7 @@ objects into `USER`:
 
 | Code | Class | Authority / owner | Lifecycle | Purpose |
 | --- | --- | --- | --- | --- |
-| `0x01` | **USER** | The user's own identity key | Latest-wins / revisioned | Self-authored identity and profile data |
+| `0x01` | **USER** | The user's own identity key | Latest-wins / revisioned | Self-authored identity, profile, and personal status data |
 | `0x02` | **TRUST** | The issuer/attester/curator | Statements; lists latest-wins | Reputation, vouch/flag, curated allow/block feeds |
 | `0x03` | **ROOM** | The room authority key (`room_pk`) | Versioned state + room-scoped statements | Room metadata, rules, membership, moderation, announcements, rotation, forks, checkpoints |
 | `0x04` | **EVENT** | The author + room authority where applicable | Append-only / Depth 1→2→3; ephemeral option | Chat/private interactions: messages, reactions, polls, cards, etc. |
@@ -111,14 +110,15 @@ different meanings:
 
 - **`CuratorList`** is a signed trust/policy feed: it states what someone
   considers allowed or blocked. It belongs under **TRUST**, not `USER`.
-- **`AssetMarket`** and **`AppMarket`** are signed catalogs pointing to external
-  market/app directories (`market.json`, `apps.json`) via `AssetSource`. They
-  are published by an issuer but are not identity data and not trust
+- **`AssetMarket`** and **`AppMarket`** are signed directory pointers to
+  external market/app manifests (`market.json`, `apps.json`) fetched through
+  `AssetSource`. Those manifests are UTF-8 JSON files, not binary envelopes.
+  They are published by an issuer but are not identity data and not trust
   judgements. They belong under **DIRECTORY**.
 - **`RelayAnnounce`** is a service/endpoint announcement (a backup relay URI),
   not a user's personal profile. It is a discovery/service record; put it under
   **DIRECTORY**.
-- **`NodeMeta`** is the user's self-described identity/profile (display name,
+- **`UserMeta`** is the user's self-described identity/profile (display name,
   avatar reference, encryption key, optional profile metadata). It is the
   canonical **USER** type.
 
@@ -177,13 +177,29 @@ room authority and referencing the original room key plus a fork point
 authorization over the original room; clients decide whether to follow it.
 `RoomFork` is small, versioned, and never needs a 296-byte event header.
 
+### Room announcements, personal channels, and stories
+
+- **Room announcements** are retained as `ROOM` type `RoomAnnounce` (0x0006):
+  authored by the room authority key and displayed as the room's official
+  announcement surface (channel 0 by default). They are not user-authored
+  `EVENT` messages.
+- **Personal channels** need no new class or type. A personal broadcast channel
+  is simply an ordinary `ROOM` whose authority key belongs to the user (one
+  owner), using `RoomMeta`, `RoomRules`, `RoomAnnounce`, and normal `EVENT`
+  content as desired. This keeps moderation/permissions/retention uniform.
+- **Personal status / stories** are self-authored profile data. This document
+  adds `USER` type `UserStatus` (0x0002) as a latest-wins status/story pin with
+  an optional expiry and optional media reference. It replaces the previous
+  status/story pointer while it is current; it is not a room message stream.
+  A multi-post personal feed is better represented as that user's personal
+  `ROOM`, not a new envelope class.
+
 ### What is deliberately not an envelope class?
 
 | Thing | Why not a class |
 | --- | --- |
-| Media/file blobs | Not protocol objects. `Message` carries metadata and `AssetSource` references; bytes are fetched externally. |
-| Asset chunks | No protocol-level asset transport. No `ASSET_CHUNK` class. |
-| Bundle/manifest container | `.toloo` is a serialization of envelopes, not an envelope itself. No `BUNDLE` class. |
+| Media/file bytes | Not protocol objects. `Message` carries metadata and `AssetSource` references; bytes are fetched externally. |
+| External manifests and list feeds | `market.json`, `apps.json`, and curator list files are external UTF-8 JSON referenced by BLAKE3 hash; they are not envelopes. |
 | Wire request/response frames | Multiplexed transport session messages are not persisted/gossiped domain objects. |
 | Database indexes, snapshots, caches | Storage internals; not portable signed data. |
 | Private keys | Local secrets; never plain envelopes. Encrypted backup blobs are local files/opaque payloads, not protocol objects. |
@@ -472,12 +488,12 @@ UTF-8 lengths in bytes unless marked otherwise. Integers are little-endian.
 
 Authority: `signer_pk` is the user's identity key. Latest-wins by revision.
 
-#### `0x0001` NodeMeta
+#### `0x0001` UserMeta
 
 Self-authored identity/profile record.
 
 ```text
-USER NodeMeta payload:
+USER UserMeta payload:
 Offset  Size  Field             Type       Meaning
 ──────────────────────────────────────────────────────────────────────────
 +0x00   1 B   name_len           u8         Display-name UTF-8 length (0..255)
@@ -504,6 +520,25 @@ Example payload bytes for name `"Alice"`, avatar `tl/avatar.webp`:
 
 Hosting/endpoints are not duplicated here; service/relay announcements use
 DIRECTORY `RelayAnnounce`.
+
+#### `0x0002` UserStatus
+
+Latest-wins personal status or story pin (self-authored profile data).
+
+```text
+Offset  Size  Field             Type        Meaning
+──────────────────────────────────────────────────────────────────────────
++0x00   8 B   expires_at_ms     u64 (LE)   0 = no expiry; otherwise local
+                                          display expiry
++0x08   ...   text              Text        Status/story caption
++..     1 B   has_media         u8          0 or 1
++..     32 B  media_hash       [u8; 32]    Present if has_media == 1
++..     ...   media_source      AssetSource Present if has_media == 1
+```
+
+`UserStatus` is a single current status per identity (revisioned). Temporary
+stories are represented by setting `expires_at_ms`; clients hide expired ones
+locally. A sequence of posts belongs in a personal `ROOM`.
 
 ### 6.2 TRUST class (`0x02`)
 
@@ -947,6 +982,55 @@ vouch/flag/allow-block judgement (though a consumer may choose to trust the
 publisher). The manifest itself is external and verified by hash; relays do not
 fetch it.
 
+#### External manifests: `market.json` and `apps.json`
+
+`AssetMarket` and `AppMarket` are binary envelopes containing a **pointer**;
+their targets are external **UTF-8 JSON** files, not binary envelopes and not
+stored in the room log.
+
+Both manifests are pinned by the envelope's `blake3_hash`:
+
+- `market.json` — maximum 256 KiB, UTF-8 JSON:
+  ```json
+  {
+    "version": 1,
+    "kind": "sticker",
+    "name": "Example Pack",
+    "items": [
+      {
+        "id": "wave-1",
+        "name": "Wave",
+        "blake3": "<64 lowercase hex>",
+        "sources": ["tl/pack/wave.webp"]
+      }
+    ]
+  }
+  ```
+- `apps.json` — maximum 512 KiB, UTF-8 JSON:
+  ```json
+  {
+    "version": 1,
+    "name": "Example Apps",
+    "apps": [
+      {
+        "id": "notes",
+        "name": "Notes",
+        "entry": "https://apps.example/notes/index.html",
+        "icon_blake3": "<64 lowercase hex>",
+        "manifest_blake3": "<64 lowercase hex>"
+      }
+    ]
+  }
+  ```
+
+Clients fetch external manifests only when the user opens/installs the
+directory entry, using `AssetSource` mirrors and optional HTTP caching (ETag).
+They verify the raw file bytes against the signed envelope's `blake3_hash`
+before parsing, enforce the size/schema limits, and never let a manifest make a
+relay fetch on its behalf. Curator list feeds referenced by `CuratorList` use
+the same external JSON model (UTF-8 JSON, size-capped, hash-pinned). Only the
+small pointer envelopes travel over gossip/wire.
+
 ---
 
 ### 6.6 REPORT class (`0x06`)
@@ -1033,12 +1117,13 @@ reputation score, and no protocol-level global ban list is built in.
 
 ## 8. `.toloo` files, `toloo://` URIs, and QR pagination
 
-There is no `BUNDLE` envelope. Both formats serialize the same envelopes.
+`.toloo` files and `toloo://` URIs are two serialization forms of the same
+envelopes.
 
 ### `.toloo` file
 
 A `.toloo` file is a raw envelope stream / dump — the same serialized envelope
-records used in the local database. It is not a new object type.
+records used in the local database.
 
 - Binary sequence of envelopes; each envelope is self-delimiting via its
   12-byte shell `body_len` (or an explicit record length prefix if the file
@@ -1048,7 +1133,8 @@ records used in the local database. It is not a new object type.
   validation as wire/network input.
 - Dedup uses class-aware envelope IDs; stale revisions are rejected; invalid
   signatures are rejected individually.
-- No manifest envelope and no trust in file-level metadata is needed.
+- The importer validates each envelope directly; file-level metadata is not
+  trusted.
 
 ### `toloo://` URI
 
@@ -1063,7 +1149,7 @@ toloo://<urlsafe-base64(zstd-compress(envelope_bytes))>
   URL-safe separator (`.`), preserving the original segment order; each
   segment decodes and validates individually.
 - `.toloo` files are the bulk/binary form; `toloo://` is the shareable text
-  form. Neither adds an envelope class.
+  form; both contain envelopes directly.
 - Importing a URI never auto-fetches external URLs or assets.
 
 ### QR pagination
@@ -1147,10 +1233,14 @@ Reserved type range:
 | Envelope classes | `USER`, `TRUST`, `ROOM`, `EVENT`, `DIRECTORY`, `REPORT` |
 | Trust / reputation | Separate `TRUST` class (`TrustVouch`, `TrustFlag`, `CuratorList`) |
 | Forks | Reintroduce as `ROOM` type `RoomFork`; distinct from `RoomRotate` |
+| User identity type | `USER` type `UserMeta` |
+| Personal status/story | `USER` type `UserStatus`; personal broadcast channel = ordinary user-owned `ROOM` |
+| Room announcements | `ROOM` type `RoomAnnounce` (room authority key, official channel) |
 | CuratorList | `TRUST`, not `USER` |
 | AssetMarket / AppMarket / RelayAnnounce | `DIRECTORY`, not `USER` / `TRUST` |
-| Media/assets | No envelope class; `Message` metadata + `AssetSource` references |
-| Bundle / container | No `BUNDLE`; `.toloo` = raw envelope stream; `toloo://` = URL-safe serialization |
+| Directory manifests | External UTF-8 JSON (`market.json`, `apps.json`), BLAKE3-pinned; not binary envelopes |
+| Media payload | `Message` metadata + `AssetSource` references; bytes fetched externally |
+| File/URI serialization | `.toloo` = raw envelope stream; `toloo://` = URL-safe serialization |
 | QR pagination | Transport fragmentation of a URI, not an envelope |
 | Event header | 296-byte EVENT profile only; other classes use compact signed 128-byte profile |
 | Report payload | Encrypted to issuer, larger class ceiling, not gossiped |
