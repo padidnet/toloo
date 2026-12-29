@@ -499,7 +499,10 @@ mod tests {
     #[test]
     fn rejects_bad_lengths_version_and_future_timestamp() {
         let signing_key = test_signing_key(9);
-        let mut header = EnvelopeHeader::default();
+        let mut header = EnvelopeHeader {
+            timestamp_ms: U64::new(1_800_000_000_000),
+            ..Default::default()
+        };
         let bytes = build_depth1_envelope(&mut header, b"payload", &signing_key, 0).unwrap();
         let envelope = parse_envelope(&bytes).unwrap();
         assert!(envelope.verify(1_000, 0).is_err());
