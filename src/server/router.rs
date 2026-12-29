@@ -1,5 +1,9 @@
 //! Session router: bounded per-identity device slots, LRU eviction, replay
 //! filtering, and a global u32 pubkey alias table.
+//!
+//! TODO(perf): replace the thread-per-connection fallback with Linux io_uring
+//! registered 4 KiB buffers and SO_ZEROCOPY, keeping epoll + pread/pwrite for
+//! OpenWrt kernels without io_uring.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

@@ -15,6 +15,8 @@ The client starts with no data by default; pass `--mock` to launch the standalon
 - **Local sending.** Type in the composer and press `Enter` (or click **Send**) to append a message to the active room. The room preview, timestamp, and message list update immediately. Empty messages are ignored.
 - **Live byte-budget ring.** The composer shows a circular budget indicator above **Send**. It counts UTF-8 bytes (3,800 B per public message, 3,720 B plaintext + 80 B crypto overhead per encrypted DM), turns amber above 88%, turns red when a message needs multiple parts, and reports the part count.
 - **Local redb storage backend.** `LocalStore` persists identity keys, cached X25519 pair keys, TOFU pins, room message rows, and byte-offset sync cursors in a 4 KiB page-aligned redb B-tree.
+- **Relay storage and routing core.** `StoragePool` pre-allocates and maps `pool.dat` with `fallocate`/`mmap2`, appends fixed-header envelopes, upgrades Depth 2/3 signatures in-place, and maintains a flat `Box<[u64]>` Struct-of-Arrays index with `index.snap` checkpoints. `Router` enforces device-slot limits (4 per identity for `--profile server`, 2 for `--profile router`), LRU eviction, global u32 room/peer aliases, and a 60-second Bloom replay filter.
+- **Stealth relay transport.** `toloo-server keygen` creates per-relay magic headers H1..H4, S1/S2 padding lengths, junk packet settings, and a benign mimic template embedded in a `toloo://relay/...` invite URI. `toloo-server uri` reprints the URI from a key file. The transport implements Noise_IKpsk2, junk pre-packets, silent scanner drops, handshake response timestamps, multiplexed frame headers with masked TCP lengths, RESUME/SYNC_SLICE codecs, UDP + TCP listeners, and an optional `--tui` ratatui dashboard.
 - **Frozen v3 protocol core.** `src/proto/` implements the 296-byte zerocopy envelope header, BLAKE3 eid/PoW, Ed25519 Depth 1/2/3 signatures with batch verification, cold dual-decryption X25519/ChaCha20-Poly1305 DMs, and live budget math.
 - **Selectable message text.** Message bodies use native GPUI text selection, so dragging selects partial text inside a message (or across visible messages) and copies it with the platform copy shortcut.
 - **Message multi-selection.** Click messages to toggle selection, Shift-click to select a contiguous range, or hover a row to reveal its checkbox. Selected messages show a highlighted row/bubble and a selection toolbar with **Cancel**, **Copy**, and **Delete** actions.
@@ -40,6 +42,12 @@ cargo run --release
 cargo build --release --no-default-features --features server --bin toloo-server
 ./target/release/toloo-server --help
 ./target/release/toloo-server --version
+
+# Relay key/URI generation and daemon options
+./target/release/toloo-server keygen --host relay.example.org --port 443 --out relay.key
+./target/release/toloo-server uri --config relay.key
+./target/release/toloo-server --config relay.key --pool pool.dat --tui
+./target/release/toloo-server --profile router --max-devices-per-identity 2
 ```
 
 ## Install on Arch Linux
@@ -88,10 +96,13 @@ The test suite covers:
 src/
 ├── lib.rs                  # Exports proto, net, and feature-gated client/server modules
 ├── proto/                  # Shared core: envelope, BLAKE3 eid/PoW, Ed25519, DMs, budget math
-├── net/                    # Shared transport (TODO: Noise_IKpsk2, frames, RESUME, SYNC_SLICE)
+├── net/                    # Noise_IKpsk2, stealth URI/framing, RESUME/SYNC_SLICE, replay filter
+│   ├── mod.rs
+│   ├── stealth.rs
+│   └── noise.rs
 ├── bin/
 │   ├── toloo.rs            # GPUI client binary (required-features = ["client"])
-│   └── toloo-server.rs     # Relay entry point (help/version stub; TODO: daemon)
+│   └── toloo-server.rs     # Relay daemon with keygen/uri subcommands and --tui
 ├── client/                 # Feature-gated GPUI client
 │   ├── mod.rs
 │   ├── theme.rs
@@ -99,22 +110,23 @@ src/
 │   ├── data.rs
 │   ├── store.rs            # ChatStore + local redb LocalStore backend
 │   └── ui.rs               # Sidebar, selection toolbar, message list, budget ring, composer
-└── server/                 # Feature-gated relay stubs (TODO: pool, router, tui)
+└── server/                 # Feature-gated relay core
     ├── mod.rs
-    ├── pool.rs
-    ├── router.rs
-    └── tui.rs
+    ├── pool.rs             # fallocate + mmap flat log + SoA index + index.snap
+    ├── router.rs           # sessions, device limits/LRU, alias table, replay filter
+    └── tui.rs              # Optional ratatui operator dashboard
 ```
 
 | Path | Role |
 | --- | --- |
 | `src/lib.rs` | Crate facade with `proto`, `net`, `#[cfg(feature = "client")] client`, and `#[cfg(feature = "server")] server`. |
 | `src/bin/toloo.rs` | Desktop entry point; supports `--mock` and `--help`. |
-| `src/bin/toloo-server.rs` | Server entry point; currently help/version output only. |
+| `src/bin/toloo-server.rs` | Relay daemon entry point; `keygen`, `uri`, headless UDP/TCP listeners, `--tui`, `--profile`. |
 | `src/client/ui.rs` | `ChatView`: sidebar, selection toolbar, virtualized message list, message actions, budget ring, composer. |
 | `src/client/store.rs` | `ChatStore` mock/empty state and `LocalStore` redb persistence backend. |
-| `src/proto/` | Frozen v3 envelope, PoW/eid/signatures, DM encryption/decryption, live budget math. |
-| `src/net/`, `src/server/` | TODO stubs for the upcoming transport and relay implementation. |
+| `src/proto/` | Frozen v3 envelope, PoW/eid/signatures, DM encryption/decryption, live budget math, 4 KiB zstd dictionary. |
+| `src/net/` | Stealth invite URI, Noise_IKpsk2 handshake/data helpers, masked frames, RESUME/SYNC_SLICE, replay Bloom filter. |
+| `src/server/` | Zero-copy storage pool, device-slot router/aliases, ratatui dashboard. |
 | `tests/chat_view.rs` | Headless GPUI interaction, selection, budget, empty-state, IME, virtualization, and scroll tests. |
 | `tests/performance.rs` | Headless frame-budget benchmarks for scroll, room switch, and send. |
 
@@ -152,10 +164,17 @@ git push origin v0.1.0
 
 Expected assets: `toloo-v0.1.0-linux-x86_64.tar.gz`, `toloo-v0.1.0-macos-x86_64.tar.gz`, `toloo-v0.1.0-windows-x86_64.zip`, and the static `toloo-server-v0.1.0-linux-x86_64-musl.tar.gz`.
 
+Manual releases can be started from the Actions tab (`Release` → `Run workflow`) or with `gh`. The `tag` input is created automatically by GitHub if it does not exist, and individual targets can be enabled or disabled:
+
+```bash
+# Linux-only test release: creates v0.2.2, publishes Linux, updates Arch package
+gh workflow run release.yml   -f tag=v0.2.2 -f linux=true -f macos=false -f windows=false -f server=false
+```
+
 The `sync-arch-package` job calls `.github/workflows/update-arch-package.yml` with a write-enabled deploy key (`PACKAGES_ARCHLINUX_DEPLOY_KEY`). It updates `toloo-bin`'s version and checksums in `padidnet/packages-archlinux` as soon as the Linux release asset exists, pushes the commit as `padidadmin`, and that push triggers the signed Arch package build, Pages deployment, and live installation verification.
 
 ## Roadmap
 
-1. **Foundation milestone (this repo state):** dual binary targets, frozen v3 protocol envelope and DM primitives, live budget ring, redb local storage, and a server help/version stub.
-2. **Transport + relay milestone:** implement Noise_IKpsk2 frames, RESUME, SYNC_SLICE, the storage pool, router, optional TUI, and wire the client sync path into incremental `ListState::splice` updates.
+1. **Foundation milestone (this repo state):** dual binary targets, frozen v3 protocol envelope and DM primitives, live budget ring, redb local storage, stealth Noise_IKpsk2 transport, zero-copy relay pool, device-slot router, keygen/uri CLI, and optional TUI.
+2. **Transport + relay follow-up:** wire the client sync path into incremental `ListState::splice` updates, complete 0-RTT state handoff on resume, and add Linux io_uring/SO_ZEROCOPY with ephemeral epoll fallback.
 3. **Mobile + web:** validate GPUI's IME, RTL shaping, and frame pacing on Android/iOS, and evaluate the mini-app web renderer separately before committing to a single mobile stack.
