@@ -16,27 +16,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build:
-    name: Build ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
+  build-linux:
+    name: Build linux-x86_64
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
-
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            name: linux-x86_64
-          - os: macos-15-intel
-            name: macos-x86_64
-          - os: windows-latest
-            name: windows-x86_64
 
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Linux dependencies
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -50,6 +38,85 @@ jobs:
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
             mesa-vulkan-drivers
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux-x86_64
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/release/toloo dist/toloo
+          tar -czf "toloo-${{ github.ref_name }}-linux-x86_64.tar.gz" -C dist toloo
+
+      - name: Upload packaged artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: toloo-linux-x86_64
+          path: toloo-${{ github.ref_name }}-linux-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-linux:
+    name: Publish Linux release
+    needs: build-linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Download Linux release asset
+        uses: actions/download-artifact@v4
+        with:
+          name: toloo-linux-x86_64
+          path: dist
+
+      - name: Publish Linux release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+          asset="dist/toloo-${TAG}-linux-x86_64.tar.gz"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$asset" --clobber
+          else
+            gh release create "$TAG" "$asset" --verify-tag --title "$TAG" --generate-notes
+          fi
+
+  sync-arch-package:
+    name: Update Arch package
+    needs: publish-linux
+    uses: ./.github/workflows/update-arch-package.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets: inherit
+
+  build-extras:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    continue-on-error: true
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            name: macos-x86_64
+          - os: windows-latest
+            name: windows-x86_64
+
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -87,33 +154,44 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  publish:
-    name: Publish GitHub release
-    needs: build
+  publish-extras:
+    name: Publish macOS and Windows releases
+    needs: [publish-linux, build-extras]
+    if: ${{ always() && needs.publish-linux.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
 
     steps:
-      - name: Download release assets
+      - name: Download macOS artifact
         uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
+          name: toloo-macos-x86_64
           path: dist
-          merge-multiple: true
 
-      - name: List release assets
-        run: ls -l dist
-
-      - name: Publish release
-        uses: softprops/action-gh-release@v2
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
-          files: dist/toloo-${{ github.ref_name }}-*
-          generate_release_notes: true
-          fail_on_unmatched_files: true
+          name: toloo-windows-x86_64
+          path: dist
 
-  sync-arch-package:
-    name: Update Arch package
-    needs: publish
-    uses: ./.github/workflows/update-arch-package.yml
-    with:
-      tag: ${{ github.ref_name }}
-    secrets: inherit
+      - name: Upload available extra platform assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          existing=()
+          for file in \
+            "dist/toloo-${TAG}-macos-x86_64.tar.gz" \
+            "dist/toloo-${TAG}-windows-x86_64.zip"; do
+            if [ -f "$file" ]; then
+              existing+=("$file")
+            fi
+          done
+          if [ "${#existing[@]}" -eq 0 ]; then
+            echo "No macOS or Windows artifacts were built; skipping upload."
+            exit 0
+          fi
+          gh release upload "$TAG" "${existing[@]}" --clobber

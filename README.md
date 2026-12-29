@@ -100,7 +100,7 @@ Release gates in `tests/performance.rs` fail if average scroll frames exceed 4 m
 
 ## Release
 
-Pushing a `v*` tag runs `.github/workflows/release.yml`. The matrix builds and packages release binaries for Linux x86_64, macOS x86_64 (runs on Apple Silicon via Rosetta 2), and Windows x86_64, uploads each archive as a workflow artifact, and then a single `publish` job downloads all assets and creates one GitHub release with generated release notes:
+Pushing a `v*` tag runs `.github/workflows/release.yml`. The workflow builds and packages release binaries for Linux x86_64, macOS x86_64 (runs on Apple Silicon via Rosetta 2), and Windows x86_64. As soon as the Linux build finishes, `publish-linux` creates (or updates) the GitHub release with the Linux archive and generated release notes, and the `sync-arch-package` job immediately updates the Arch package. macOS and Windows builds run in parallel as best-effort extras; if they succeed, `publish-extras` attaches their archives to the existing release, and if they fail or get cancelled due to runner pressure, the Linux release and Arch package still complete:
 
 ```bash
 git tag v0.1.0
@@ -109,7 +109,7 @@ git push origin v0.1.0
 
 Expected assets: `toloo-v0.1.0-linux-x86_64.tar.gz`, `toloo-v0.1.0-macos-x86_64.tar.gz`, and `toloo-v0.1.0-windows-x86_64.zip`.
 
-After the release is published, the `sync-arch-package` job calls `.github/workflows/update-arch-package.yml` with a write-enabled deploy key (`PACKAGES_ARCHLINUX_DEPLOY_KEY`). It updates `toloo-bin`'s version and checksums in `padidnet/packages-archlinux`, pushes the commit as `padidadmin`, and that push triggers the signed Arch package build, Pages deployment, and live installation verification.
+The `sync-arch-package` job calls `.github/workflows/update-arch-package.yml` with a write-enabled deploy key (`PACKAGES_ARCHLINUX_DEPLOY_KEY`). It updates `toloo-bin`'s version and checksums in `padidnet/packages-archlinux` as soon as the Linux release asset exists, pushes the commit as `padidadmin`, and that push triggers the signed Arch package build, Pages deployment, and live installation verification.
 
 ## Roadmap
 
