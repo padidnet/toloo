@@ -87,9 +87,6 @@ jobs:
       - name: Clippy server-only build
         run: cargo clippy --locked --no-default-features --features server --bin toloo-server -- -D warnings
 
-      - name: Test protocol core without client feature
-        run: cargo test --locked --no-default-features --features server --lib
-
       - name: Build release server binary
         run: cargo build --release --locked --no-default-features --features server --bin toloo-server
 

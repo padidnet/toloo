@@ -7,7 +7,8 @@ use gpui_kit::{
     WindowHandle, point, px, size,
 };
 use toloo::client::bidi::Direction;
-use toloo::client::ui::ChatView;
+use toloo::client::ui::{ChatView, ClientOptions};
+use toloo::proto::ChatMode;
 
 fn mount(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<ChatView>) {
     cx.update(gpui_kit::init);
@@ -634,4 +635,73 @@ fn right_clicking_a_message_opens_actions_and_copies_text(cx: &mut TestAppContex
             .unwrap_or_default()
     });
     assert_eq!(clipboard, text);
+}
+
+#[gpui_kit::test]
+fn composer_budget_tracks_public_and_private_limits(cx: &mut TestAppContext) {
+    let (handle, view) = mount(cx);
+    let long_text = "a".repeat(3801);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("composer", cx);
+        let input = view.read(cx).input().clone();
+        input.update(cx, |state, cx| state.set_value(long_text, window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.budget().parts, 2);
+        assert!(view.budget().exceeded);
+        assert!(view.budget().is_exceeded());
+        assert_eq!(view.budget().parts_label(), "2 messages");
+    });
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("composer-budget-ring").visible());
+        assert!(window.find("composer-budget-parts").visible());
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        view.update(cx, |view, cx| view.set_chat_mode(ChatMode::PrivateDm, cx));
+        let budget = view.read(cx).budget();
+        assert_eq!(budget.max_plaintext_bytes, 3720);
+        assert_eq!(budget.parts, 2);
+        assert_eq!(budget.payload_bytes, 81 + 80);
+    });
+}
+
+#[gpui_kit::test]
+fn non_mock_client_starts_with_an_empty_store(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx: &mut gpui_kit::App| Theme::change(ThemeMode::Dark, None, cx));
+
+    let mut content = None;
+    let handle = cx.open_window(size(px(1180.), px(760.)), |window, cx| {
+        let view =
+            cx.new(|cx| ChatView::new_with_options(window, cx, ClientOptions { mock: false }));
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = content.expect("window builder ran");
+
+    cx.update(|cx| assert!(view.read(cx).store().is_empty()));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("message-list").visible());
+        window.click("composer", cx);
+        window.input("No room yet", cx);
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        assert!(view.read(cx).store().is_empty());
+        assert_eq!(view.read(cx).store().room_count(), 0);
+    });
 }

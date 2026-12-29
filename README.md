@@ -2,7 +2,9 @@
 
 Toloo is a fresh, text-first chat client built with [GPUI](https://gpui.rs) through [`gpui-kit`](https://gpui-kit.com). It is designed around one priority: text chat should open rooms and scroll through history without the UI getting in the way.
 
-This first milestone is a standalone desktop client backed by a deterministic in-memory mock corpus. No old client code is imported, and no network connection is required.
+The crate now has two binary targets from day one: the GPUI desktop client (`toloo`) behind the default `client` feature, and the bare-metal Linux/OpenWrt relay (`toloo-server`) behind the optional `server` feature. The shared protocol core lives in `src/proto/` and stays free of GUI and OS dependencies. No old client code is imported.
+
+The client starts with no data by default; pass `--mock` to launch the standalone deterministic in-memory mock corpus for UI/hardware testing.
 
 ## What is in this milestone
 
@@ -11,12 +13,15 @@ This first milestone is a standalone desktop client backed by a deterministic in
 - **RTL and bidi coverage.** Persian, Arabic, Urdu, and Hebrew rooms include right-to-left messages plus deliberate LTR+RTL mixed messages. Mixed rooms combine scripts as well.
 - **Emoji coverage.** Every room contains at least one single-emoji message and at least one inline-emoji message.
 - **Local sending.** Type in the composer and press `Enter` (or click **Send**) to append a message to the active room. The room preview, timestamp, and message list update immediately. Empty messages are ignored.
+- **Live byte-budget ring.** The composer shows a circular budget indicator above **Send**. It counts UTF-8 bytes (3,800 B per public message, 3,720 B plaintext + 80 B crypto overhead per encrypted DM), turns amber above 88%, turns red when a message needs multiple parts, and reports the part count.
+- **Local redb storage backend.** `LocalStore` persists identity keys, cached X25519 pair keys, TOFU pins, room message rows, and byte-offset sync cursors in a 4 KiB page-aligned redb B-tree.
+- **Frozen v3 protocol core.** `src/proto/` implements the 296-byte zerocopy envelope header, BLAKE3 eid/PoW, Ed25519 Depth 1/2/3 signatures with batch verification, cold dual-decryption X25519/ChaCha20-Poly1305 DMs, and live budget math.
 - **Selectable message text.** Message bodies use native GPUI text selection, so dragging selects partial text inside a message (or across visible messages) and copies it with the platform copy shortcut.
 - **Message multi-selection.** Click messages to toggle selection, Shift-click to select a contiguous range, or hover a row to reveal its checkbox. Selected messages show a highlighted row/bubble and a selection toolbar with **Cancel**, **Copy**, and **Delete** actions.
 - **Message actions and shortcuts.** Right-click any message for a context menu with copy, select/deselect, and bulk-selection actions. `Escape` clears selection, `Delete`/`Backspace` deletes selected messages, and the platform copy shortcut copies selected messages.
 - **Virtualized lists everywhere.** The 150-room sidebar is a fixed-height `uniform_list`. The message history uses GPUI's variable-height `list` with bottom alignment and `FollowMode::Tail`, so only visible messages are rendered and new messages keep the view pinned to the bottom.
 - **Precomputed summaries.** Room titles, previews, timestamps, avatars, membership counts, direction flags, language badges, header/row metadata, and sender initials are stored once instead of being recalculated on every frame.
-- **Lightweight typing path.** Typing only updates the composer `InputState`; the chat view subscribes to `InputEvent::PressEnter` so keystrokes do not re-render the room list or message history.
+- **Lightweight typing path.** Typing updates the composer `InputState` and the O(1) integer budget calculation without touching room or message list state.
 - **RTL-aware bubbles.** First-strong-character detection decides message direction; RTL bodies are right-aligned inside bubbles and shaped by GPUI's text system.
 - **IME-safe composition.** Composer composition text is handled by `InputState`; preedit remains local to the composer and only a committed message on `Enter` or **Send** appends to the room.
 
@@ -25,7 +30,16 @@ This first milestone is a standalone desktop client backed by a deterministic in
 Requirements: a recent stable Rust toolchain and the GPUI native dependencies for your platform (on Debian/Ubuntu: `build-essential`, `pkg-config`, `libfontconfig-dev`, `libwayland-dev`, `libx11-xcb-dev`, `libxcb-randr0-dev`, `libxcb-xfixes0-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`).
 
 ```bash
+# Offline mock corpus for UI/hardware testing
+cargo run --release -- --mock
+
+# Normal client launch (empty local store until protocol sync is wired)
 cargo run --release
+
+# Server-only build (no GPUI/X11/Wayland/OpenGL dependency tree)
+cargo build --release --no-default-features --features server --bin toloo-server
+./target/release/toloo-server --help
+./target/release/toloo-server --version
 ```
 
 ## Install on Arch Linux
@@ -43,12 +57,14 @@ The repository setup script is idempotent and skips adding `[padidnet]` to `/etc
 
 ## Test
 
-All checks run through GitHub Actions; see `.github/workflows/ci.yml`. The `quality` job runs the formatting, lint, and test gates; the `performance` job runs the release-profile frame-budget gate and uploads a `perf-report` artifact.
+All checks run through GitHub Actions; see `.github/workflows/ci.yml`. The `quality` job runs formatting, lint, and tests; the `server` job checks the server-only feature set and binary; the `performance` job runs the release-profile frame-budget gate and uploads a `perf-report` artifact.
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
+cargo clippy --locked --no-default-features --features server --bin toloo-server -- -D warnings
+cargo build --release --locked --no-default-features --features server --bin toloo-server
 cargo test --release --locked --test performance -- --nocapture
 ```
 
@@ -62,27 +78,50 @@ The test suite covers:
 - IME composition tests: marked Japanese preedit stays in the composer without sending; committed text sends only on Enter.
 - List virtualization assertions: only visible room and message rows register in the frame, and the message viewport occupies the space between header and composer.
 - Scroll/follow behavior: scrolling up pauses tail follow, scrolling back to the bottom resumes it, and switching rooms resets the message list to the new room's tail.
+- Protocol golden vectors: 296-byte header offsets, Depth 1 signature/eid/PoW vector, batch verification, DM cold decrypt, and public/DM budget boundaries.
+- Local redb storage round-trip tests and a test that a non-`--mock` client starts with an empty store.
 - Release-profile performance gate in `tests/performance.rs`.
 
 ## Layout
 
-The crate stays deliberately small and flat:
+```text
+src/
+├── lib.rs                  # Exports proto, net, and feature-gated client/server modules
+├── proto/                  # Shared core: envelope, BLAKE3 eid/PoW, Ed25519, DMs, budget math
+├── net/                    # Shared transport (TODO: Noise_IKpsk2, frames, RESUME, SYNC_SLICE)
+├── bin/
+│   ├── toloo.rs            # GPUI client binary (required-features = ["client"])
+│   └── toloo-server.rs     # Relay entry point (help/version stub; TODO: daemon)
+├── client/                 # Feature-gated GPUI client
+│   ├── mod.rs
+│   ├── theme.rs
+│   ├── bidi.rs
+│   ├── data.rs
+│   ├── store.rs            # ChatStore + local redb LocalStore backend
+│   └── ui.rs               # Sidebar, selection toolbar, message list, budget ring, composer
+└── server/                 # Feature-gated relay stubs (TODO: pool, router, tui)
+    ├── mod.rs
+    ├── pool.rs
+    ├── router.rs
+    └── tui.rs
+```
 
-| File | Role |
+| Path | Role |
 | --- | --- |
-| `src/main.rs` | Desktop entry point, theme initialization, window creation. |
-| `src/lib.rs` | Library surface used by the binary and integration tests. |
-| `src/theme.rs` | Dark palette and avatar tones. |
-| `src/bidi.rs` | Unicode first-strong direction helpers and emoji detection. |
-| `src/data.rs` | Language packs, deterministic mock generator, message and room types. |
-| `src/store.rs` | `ChatStore`: room selection, local sends, message deletion, summary updates. |
-| `src/ui.rs` | `ChatView`: sidebar, header/selection toolbar, virtualized message list, message selection/actions, composer. |
-| `tests/chat_view.rs` | Headless GPUI UI interaction, IME, virtualization, and scroll tests. |
+| `src/lib.rs` | Crate facade with `proto`, `net`, `#[cfg(feature = "client")] client`, and `#[cfg(feature = "server")] server`. |
+| `src/bin/toloo.rs` | Desktop entry point; supports `--mock` and `--help`. |
+| `src/bin/toloo-server.rs` | Server entry point; currently help/version output only. |
+| `src/client/ui.rs` | `ChatView`: sidebar, selection toolbar, virtualized message list, message actions, budget ring, composer. |
+| `src/client/store.rs` | `ChatStore` mock/empty state and `LocalStore` redb persistence backend. |
+| `src/proto/` | Frozen v3 envelope, PoW/eid/signatures, DM encryption/decryption, live budget math. |
+| `src/net/`, `src/server/` | TODO stubs for the upcoming transport and relay implementation. |
+| `tests/chat_view.rs` | Headless GPUI interaction, selection, budget, empty-state, IME, virtualization, and scroll tests. |
 | `tests/performance.rs` | Headless frame-budget benchmarks for scroll, room switch, and send. |
 
 ## Design notes
 
-- **One dependency:** `gpui-kit` is the only application dependency. It bundles GPUI, GPUI Base, GPUI Component, and assets behind a single facade.
+- **Feature-gated UI:** `gpui-kit` is optional and only compiled for the default `client` feature. A server-only build pulls in neither GPUI nor X11/Wayland/OpenGL libraries.
+- **Shared protocol core:** `proto` and `net` are always compiled and contain no OS/GUI dependencies, so client and bare-metal server validate the same wire rules.
 - **Fixed-height room rows:** each sidebar row is exactly `78px` high, which keeps `uniform_list` layout O(visible rows).
 - **Variable-height message rows:** bubbles wrap naturally, and `ListState` measures only the visible range plus a small overdraw.
 - **Incremental updates:** sending a message splices exactly one item into `ListState` (`splice(old..old, 1)`) and re-engages tail following instead of resetting the entire list. Switching rooms resets the list with a uniform height hint and tail-follows the newest message.
@@ -117,6 +156,6 @@ The `sync-arch-package` job calls `.github/workflows/update-arch-package.yml` wi
 
 ## Roadmap
 
-1. **Desktop mock milestone (this repo state):** finish visual polish and real-device performance measurements.
-2. **Protocol milestone:** connect `ChatStore` to the Toloo protocol with incremental room/message sync while keeping the rendering model unchanged.
+1. **Foundation milestone (this repo state):** dual binary targets, frozen v3 protocol envelope and DM primitives, live budget ring, redb local storage, and a server help/version stub.
+2. **Transport + relay milestone:** implement Noise_IKpsk2 frames, RESUME, SYNC_SLICE, the storage pool, router, optional TUI, and wire the client sync path into incremental `ListState::splice` updates.
 3. **Mobile + web:** validate GPUI's IME, RTL shaping, and frame pacing on Android/iOS, and evaluate the mini-app web renderer separately before committing to a single mobile stack.
