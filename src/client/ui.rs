@@ -674,7 +674,7 @@ impl ChatView {
             )
     }
 
-    fn render_budget_indicator(&self) -> Div {
+    fn render_budget_indicator(&self) -> AnyElement {
         let status = self.budget;
         let color = if status.is_exceeded() {
             theme::danger()
@@ -721,6 +721,7 @@ impl ChatView {
                     .text_color(label_color)
                     .child(status.parts_label()),
             )
+            .into_any_element()
     }
 
     fn render_main(&self, cx: &mut Context<Self>) -> Div {

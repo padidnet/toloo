@@ -10,7 +10,7 @@ use core::fmt;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 
-use crate::proto::budget::MAX_PAYLOAD_BYTES;
+use crate::proto::envelope::MAX_PAYLOAD_BYTES;
 
 /// Random per-message salt length.
 pub const DM_SALT_LEN: usize = 32;
