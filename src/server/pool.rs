@@ -134,7 +134,7 @@ impl FlatIndex {
         );
         self.mask = self.offsets.len() - 1;
         self.len = 0;
-        for (fingerprint, offset) in old_eids.into_iter().zip(old_offsets.into_iter()) {
+        for (fingerprint, offset) in old_eids.into_iter().zip(old_offsets) {
             if offset != EMPTY_OFFSET {
                 self.insert(fingerprint, offset);
             }

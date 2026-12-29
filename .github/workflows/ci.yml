@@ -111,6 +111,10 @@ jobs:
           grep -q 'Usage: toloo-server' /tmp/server-help.txt
           ./target/release/toloo-server --version > /tmp/server-version.txt
           grep -q 'toloo-server ' /tmp/server-version.txt
+          ./target/release/toloo-server keygen --host 127.0.0.1 --port 443 --out /tmp/relay.key > /tmp/relay.uri
+          grep -Eq '^toloo://relay/127\.0\.0\.1:443\?pk=' /tmp/relay.uri
+          ./target/release/toloo-server uri --config /tmp/relay.key > /tmp/relay-uri.txt
+          grep -q '^toloo://relay/' /tmp/relay-uri.txt
           file target/x86_64-unknown-linux-musl/release/toloo-server
           file target/x86_64-unknown-linux-musl/release/toloo-server | grep -Eq 'statically linked|static-pie linked'
           target/x86_64-unknown-linux-musl/release/toloo-server --help > /tmp/server-musl-help.txt
