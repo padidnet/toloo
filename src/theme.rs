@@ -94,6 +94,30 @@ pub fn warm_soft() -> Hsla {
     color(0x3C2B1A)
 }
 
+pub fn message_hover() -> Hsla {
+    color(0x0F1923)
+}
+
+pub fn message_selected() -> Hsla {
+    color(0x103238)
+}
+
+pub fn message_selected_hover() -> Hsla {
+    color(0x143C42)
+}
+
+pub fn selection_bar() -> Hsla {
+    color(0x0B2026)
+}
+
+pub fn checkbox_bg() -> Hsla {
+    color(0x0B141D)
+}
+
+pub fn text_selection() -> Hsla {
+    accent().opacity(0.38)
+}
+
 pub fn bubble_other() -> Hsla {
     color(0x172431)
 }

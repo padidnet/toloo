@@ -4,6 +4,8 @@
 //! corpus, tracks the active room, and appends locally sent messages. The view
 //! layer decides when a change needs a re-render.
 
+use std::collections::BTreeSet;
+
 use gpui_kit::SharedString;
 
 use crate::bidi::{first_strong_direction, is_single_emoji};
@@ -106,6 +108,35 @@ impl ChatStore {
         room.messages.push(message.clone());
 
         Some(message)
+    }
+
+    /// Remove messages with the given IDs from the active room.
+    ///
+    /// Returns the number of messages removed. The room preview and timestamp
+    /// are updated to reflect the new last message.
+    pub fn delete_messages_in_active(&mut self, ids: &BTreeSet<u64>) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+
+        let active = self.active;
+        let room = &mut self.rooms[active];
+        let before = room.messages.len();
+        room.messages.retain(|message| !ids.contains(&message.id));
+        let removed = before - room.messages.len();
+        if removed == 0 {
+            return 0;
+        }
+
+        if let Some(last) = room.messages.last() {
+            room.preview = last.text.clone();
+            room.time = last.time.clone();
+        } else {
+            room.preview = SharedString::default();
+            room.time = SharedString::default();
+        }
+        room.unread = 0;
+        removed
     }
 }
 
@@ -236,6 +267,35 @@ mod tests {
             store.rooms()[2].messages.last().unwrap().text,
             "Only in room two"
         );
+    }
+
+    #[test]
+    fn deleting_messages_updates_preview_and_last_time() {
+        let mut store = ChatStore::seeded();
+        let room_before = store.active_room().clone();
+        let len = room_before.messages.len();
+        let ids: BTreeSet<u64> = room_before.messages[len - 2..]
+            .iter()
+            .map(|message| message.id)
+            .collect();
+
+        assert_eq!(store.delete_messages_in_active(&ids), 2);
+
+        let room = store.active_room();
+        assert_eq!(room.messages.len(), len - 2);
+        assert!(
+            room.messages
+                .iter()
+                .all(|message| !ids.contains(&message.id))
+        );
+        let last = room.messages.last().unwrap();
+        assert_eq!(room.preview, last.text);
+        assert_eq!(room.time, last.time);
+
+        let unknown = BTreeSet::from([u64::MAX]);
+        assert_eq!(store.delete_messages_in_active(&unknown), 0);
+        let empty = BTreeSet::new();
+        assert_eq!(store.delete_messages_in_active(&empty), 0);
     }
 
     #[test]

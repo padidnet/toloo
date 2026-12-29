@@ -6,12 +6,17 @@
 //! the composer's `InputState`; the view subscribes to `PressEnter` and room
 //! clicks, so keystrokes do not re-render the room or message lists.
 
+use std::collections::BTreeSet;
+
+use gpui_kit::base::{SelectableText, TextSelection, TextSelectionLayer};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Div, Entity, FollowMode, FontWeight, Hsla, ListAlignment,
-    ListState, Render, SharedString, Subscription, TestSupportExt as _, WeakEntity, Window, div,
-    list, px, relative, uniform_list,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Entity, FollowMode, FontWeight, Hsla,
+    KeyDownEvent, ListAlignment, ListState, Render, SharedString, Subscription,
+    TestSupportExt as _, TextAlign, TextStyleRefinement, WeakEntity, Window, div, list, px,
+    relative, uniform_list,
 };
 
 use crate::store::ChatStore;
@@ -26,6 +31,8 @@ pub struct ChatView {
     input: Entity<InputState>,
     message_list: ListState,
     sidebar_summary: SharedString,
+    selected_messages: BTreeSet<u64>,
+    selection_anchor: Option<u64>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -74,6 +81,8 @@ impl ChatView {
             input,
             message_list,
             sidebar_summary,
+            selected_messages: BTreeSet::new(),
+            selection_anchor: None,
             _subscriptions: vec![subscription],
         }
     }
@@ -94,11 +103,28 @@ impl ChatView {
         &self.message_list
     }
 
+    /// IDs of messages selected for a bulk action in the active room.
+    pub fn selected_messages(&self) -> &BTreeSet<u64> {
+        &self.selected_messages
+    }
+
+    /// Number of messages currently selected.
+    pub fn selected_message_count(&self) -> usize {
+        self.selected_messages.len()
+    }
+
+    /// Whether a message ID is part of the current selection.
+    pub fn is_message_selected(&self, id: u64) -> bool {
+        self.selected_messages.contains(&id)
+    }
+
     fn select_room(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if !self.store.select_room(index) {
             return;
         }
 
+        self.selected_messages.clear();
+        self.selection_anchor = None;
         let count = self.store.active_room().messages.len();
         self.message_list
             .reset_with_uniform_height(count, px(MESSAGE_HEIGHT_HINT));
@@ -106,6 +132,109 @@ impl ChatView {
         self.message_list.scroll_to_end();
         self.input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
+    }
+
+    fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        if self.selected_messages.is_empty() && self.selection_anchor.is_none() {
+            return;
+        }
+        self.selected_messages.clear();
+        self.selection_anchor = None;
+        cx.notify();
+    }
+
+    fn toggle_message_selection(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.selected_messages.remove(&id) {
+            if self.selection_anchor == Some(id) {
+                self.selection_anchor = self.selected_messages.iter().next().copied();
+            }
+        } else {
+            self.selected_messages.insert(id);
+            self.selection_anchor = Some(id);
+        }
+        cx.notify();
+    }
+
+    fn select_message_range(&mut self, id: u64, cx: &mut Context<Self>) {
+        let messages = &self.store.active_room().messages;
+        let Some(clicked) = messages.iter().position(|message| message.id == id) else {
+            return;
+        };
+        let anchor = self
+            .selection_anchor
+            .and_then(|anchor| messages.iter().position(|message| message.id == anchor))
+            .unwrap_or(clicked);
+        let (start, end) = if anchor <= clicked {
+            (anchor, clicked)
+        } else {
+            (clicked, anchor)
+        };
+        for message in &messages[start..=end] {
+            self.selected_messages.insert(message.id);
+        }
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(id);
+        }
+        cx.notify();
+    }
+
+    fn copy_selected(&mut self, cx: &mut Context<Self>) {
+        let copied = self
+            .store
+            .active_room()
+            .messages
+            .iter()
+            .filter(|message| self.selected_messages.contains(&message.id))
+            .map(|message| message.text.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !copied.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(copied));
+        }
+    }
+
+    fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        if self.selected_messages.is_empty() {
+            return;
+        }
+        let removed = self
+            .store
+            .delete_messages_in_active(&self.selected_messages);
+        self.selected_messages.clear();
+        self.selection_anchor = None;
+        if removed > 0 {
+            let count = self.store.active_room().messages.len();
+            self.message_list
+                .reset_with_uniform_height(count, px(MESSAGE_HEIGHT_HINT));
+            self.message_list.set_follow_mode(FollowMode::Tail);
+            self.message_list.scroll_to_end();
+        }
+        cx.notify();
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_messages.is_empty() {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let modifiers = &event.keystroke.modifiers;
+        if key == "escape" {
+            self.clear_selection(cx);
+            cx.stop_propagation();
+        } else if key == "delete" || key == "backspace" {
+            if !modifiers.modified() {
+                self.delete_selected(cx);
+                cx.stop_propagation();
+            }
+        } else if modifiers.secondary(cx) && key.eq_ignore_ascii_case("c") {
+            self.copy_selected(cx);
+            cx.stop_propagation();
+        }
     }
 
     fn send_message(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -184,7 +313,11 @@ impl ChatView {
             .child(div().flex_1().min_h_0().w_full().child(room_list))
     }
 
-    fn render_header(&self) -> Div {
+    fn render_header(&self, cx: &mut Context<Self>) -> Div {
+        if !self.selected_messages.is_empty() {
+            return self.render_selection_header(cx);
+        }
+
         let room = self.store.active_room();
         let direction_label = room.direction.label();
         let direction_bg = if room.direction.is_rtl() {
@@ -266,11 +399,84 @@ impl ChatView {
             )
     }
 
+    fn render_selection_header(&self, cx: &mut Context<Self>) -> Div {
+        let count = self.selected_messages.len();
+        let button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .test_support()
+                .h(px(36.))
+                .px(px(14.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .rounded(px(10.))
+                .bg(theme::pill_bg())
+                .text_color(theme::text_soft())
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::sidebar_hover()))
+                .child(label)
+        };
+
+        div()
+            .h(px(76.))
+            .w_full()
+            .flex_shrink_0()
+            .px(px(24.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .bg(theme::selection_bar())
+            .border_b_1()
+            .border_color(theme::border())
+            .child(button("clear-selection", "Cancel").on_click(cx.listener(
+                |this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.clear_selection(cx);
+                },
+            )))
+            .child(
+                div()
+                    .id("selection-count")
+                    .test_support()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .child(format!("{count} selected")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child("Esc to cancel · Del to delete"),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(button("copy-selected", "Copy").on_click(cx.listener(
+                |this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.copy_selected(cx);
+                },
+            )))
+            .child(button("delete-selected", "Delete").on_click(cx.listener(
+                |this: &mut Self, _: &ClickEvent, _window, cx| {
+                    this.delete_selected(cx);
+                },
+            )))
+    }
+
     fn render_messages(&self, cx: &mut Context<Self>) -> AnyElement {
+        let weak = cx.entity().downgrade();
         let message_list = list(
             self.message_list.clone(),
             cx.processor(move |this: &mut ChatView, ix: usize, _window, _cx| {
-                render_message(this, ix)
+                render_message(this, ix, &weak)
             }),
         )
         .flex_1()
@@ -354,7 +560,7 @@ impl ChatView {
             .h_full()
             .flex()
             .flex_col()
-            .child(self.render_header())
+            .child(self.render_header(cx))
             .child(self.render_messages(cx))
             .child(self.render_composer(cx))
     }
@@ -368,6 +574,8 @@ impl Render for ChatView {
             .h_full()
             .bg(theme::canvas())
             .text_color(theme::text_primary())
+            .capture_key_down(cx.listener(Self::handle_key_down))
+            .child(TextSelectionLayer)
             .child(self.render_sidebar(cx))
             .child(self.render_main(cx))
     }
@@ -502,8 +710,23 @@ fn render_room_row(this: &mut ChatView, ix: usize, weak: &WeakEntity<ChatView>) 
         .into_any_element()
 }
 
-fn render_message(this: &ChatView, ix: usize) -> AnyElement {
+fn message_text_style(color: Hsla, rtl: bool, single_emoji: bool) -> TextStyleRefinement {
+    TextStyleRefinement {
+        color: Some(color),
+        font_size: Some(if single_emoji { px(24.) } else { px(16.) }.into()),
+        line_height: Some(if single_emoji { px(34.) } else { px(23.) }.into()),
+        text_align: Some(if rtl {
+            TextAlign::Right
+        } else {
+            TextAlign::Left
+        }),
+        ..Default::default()
+    }
+}
+
+fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> AnyElement {
     let message = &this.store.active_room().messages[ix];
+    let id = message.id;
     let is_own = message.own;
     let is_rtl = message.direction.is_rtl();
     let is_single_emoji = message.single_emoji;
@@ -512,8 +735,20 @@ fn render_message(this: &ChatView, ix: usize) -> AnyElement {
     let text = message.text.clone();
     let time = message.time.clone();
 
+    let selected = this.selected_messages.contains(&id);
+    let selection_active = !this.selected_messages.is_empty();
+    let selection_count = this.selected_messages.len();
+    let group_name = SharedString::from(format!("message-row-{ix}"));
+
+    let body_color = if is_own {
+        theme::bubble_own_text()
+    } else {
+        theme::text_primary()
+    };
+
     let bubble = div()
         .max_w(relative(0.68))
+        .min_w_0()
         .flex()
         .flex_col()
         .gap(px(4.))
@@ -531,6 +766,7 @@ fn render_message(this: &ChatView, ix: usize) -> AnyElement {
                 .bg(theme::bubble_other())
                 .border_color(theme::bubble_other_border())
         })
+        .when(selected, |bubble| bubble.border_color(theme::accent()))
         .child(
             div()
                 .flex()
@@ -560,34 +796,148 @@ fn render_message(this: &ChatView, ix: usize) -> AnyElement {
         )
         .child(
             div()
-                .when(is_single_emoji, |body| body.text_2xl().line_height(px(34.)))
-                .when(!is_single_emoji, |body| {
-                    body.text_base().line_height(px(23.))
-                })
+                .id(("message-text", ix))
+                .test_support()
+                .min_w_0()
                 .when(is_rtl, |body| body.text_right())
                 .when(!is_rtl, |body| body.text_left())
-                .text_color(if is_own {
-                    theme::bubble_own_text()
-                } else {
-                    theme::text_primary()
-                })
-                .child(text),
+                .child(
+                    SelectableText::new(("message-selectable", ix), text.clone())
+                        .in_paint_order()
+                        .selection_color(theme::text_selection())
+                        .text_style(message_text_style(body_color, is_rtl, is_single_emoji)),
+                ),
         );
+
+    let weak_checkbox = weak.clone();
+    let checkbox_id = id;
+    let checkbox = div()
+        .id(("message-checkbox", ix))
+        .test_support()
+        .w(px(20.))
+        .h(px(20.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(if selected {
+            theme::accent()
+        } else {
+            theme::border_strong()
+        })
+        .bg(if selected {
+            theme::accent()
+        } else {
+            theme::checkbox_bg()
+        })
+        .text_color(theme::accent_ink())
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .when(selected || selection_active, |cb| cb.opacity(1.))
+        .when(!(selected || selection_active), |cb| {
+            cb.opacity(0.)
+                .group_hover(group_name.clone(), |style| style.opacity(1.))
+        })
+        .on_click(move |_, _, cx| {
+            let _ = weak_checkbox.update(cx, |this, cx| {
+                this.toggle_message_selection(checkbox_id, cx);
+            });
+            cx.stop_propagation();
+        })
+        .when(selected, |cb| cb.child("✓"));
+
+    let weak_click = weak.clone();
+    let activate = move |event: &ClickEvent, window: &mut Window, cx: &mut App| {
+        if TextSelection::has_selection(window, cx) {
+            return;
+        }
+        let shift = event.modifiers().shift;
+        let _ = weak_click.update(cx, |this, cx| {
+            if shift {
+                this.select_message_range(id, cx);
+            } else {
+                this.toggle_message_selection(id, cx);
+            }
+        });
+        cx.stop_propagation();
+    };
+
+    let weak_menu = weak.clone();
+    let context_text = text;
+    let context_id = id;
+    let context_selected = selected;
+    let menu_builder =
+        move |menu: PopupMenu, _window: &mut Window, _cx: &mut Context<PopupMenu>| {
+            let text_for_copy = context_text.clone();
+            let weak_select = weak_menu.clone();
+            let mut menu = menu.item(PopupMenuItem::new("Copy text").on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text_for_copy.to_string()));
+            }));
+            menu = menu.item(
+                PopupMenuItem::new(if context_selected {
+                    "Deselect message"
+                } else {
+                    "Select message"
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = weak_select.update(cx, |this, cx| {
+                        this.toggle_message_selection(context_id, cx);
+                    });
+                }),
+            );
+            if selection_count > 0 {
+                let weak_copy = weak_menu.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(format!("Copy selected ({selection_count})")).on_click(
+                        move |_, _, cx| {
+                            let _ = weak_copy.update(cx, |this, cx| {
+                                this.copy_selected(cx);
+                            });
+                        },
+                    ),
+                );
+                let weak_delete = weak_menu.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(format!("Delete selected ({selection_count})"))
+                        .danger()
+                        .on_click(move |_, _, cx| {
+                            let _ = weak_delete.update(cx, |this, cx| {
+                                this.delete_selected(cx);
+                            });
+                        }),
+                );
+            }
+            menu
+        };
 
     let row = div()
         .id(("message-row", ix))
         .test_support()
+        .group(group_name)
         .w_full()
         .flex()
         .items_start()
         .gap(px(10.))
         .px(px(24.))
-        .py(px(5.));
+        .py(px(5.))
+        .when(selected, |row| row.bg(theme::message_selected()))
+        .hover(move |style| {
+            style.bg(if selected {
+                theme::message_selected_hover()
+            } else {
+                theme::message_hover()
+            })
+        })
+        .on_click(activate);
 
-    if is_own {
-        row.justify_end().child(bubble)
+    let row = if is_own {
+        row.justify_end().child(checkbox).child(bubble)
     } else {
         row.justify_start()
+            .child(checkbox)
             .child(
                 div()
                     .w(px(28.))
@@ -604,8 +954,9 @@ fn render_message(this: &ChatView, ix: usize) -> AnyElement {
                     .child(sender_initial),
             )
             .child(bubble)
-    }
-    .into_any_element()
+    };
+
+    row.context_menu(menu_builder).into_any_element()
 }
 
 fn badge(label: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> Div {

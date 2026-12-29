@@ -1,10 +1,10 @@
-use gpui_kit::base::Root;
+use gpui_kit::base::{Root, TextSelection};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::prelude::*;
 use gpui_kit::test::{TestInput, TestQueryExt, TestWindowExt};
 use gpui_kit::{
-    App, ElementId, ElementInputHandler, Entity, ScrollDelta, TestAppContext, Window, WindowHandle,
-    point, px, size,
+    App, ElementId, ElementInputHandler, Entity, Modifiers, ScrollDelta, TestAppContext, Window,
+    WindowHandle, point, px, size,
 };
 use toloo::bidi::Direction;
 use toloo::ui::ChatView;
@@ -350,4 +350,288 @@ fn ime_composition_does_not_send_before_commit_and_enter(cx: &mut TestAppContext
         assert!(last.own);
     });
     assert_eq!(composer_value(cx, handle), "");
+}
+
+#[gpui_kit::test]
+fn message_text_can_be_partially_selected_and_copied(cx: &mut TestAppContext) {
+    let (handle, view) = mount(cx);
+
+    let (text, bounds) = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let len = view.read(cx).store().active_room().messages.len();
+            let index = len - 1;
+            let text = view.read(cx).store().active_room().messages[index]
+                .text
+                .to_string();
+            let bounds = window.find(("message-text", index)).bounds();
+            (text, bounds)
+        })
+        .unwrap();
+
+    let from = point(bounds.left() + px(4.), bounds.top() + px(10.));
+    let to = point(
+        bounds.left() + px(bounds.width().0 * 0.45),
+        bounds.top() + px(10.),
+    );
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.drag(from, to, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let selected = cx
+        .update_window(handle.into(), |_, window, cx| {
+            TextSelection::selected_text(window, cx)
+        })
+        .unwrap();
+    assert!(
+        !selected.is_empty(),
+        "drag should select part of the message"
+    );
+    assert!(
+        selected.len() < text.len(),
+        "selection should be partial, got {selected:?} from {text:?}"
+    );
+    assert!(
+        text.contains(selected.trim()),
+        "selected text {selected:?} should come from {text:?}"
+    );
+
+    cx.update(|cx| {
+        assert_eq!(view.read(cx).selected_message_count(), 0);
+    });
+
+    let copy_key = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press(copy_key, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let clipboard = cx.update(|cx| {
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default()
+    });
+    assert_eq!(clipboard, selected);
+}
+
+#[gpui_kit::test]
+fn clicking_and_hovering_messages_selects_multiple_with_range_support(cx: &mut TestAppContext) {
+    let (handle, view) = mount(cx);
+    let (len, ids) = cx.update(|cx| {
+        let messages = &view.read(cx).store().active_room().messages;
+        (
+            messages.len(),
+            messages.iter().map(|m| m.id).collect::<Vec<_>>(),
+        )
+    });
+    let last = len - 1;
+    let second_last = len - 2;
+    let third_last = len - 3;
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("message-row", last), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(view.read(cx).selected_message_count(), 1);
+        assert!(view.read(cx).is_message_selected(ids[last]));
+    });
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click(("message-row", second_last), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.selected_message_count(), 2);
+        assert!(view.is_message_selected(ids[last]));
+        assert!(view.is_message_selected(ids[second_last]));
+    });
+
+    // Clicking a selected row removes it from the selection.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click(("message-row", second_last), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(view.read(cx).selected_message_count(), 1);
+        assert!(view.read(cx).is_message_selected(ids[last]));
+    });
+
+    // Cancel clears the selection and restores the normal chat header.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("clear-selection", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(view.read(cx).selected_message_count(), 0);
+    });
+
+    // Shift-click selects the whole range from the last clicked message.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click(("message-row", last), cx);
+        window.click_with_modifiers(("message-row", third_last), Modifiers::shift(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.selected_message_count(), 3);
+        for index in third_last..=last {
+            assert!(view.is_message_selected(ids[index]), "missing row {index}");
+        }
+    });
+
+    // Hover reveals the checkbox and clicking it toggles only once.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("clear-selection", cx);
+        window.hover(("message-row", second_last), cx);
+        window.render_frame(cx);
+        window.click(("message-checkbox", second_last), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.selected_message_count(), 1);
+        assert!(view.is_message_selected(ids[second_last]));
+    });
+}
+
+#[gpui_kit::test]
+fn selection_toolbar_copies_and_deletes_selected_messages(cx: &mut TestAppContext) {
+    let (handle, view) = mount(cx);
+    let (len, second_last_text, last_text, second_last_id, last_id) = cx.update(|cx| {
+        let messages = &view.read(cx).store().active_room().messages;
+        let len = messages.len();
+        (
+            len,
+            messages[len - 2].text.to_string(),
+            messages[len - 1].text.to_string(),
+            messages[len - 2].id,
+            messages[len - 1].id,
+        )
+    });
+    let last = len - 1;
+    let second_last = len - 2;
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("message-row", last), cx);
+        window.click(("message-row", second_last), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("copy-selected", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let clipboard = cx.update(|cx| {
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default()
+    });
+    assert_eq!(clipboard, format!("{second_last_text}\n{last_text}"));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click("delete-selected", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.selected_message_count(), 0);
+        let room = view.store().active_room();
+        assert_eq!(room.messages.len(), len - 2);
+        assert!(
+            !room
+                .messages
+                .iter()
+                .any(|message| { message.id == second_last_id || message.id == last_id })
+        );
+        assert_eq!(view.message_list().item_count(), len - 2);
+        assert_eq!(room.preview, room.messages.last().unwrap().text);
+    });
+}
+
+#[gpui_kit::test]
+fn keyboard_shortcuts_clear_and_delete_selected_messages(cx: &mut TestAppContext) {
+    let (handle, view) = mount(cx);
+    let (len, last_id) = cx.update(|cx| {
+        let messages = &view.read(cx).store().active_room().messages;
+        (messages.len(), messages.last().unwrap().id)
+    });
+    let last = len - 1;
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("message-row", last), cx);
+        window.press("escape", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert_eq!(view.read(cx).selected_message_count(), 0);
+        assert_eq!(view.read(cx).store().active_room().messages.len(), len);
+    });
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.click(("message-row", last), cx);
+        window.press("delete", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.selected_message_count(), 0);
+        let room = view.store().active_room();
+        assert_eq!(room.messages.len(), len - 1);
+        assert!(room.messages.iter().all(|message| message.id != last_id));
+        assert_eq!(view.message_list().item_count(), len - 1);
+    });
+}
+
+#[gpui_kit::test]
+fn right_clicking_a_message_opens_actions_and_copies_text(cx: &mut TestAppContext) {
+    let (handle, view) = mount(cx);
+    let (len, text) = cx.update(|cx| {
+        let messages = &view.read(cx).store().active_room().messages;
+        (messages.len(), messages.last().unwrap().text.to_string())
+    });
+    let last = len - 1;
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.right_click(("message-row", last), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_some());
+        window.within("popup-menu").click(0usize, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let clipboard = cx.update(|cx| {
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default()
+    });
+    assert_eq!(clipboard, text);
 }
