@@ -12,7 +12,7 @@ NOT", "SHOULD", and "MAY" are normative.
 An **envelope** is the smallest portable, self-contained, verifiable unit of
 Toloo data. Every envelope consists of:
 
-1. A fixed 3-byte common shell.
+1. A fixed 2-byte common shell containing only the global type ID.
 2. A type-defined body and payload.
 3. An enclosing wire frame or storage record that supplies the envelope slice
    boundary.
@@ -37,37 +37,42 @@ The following are not envelopes:
 
 ## 2. Common envelope shell
 
-Every serialized envelope begins with the following 3-byte shell.
+Every serialized envelope begins with the following 2-byte shell.
 
 ```text
-Offset  Size  Field      Type      Description
+Offset  Size  Field  Type      Description
 ────────────────────────────────────────────────────────────────────────────
-0x0000  1 B   version    u8        Protocol wire version. 0x01 for
-                                       Toloo Protocol 1.0.
-0x0001  2 B   type       u16 (LE)  Global type ID (Section 2.1).
+0x0000  2 B   type   u16 (LE)  Global type ID (Section 2.1).
 ────────────────────────────────────────────────────────────────────────────
-0x0003  ...   body       [u8]      Type-defined body and payload.
+0x0002  ...   body   [u8]      Type-defined body and payload.
 ```
 
-The shell has no class byte, no flags field, no length field, and no reserved
-field. The class is derived from the type ID range. Each type defines its own
-payload layout and its own flags inside the body only if the type needs flags.
-Fixed-size types have a length known from their type ID; variable-size types
-carry internal field lengths, and opaque terminal fields (`Private`
-ciphertext, `REPORT` sealed body) use the enclosing slice length. The total
-serialized envelope length is supplied by the enclosing wire frame or `.toloo`
-record framing (Section 7); `body` runs to the end of that exact slice.
+There is no per-envelope version byte, class byte, flags field, length field,
+or reserved field. The class is derived from the type ID block. Each type
+defines its own payload layout and its own flags inside the body only if the
+type needs flags. Fixed-size types have a length known from their type ID;
+variable-size types carry internal field lengths, and opaque terminal fields
+(`Private` ciphertext, `REPORT` sealed body) use the enclosing slice length.
+The total serialized envelope length is supplied by the enclosing wire frame
+or `.toloo` record framing (Section 7); `body` runs to the end of that exact
+slice.
+
+Type IDs are global across Toloo protocol generations and are never reused.
+A type ID uniquely identifies its schema and class, so the protocol generation
+is negotiated by the wire session handshake or outer container/application
+format rather than repeated in every envelope. Older clients reject unknown
+type IDs safely.
 
 No padding, alignment, trailer, or implicit terminator is added by the
-envelope format. The `version` byte identifies the wire protocol generation,
-not the application release version; all Toloo Protocol 1.0 envelopes use
-`0x01`.
+envelope format.
 
-### 2.1 Type registry ranges
+### 2.1 Type registry blocks
 
-Type IDs are global `u16` values. Ranges partition both class and authority.
+Type IDs are global `u16` values. Class blocks partition authority; only type
+IDs explicitly defined in this document (or assigned in a future compatible
+revision) are valid.
 
-| Range | Class | Slots | Meaning |
+| Range | Class block | Slots | Meaning |
 | --- | --- | ---: | --- |
 | `0x0000` | — | 1 | Invalid. MUST be rejected. |
 | `0x0001..=0x00FF` | `EVENT` | 255 | Core chat/private/room content events |
@@ -76,19 +81,11 @@ Type IDs are global `u16` values. Ranges partition both class and authority.
 | `0x0300..=0x03FF` | `ROOM` | 256 | Room authority/state/actions |
 | `0x0400..=0x04FF` | `DIRECTORY` | 256 | Relay/service and market pointers |
 | `0x0500..=0x05FF` | `REPORT` | 256 | Encrypted issuer submissions |
-| `0x0600..=0x7FFF` | Unassigned standard | 31,744 | Unassigned blocks for standard types in future specifications; unassigned IDs invalid in Protocol 1.0 |
-| `0x8000..=0x8FFF` | `EVENT` extension | 4,096 | Class-scoped third-party extension types |
-| `0x9000..=0x9FFF` | `USER` extension | 4,096 | Class-scoped third-party extension types |
-| `0xA000..=0xAFFF` | `TRUST` extension | 4,096 | Class-scoped third-party extension types |
-| `0xB000..=0xBFFF` | `ROOM` extension | 4,096 | Class-scoped third-party extension types |
-| `0xC000..=0xCFFF` | `DIRECTORY` extension | 4,096 | Class-scoped third-party extension types |
-| `0xD000..=0xDFFF` | `REPORT` extension | 4,096 | Class-scoped third-party extension types |
-| `0xE000..=0xFFFF` | Unassigned extension | 8,192 | Unassigned; invalid in Protocol 1.0 |
+| `0x0600..=0xFFFF` | Unassigned | 64,000 | Unassigned; invalid in Protocol 1.0 |
 
-A type ID is valid only if it is assigned in this document (or registered for
-its class by a future compatible revision). A parser MUST reject `0x0000`,
-unassigned standard IDs, and unassigned extension IDs unless a future class
-extension policy allows forwarding them (Section 9).
+Within the class blocks, type IDs not listed in Sections 5 and 10 are
+unassigned and invalid in Protocol 1.0. A parser MUST reject `0x0000`, every
+unassigned type ID, and every type ID outside its class block.
 
 ### 2.2 Per-type flags
 
@@ -112,6 +109,8 @@ Toloo Protocol 1.0 is currently in Draft. During the Draft stage:
 - New functionality is added by defining new types, events, and APIs and
   implementing them across the server and client. Future features are not
   pre-allocated in existing envelopes.
+- Type IDs are globally unique. A type ID is never redefined or reused for a
+  different schema or class.
 
 Before the 1.0 release, the entire wire format is reviewed and frozen as a
 whole: common shell layout, global type registry, class ownership, type payload
@@ -122,26 +121,26 @@ After the 1.0 freeze:
 
 - Existing fields, types, flags, payload layouts, limits, and cryptographic
   inputs are immutable.
-- New features are implemented by adding new type IDs/events and their server
-  and client APIs. Existing type layouts do not change.
+- New features are implemented by assigning new type IDs and adding their
+  server and client APIs. Existing type layouts do not change.
 - Any change that alters validation, IDs, signatures, field layouts, or
   payload interpretation of existing objects requires a new protocol major
-  version (`version = 0x02`) and a new specification.
+  version and a new specification. Type IDs are still not reused.
 
 Application release versions are independent of the protocol wire version. A
 client can release a new application version while the wire protocol remains
-Protocol 1.0 (`version = 0x01`).
+Protocol 1.0.
 
 ## 3. Envelope classes
 
-| Class | Standard type range | Extension range | Signer / authority | Lifecycle model | Maximum total size |
-| --- | --- | --- | --- | --- | --- |
-| `EVENT` | `0x0001..=0x00FF` | `0x8000..=0x8FFF` | Author key + room authority where applicable | Append-only; Depth 1→2→3; optional ephemeral | 4,096 B |
-| `USER` | `0x0100..=0x01FF` | `0x9000..=0x9FFF` | User identity key | Monotonic revision, latest-wins | 4,096 B |
-| `TRUST` | `0x0200..=0x02FF` | `0xA000..=0xAFFF` | Issuer / attester / curator key | Revisioned statements and list pointers | 4,096 B |
-| `ROOM` | `0x0300..=0x03FF` | `0xB000..=0xBFFF` | Room authority key (`room_pk`) | Revisioned room state and room actions | 4,096 B |
-| `DIRECTORY` | `0x0400..=0x04FF` | `0xC000..=0xCFFF` | Publisher / relay / curator key | Monotonic revision, latest-wins | 4,096 B |
-| `REPORT` | `0x0500..=0x05FF` | `0xD000..=0xDFFF` | Optional reporter key; encrypted to issuer | One-shot encrypted submission; not gossiped | 65,536 B |
+| Class | Type block | Signer / authority | Lifecycle model | Maximum total size |
+| --- | --- | --- | --- | --- |
+| `EVENT` | `0x0001..=0x00FF` | Author key + room authority where applicable | Append-only; Depth 1→2→3; optional ephemeral | 4,096 B |
+| `USER` | `0x0100..=0x01FF` | User identity key | Monotonic revision, latest-wins | 4,096 B |
+| `TRUST` | `0x0200..=0x02FF` | Issuer / attester / curator key | Revisioned statements and list pointers | 4,096 B |
+| `ROOM` | `0x0300..=0x03FF` | Room authority key (`room_pk`) | Revisioned room state and room actions | 4,096 B |
+| `DIRECTORY` | `0x0400..=0x04FF` | Publisher / relay / curator key | Monotonic revision, latest-wins | 4,096 B |
+| `REPORT` | `0x0500..=0x05FF` | Optional reporter key; encrypted to issuer | One-shot encrypted submission; not gossiped | 65,536 B |
 
 ### 3.1 Class authority rules
 
@@ -171,19 +170,19 @@ These four classes use the same compact signed body layout.
 ```text
 Offset  Size  Field          Type        Description
 ──────────────────────────────────────────────────────────────────────────────
-[ Common shell at 0x0000..0x0003: version u8, type u16 LE ]
-0x0003  32 B  signer_pk      [u8; 32]    Ed25519 public key
-0x0023  8 B   revision       u64 (LE)    Monotonic revision for
+[ Common shell at 0x0000..0x0002: type u16 LE ]
+0x0002  32 B  signer_pk      [u8; 32]    Ed25519 public key
+0x0022  8 B   revision       u64 (LE)    Monotonic revision for
                                          (type, signer_pk)
-0x002B  8 B   timestamp_ms   u64 (LE)    Author Unix timestamp in ms
-0x0033  64 B  signature      [u8; 64]    Ed25519 signature (Section 4.1.1)
-0x0073  ...   payload        [u8]        Type-defined payload to end of
+0x002A  8 B   timestamp_ms   u64 (LE)    Author Unix timestamp in ms
+0x0032  64 B  signature      [u8; 64]    Ed25519 signature (Section 4.1.1)
+0x0072  ...   payload        [u8]        Type-defined payload to end of
                                          envelope slice
 ──────────────────────────────────────────────────────────────────────────────
 ```
 
 The fixed signed-statement body is 112 bytes; total size is
-`115 + payload_len`, where `payload_len <= 3981` is determined by the
+`114 + payload_len`, where `payload_len <= 3982` is determined by the
 enclosing slice length and validated against the type schema.
 
 A receiver MUST reject envelopes where:
@@ -203,8 +202,8 @@ receivers may retain history according to local policy.
 
 #### 4.1.1 Statement ID and signature
 
-Let `shell_bytes` be the 3 bytes at `0x0000..0x0003`, `payload` be the bytes at
-`0x0073..`, and the signed statement prefix be the fields `signer_pk`,
+Let `shell_bytes` be the 2 bytes at `0x0000..0x0002`, `payload` be the bytes at
+`0x0072..`, and the signed statement prefix be the fields `signer_pk`,
 `revision`, and `timestamp_ms` in that order.
 
 ```text
@@ -229,11 +228,11 @@ statement envelopes.
 
 ### 4.2 EVENT profile
 
-`EVENT` is the only class with a fixed 287-byte header (including the 3-byte
+`EVENT` is the only class with a fixed 286-byte header (including the 2-byte
 common shell), its own `u16` flags field in the body, and Depth 1/2/3 lifecycle
 signatures.
 
-EVENT flags (`u16` at body offset `0x0003`):
+EVENT flags (`u16` at offset `0x0002`):
 
 | Bit | Mask | Name | Meaning |
 | --- | --- | --- | --- |
@@ -242,7 +241,7 @@ EVENT flags (`u16` at body offset `0x0003`):
 | 2 | `0x0004` | `EPHEMERAL_NO_STORE` | Forward in RAM only; never persist |
 | 3 | `0x0008` | `BURN_AFTER_READ` | Private inner flags only; local wipe after view |
 | 4 | `0x0010` | `SPONSORED` | Message with Depth 2 room authority only |
-| 5–15 | — | Unassigned | MUST be zero; not an extension mechanism |
+| 5–15 | — | Unassigned | MUST be zero |
 
 Flag combinations:
 
@@ -258,38 +257,37 @@ Flag combinations:
 ```text
 Offset  Size   Field          Type         Description / cryptographic scope
 ────────────────────────────────────────────────────────────────────────────────
-[ COMMON ENVELOPE SHELL — 3 Bytes ]
-0x0000  1 B    version        u8           Protocol wire version (0x01)
-0x0001  2 B    type           u16 (LE)     EVENT type (Section 5.4)
+[ COMMON ENVELOPE SHELL — 2 Bytes ]
+0x0000  2 B    type           u16 (LE)     EVENT type (Section 5.4)
 
 [ EVENT BODY — 284 Bytes + Payload ]
-0x0003  2 B    flags          u16 (LE)     EVENT flags (table above)
-0x0005  2 B    channel_id     u16 (LE)     Room channel (0 = default/general,
+0x0002  2 B    flags          u16 (LE)     EVENT flags (table above)
+0x0004  2 B    channel_id     u16 (LE)     Room channel (0 = default/general,
                                           1..=65535 = subchannels); MUST be 0
                                           for Private
-0x0007  8 B    timestamp_ms   u64 (LE)     Author Unix timestamp in ms
-0x000F  8 B    pow_nonce      u64 (LE)     BLAKE3 leading-zero-bit PoW nonce
-0x0017  32 B   room_or_tag    [u8; 32]     Public room: room Ed25519 public key.
+0x0006  8 B    timestamp_ms   u64 (LE)     Author Unix timestamp in ms
+0x000E  8 B    pow_nonce      u64 (LE)     BLAKE3 leading-zero-bit PoW nonce
+0x0016  32 B   room_or_tag    [u8; 32]     Public room: room Ed25519 public key.
                                           Private: 8-byte rotating DM tag in
                                           bytes 0..8, zero in bytes 8..32
-0x0037  32 B   sender_pk      [u8; 32]     Author Ed25519 public key
-0x0057  64 B   sig_depth1     [u8; 64]     Author Ed25519 signature over
+0x0036  32 B   sender_pk      [u8; 32]     Author Ed25519 public key
+0x0056  64 B   sig_depth1     [u8; 64]     Author Ed25519 signature over
                                           BLAKE3("toloo-event-d1" || eid)
-0x0097  8 B    commit_ts_ms   u64 (LE)     Room commit time in ms; zero if
+0x0096  8 B    commit_ts_ms   u64 (LE)     Room commit time in ms; zero if
                                           uncommitted or Private
-0x009F  64 B   sig_depth2     [u8; 64]     Room authority Ed25519 signature
+0x009E  64 B   sig_depth2     [u8; 64]     Room authority Ed25519 signature
                                           over BLAKE3(
                                             "toloo-event-d2"
                                             || eid || commit_ts_ms_le);
                                           zero for Depth 1 or Private
-0x00DF  64 B   sig_depth3     [u8; 64]     Terminal author/recipient signature
+0x00DE  64 B   sig_depth3     [u8; 64]     Terminal author/recipient signature
                                           over BLAKE3(
                                             "toloo-event-d3"
                                             || eid || commit_ts_ms_le);
                                           zero unless Depth 3
-0x011F  0..3800 payload       [u8]         Type-specific payload
+0x011E  0..3800 payload       [u8]         Type-specific payload
 ────────────────────────────────────────────────────────────────────────────────
-Header = 287 bytes. Maximum payload = 3,800 bytes; maximum envelope = 4,087
+Header = 286 bytes. Maximum payload = 3,800 bytes; maximum envelope = 4,086
 bytes (within the 4,096-byte class ceiling).
 ```
 
@@ -304,7 +302,7 @@ depth = 3 if sig_depth3 != [0; 64]
 Validation rules:
 
 - Total envelope size MUST be `<= 4096`; payload length is the slice length
-  minus 287 and MUST be `<= 3800` and match the type schema.
+  minus 286 and MUST be `<= 3800` and match the type schema.
 - Public events (type != Private):
   - Depth 1: `sig_depth2 == 0`, `sig_depth3 == 0`, `commit_ts_ms == 0`.
   - Depth 2: `sig_depth2 != 0`, `sig_depth3 == 0`, `commit_ts_ms != 0`.
@@ -329,9 +327,9 @@ Validation rules:
 #### 4.2.1 EVENT ID (eid)
 
 For an EVENT envelope let `author_prefix` be the contiguous bytes
-`0x0000..0x0057` (common shell plus `flags`, `channel_id`, `timestamp_ms`,
+`0x0000..0x0056` (common shell plus `flags`, `channel_id`, `timestamp_ms`,
 `pow_nonce`, `room_or_tag`, and `sender_pk`) and `payload` be bytes
-`0x011F..`.
+`0x011E..`.
 
 ```text
 eid = BLAKE3("toloo-event-id" || author_prefix || payload)
@@ -411,16 +409,16 @@ room event log.
 ```text
 Offset  Size   Field              Type        Description
 ────────────────────────────────────────────────────────────────────────────────
-[ Common shell at 0x0000..0x0003: version u8, type u16 LE (REPORT range) ]
-0x0003  32 B   issuer_pk          [u8; 32]    Issuer X25519 public key
-0x0023  16 B   report_id          [u8; 16]    Random unique report identifier
-0x0033  8 B    created_at_ms      u64 (LE)    Creation timestamp
-0x003B  2 B    report_flags       u16 (LE)    Bit 0: anonymous, bit 1: signed
-0x003D  32 B   reporter_pk        [u8; 32]    Ed25519 reporter key; zero if
+[ Common shell at 0x0000..0x0002: type u16 LE (REPORT range) ]
+0x0002  32 B   issuer_pk          [u8; 32]    Issuer X25519 public key
+0x0022  16 B   report_id          [u8; 16]    Random unique report identifier
+0x0032  8 B    created_at_ms      u64 (LE)    Creation timestamp
+0x003A  2 B    report_flags       u16 (LE)    Bit 0: anonymous, bit 1: signed
+0x003C  32 B   reporter_pk        [u8; 32]    Ed25519 reporter key; zero if
                                              anonymous
-0x005D  64 B   reporter_signature [u8; 64]    Ed25519 signature if reporter_pk
+0x005C  64 B   reporter_signature [u8; 64]    Ed25519 signature if reporter_pk
                                              is nonzero; zero if anonymous
-0x009D  ...    sealed_body        [u8]        Ephemeral X25519 public key
+0x009C  ...    sealed_body        [u8]        Ephemeral X25519 public key
                                              (32 B) || nonce (12 B) ||
                                              ChaCha20-Poly1305 ciphertext+tag
 ────────────────────────────────────────────────────────────────────────────────
@@ -452,7 +450,7 @@ Reporter signature input, when signed:
 ```text
 BLAKE3(
   "toloo-report-sig"
-  || shell[0x0000..0x0003]
+  || shell[0x0000..0x0002]
   || issuer_pk || report_id || created_at_ms || report_flags
   || reporter_pk || sealed_body
 )
@@ -1170,13 +1168,13 @@ envelope with no container header or manifest envelope:
 ```
 
 - `record_len` is the byte length of the envelope bytes that follow it
-  (including the 3-byte shell and the type body).
+  (including the 2-byte shell and the type body).
 - Endianness and fields are exactly as defined in this document.
 - A file MAY contain mixed envelope types and classes.
 - A parser reads the 4-byte `record_len`, validates it against the envelope
   class maximum for the type inside, reads exactly `record_len` bytes, parses
   the envelope, and repeats.
-- A `.toloo` file is invalid if a record is truncated, `record_len < 3`, the
+- A `.toloo` file is invalid if a record is truncated, `record_len < 2`, the
   type is invalid, a signature/encryption check fails, or trailing bytes do
   not form a record.
 - Import validates every envelope independently. Record framing is not part of
@@ -1239,10 +1237,10 @@ Pagination rules:
 A conforming receiver processes an envelope through the following ordered
 stages. Cheap checks MUST precede expensive cryptographic work.
 
-1. **Shell checks**: exact envelope slice from wire frame/record; at least 3
-   bytes; version `0x01`; type nonzero and assigned; total slice size within
-   class maximum.
-2. **Class/type checks**: class derived from type range; payload length and
+1. **Shell checks**: exact envelope slice from wire frame/record; at least 2
+   bytes; type nonzero, assigned, and within a class block; total slice size
+   within class maximum.
+2. **Class/type checks**: class derived from type block; payload length and
    fields match the type schema exactly (no trailing bytes).
 3. **Block/trust filters**: local blocklist and configured trusted list filters
    where available.
@@ -1274,43 +1272,32 @@ Lifecycle merge rule for EVENT: a Depth 2 or Depth 3 envelope with the same
 `eid` as an existing Depth 1 event is an upgrade. It MUST be verified and
 merged in place; it MUST NOT be treated as a duplicate to drop.
 
-## 9. Extension and unknown type behavior
-
-Global type ranges define class ownership:
+## 9. Unknown and unassigned types
 
 - `0x0000` is invalid.
-- `0x0001..=0x05FF` are assigned standard blocks for the six classes in
-  Section 2.1. Unassigned IDs in these blocks are invalid.
-- `0x0600..=0x7FFF` are unassigned standard blocks; invalid in Protocol 1.0.
-- `0x8000..=0xDFFF` are class-scoped extension blocks:
-  - `EVENT` `0x8000..=0x8FFF`: unknown extension types MAY be stored/forwarded
-    if class/flags/crypto validation succeeds; clients display an unsupported
-    type placeholder. Unknown EVENT types MUST NOT be interpreted as core
-    moderation/room state.
-  - `USER` `0x9000..=0x9FFF`: signed by identity key, revisioned; unknown type
-    MUST be rejected/ignored and MUST NOT overwrite known state.
-  - `TRUST` `0xA000..=0xAFFF`: signed by issuer key, revisioned; unknown type
-    MUST be rejected/ignored.
-  - `ROOM` `0xB000..=0xBFFF`: signed by room authority key, revisioned;
-    unknown type MUST be rejected/ignored.
-  - `DIRECTORY` `0xC000..=0xCFFF`: signed by publisher key, revisioned;
-    unknown type MUST be rejected/ignored.
-  - `REPORT` `0xD000..=0xDFFF`: issuer rejects or queues unknown types
-    according to endpoint policy.
-- `0xE000..=0xFFFF` are unassigned extension blocks; invalid in Protocol 1.0.
-- No envelope body may change meaning based on outer context; type range and
-  type ID are always authenticated/domain-separated.
+- `0x0001..=0x05FF` are class blocks for the six classes in Section 2.1. Only
+  the type IDs explicitly listed in Sections 5 and 10 are valid in Protocol
+  1.0; unassigned IDs inside these blocks are invalid.
+- `0x0600..=0xFFFF` are unassigned; all type IDs in this range are invalid in
+  Protocol 1.0.
+- A receiver MUST reject unknown or unassigned type IDs.
+- Future Toloo revisions add features by assigning new global type IDs and
+  defining their payload schemas, server behavior, and client behavior. Old
+  implementations reject unknown IDs safely. Type IDs are never reused or
+  redefined.
+- No envelope body may change meaning based on outer context; the type ID and
+  its class block are authenticated/domain-separated.
 
 ## 10. Registry summary
 
-| Class | Standard type IDs | Extension range |
-| --- | --- | --- |
-| EVENT | `0x0001` Private, `0x0002` Message, `0x0003` Reaction, `0x0004` Tombstone, `0x0005` Sticker, `0x0006` Location, `0x0007` ContactCard, `0x0008` Poll, `0x0009` PollVote, `0x000A` CallSignal | `0x8000..=0x8FFF` |
-| USER | `0x0101` UserMeta, `0x0102` UserStatus | `0x9000..=0x9FFF` |
-| TRUST | `0x0201` TrustVouch, `0x0202` TrustFlag, `0x0203` CuratorList | `0xA000..=0xAFFF` |
-| ROOM | `0x0301` RoomMeta, `0x0302` RoomRules, `0x0303` RoomMember, `0x0304` RoomRotate, `0x0305` RoomPin, `0x0306` RoomAnnounce, `0x0307` RoomFork, `0x0308` RoomStateCheckpoint | `0xB000..=0xBFFF` |
-| DIRECTORY | `0x0401` RelayAnnounce, `0x0402` AssetMarket, `0x0403` AppMarket | `0xC000..=0xCFFF` |
-| REPORT | `0x0501` Bug, `0x0502` Telemetry, `0x0503` Abuse, `0x0504` Fault, `0x0505` Manual | `0xD000..=0xDFFF` |
+| Class | Standard type IDs |
+| --- | --- |
+| EVENT | `0x0001` Private, `0x0002` Message, `0x0003` Reaction, `0x0004` Tombstone, `0x0005` Sticker, `0x0006` Location, `0x0007` ContactCard, `0x0008` Poll, `0x0009` PollVote, `0x000A` CallSignal |
+| USER | `0x0101` UserMeta, `0x0102` UserStatus |
+| TRUST | `0x0201` TrustVouch, `0x0202` TrustFlag, `0x0203` CuratorList |
+| ROOM | `0x0301` RoomMeta, `0x0302` RoomRules, `0x0303` RoomMember, `0x0304` RoomRotate, `0x0305` RoomPin, `0x0306` RoomAnnounce, `0x0307` RoomFork, `0x0308` RoomStateCheckpoint |
+| DIRECTORY | `0x0401` RelayAnnounce, `0x0402` AssetMarket, `0x0403` AppMarket |
+| REPORT | `0x0501` Bug, `0x0502` Telemetry, `0x0503` Abuse, `0x0504` Fault, `0x0505` Manual |
 
 Maximum total sizes: 4,096 bytes for EVENT, USER, TRUST, ROOM, and DIRECTORY;
 65,536 bytes for REPORT.
@@ -1319,10 +1306,10 @@ Maximum total sizes: 4,096 bytes for EVENT, USER, TRUST, ROOM, and DIRECTORY;
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
-| `PROTOCOL_VERSION` | `0x01` | Toloo Protocol 1.x common shell version byte |
+| `ENVELOPE_SHELL_BYTES` | `2` | Global type ID shell size |
 | `MAX_SMALL_ENVELOPE_BYTES` | `4,096` | Max total for USER/TRUST/ROOM/EVENT/DIRECTORY |
 | `MAX_REPORT_ENVELOPE_BYTES` | `65,536` | Max total for REPORT |
-| `EVENT_HEADER_BYTES` | `287` | EVENT header including common shell |
+| `EVENT_HEADER_BYTES` | `286` | EVENT header including common shell |
 | `EVENT_MAX_PAYLOAD_BYTES` | `3,800` | Max EVENT payload |
 | `UNCOMMITTED_TTL_MS` | `300,000` | Depth 1 draft lifetime |
 | `MAX_PRIVATE_INNER_BYTES` | `3,715` | Max Private decrypted inner payload |
