@@ -1,6 +1,6 @@
-# Toloo Envelope Specification
+# Toloo Protocol 1.0 — Envelope Specification
 
-Status: Draft
+Status: Frozen — Wire Protocol Version 1
 Scope: Envelope classes, type registry, binary layouts, validation, and serialization
 
 ## 1. Conventions and terminology
@@ -41,11 +41,12 @@ Every serialized envelope begins with the following 12-byte shell.
 ```text
 Offset  Size  Field      Type      Description
 ────────────────────────────────────────────────────────────────────────────
-0x0000  1 B   version    u8        Envelope revision. Current value: 0x03.
+0x0000  1 B   version    u8        Protocol wire version. MUST be 0x01 for
+                                       Toloo Protocol 1.x.
 0x0001  1 B   class      u8        Envelope class code (Section 3).
 0x0002  2 B   type       u16 (LE)  Type ID scoped to the class.
 0x0004  2 B   flags      u16 (LE)  Standard flag bits (Section 2.2).
-0x0006  2 B   reserved   u16 (LE)  MUST be 0x0000.
+0x0006  2 B   reserved   u16 (LE)  MUST be 0x0000 in Protocol 1.x.
 0x0008  4 B   body_len   u32 (LE)  Number of bytes following the shell.
 ────────────────────────────────────────────────────────────────────────────
 0x000C  ...   body       [u8]      body_len bytes of class-specific body.
@@ -53,7 +54,9 @@ Offset  Size  Field      Type      Description
 
 `body_len` is exact. The total serialized envelope length is
 `12 + body_len`. No padding, alignment, trailer, or implicit terminator is
-added by the envelope format.
+added by the envelope format. The shell `version` byte identifies the wire
+protocol generation, not the application release version; all Toloo Protocol
+1.x envelopes use `0x01`.
 
 ### 2.1 Type identifiers
 
@@ -78,7 +81,7 @@ unless a type section defines them.
 | 2 | `0x0004` | `EPHEMERAL_NO_STORE` | EVENT: forward in RAM only; never persist |
 | 3 | `0x0008` | `BURN_AFTER_READ` | Private inner flags only; local wipe after view |
 | 4 | `0x0010` | `SPONSORED` | EVENT `Message` with Depth 2 room authority only |
-| 5–15 | — | Reserved | MUST be zero |
+| 5–15 | — | Reserved | MUST be zero in Protocol 1.x |
 
 Flag combinations:
 
@@ -90,6 +93,39 @@ Flag combinations:
   `sig_depth2` is nonzero.
 - `CallSignal` (`EVENT` type `0x000A`) MUST set `EPHEMERAL_NO_STORE`.
 - `HAS_REPLY` on an `EVENT` media album is valid only with `group_index == 0`.
+
+### 2.3 Reserved fields and Protocol 1.0 freeze policy
+
+Reserved fields exist so that a receiver can reject unknown wire additions
+without ambiguity. In Protocol 1.x they have exactly one legal value: zero.
+
+| Location | Reserved coverage | Rule |
+| --- | --- | --- |
+| Shell `0x0006..0x0008` | 2-byte `reserved` field | MUST be `0x0000`; nonzero is invalid |
+| Shell `0x0004..0x0006` | Flag bits 5–15 | MUST be zero; unknown flag bits are invalid |
+| Shell `0x0002..0x0004` | Type ID `0x0000` | Invalid in every class |
+| Type IDs `0x8000..=0xFFFF` | Extension range | Class-scoped; unknown handling per Section 9 |
+| Type payloads | Every field marked "reserved" | MUST be zero unless a type defines it |
+
+The shell `reserved` field is covered by envelope IDs and signatures (or by
+the report signature when present). A receiver MUST reject a nonzero value
+before applying the body. It is never used for protocol versioning; protocol
+version is carried only by the shell `version` byte.
+
+Protocol 1.0 wire format is frozen:
+
+- The common shell layout, class codes, profile layouts, assigned type IDs,
+  payload schemas, field offsets, endianness, limits, flag meanings, and all
+  signature/ID/encryption domain strings are immutable for Protocol 1.x.
+- Existing fields, flags, types, or cryptographic inputs MUST NOT change
+  meaning or layout within Protocol 1.x. A change that would alter validation,
+  IDs, signatures, or payload interpretation requires a new protocol major
+  version (`version = 0x02`) with a new specification.
+- Protocol 1.x may add new type IDs only when old 1.0 implementations have a
+  safe, specified unknown-type behavior for that class. Existing type IDs and
+  their payload layouts remain frozen.
+- Application releases are independent of the protocol wire version. A client
+  release can change while the wire version remains `0x01`.
 
 ## 3. Envelope classes
 
@@ -194,7 +230,7 @@ common shell) and Depth 1/2/3 lifecycle signatures.
 Offset  Size   Field          Type         Description / cryptographic scope
 ────────────────────────────────────────────────────────────────────────────────
 [ COMMON ENVELOPE SHELL — 12 Bytes ]
-0x0000  1 B    version        u8           Envelope revision (0x03)
+0x0000  1 B    version        u8           Protocol wire version (0x01)
 0x0001  1 B    class          u8           0x04 = EVENT
 0x0002  2 B    type           u16 (LE)     EVENT type (Section 5.4)
 0x0004  2 B    flags          u16 (LE)     Standard flags (Section 2.2)
@@ -297,7 +333,7 @@ Offset  Size  Field             Type        Description
 ──────────────────────────────────────────────────────────────────────────────
 0x00    32 B  salt              [u8; 32]    Random per-message salt
 0x20    32 B  recipient_hint    [u8; 32]    recipient_pub XOR BLAKE3(
-                                           "toloo-v3-hint"
+                                           "toloo-v1-hint"
                                            || sender_priv || salt)
 0x40    ...   ciphertext        [u8]        ChaCha20-Poly1305 ciphertext
                                            (ciphertext bytes followed by
@@ -328,7 +364,7 @@ Limits:
   (4-byte Message framing + text).
 - Key derivation:
   - `shared = X25519(sender_priv, recipient_pub)` (commutative)
-  - `key = BLAKE3_KDF("toloo-v3-dm" || shared || salt)`
+  - `key = BLAKE3_KDF("toloo-v1-dm" || shared || salt)`
   - Nonce = first 12 bytes of `salt`.
 - Rotating DM tag used in `room_or_tag`:
   - `day_epoch = timestamp_ms / 86_400_000`
@@ -1246,7 +1282,7 @@ Maximum total sizes: 4,096 bytes for USER, TRUST, ROOM, EVENT, and DIRECTORY;
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
-| `ENVELOPE_VERSION` | `0x03` | Common shell version byte |
+| `PROTOCOL_VERSION` | `0x01` | Toloo Protocol 1.x common shell version byte |
 | `MAX_SMALL_ENVELOPE_BYTES` | `4,096` | Max total for USER/TRUST/ROOM/EVENT/DIRECTORY |
 | `MAX_REPORT_ENVELOPE_BYTES` | `65,536` | Max total for REPORT |
 | `EVENT_HEADER_BYTES` | `296` | EVENT header including common shell |
