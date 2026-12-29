@@ -7,6 +7,7 @@ description = "Toloo — a blazing-fast, text-first chat client"
 license = "MIT"
 repository = "https://github.com/padidnet/toloo"
 publish = false
+autotests = false
 
 [features]
 default = ["client"]
@@ -55,3 +56,27 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[[test]]
+name = "client"
+path = "tests/client.rs"
+required-features = ["client"]
+
+[[test]]
+name = "protocol"
+path = "tests/protocol.rs"
+
+[[test]]
+name = "server"
+path = "tests/server.rs"
+required-features = ["server"]
+
+[[test]]
+name = "chat_view"
+path = "tests/chat_view.rs"
+required-features = ["client"]
+
+[[test]]
+name = "performance"
+path = "tests/performance.rs"
+required-features = ["client"]

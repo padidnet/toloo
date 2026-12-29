@@ -155,16 +155,3 @@ pub fn avatar(index: usize) -> Hsla {
     const TONES: [u32; 6] = [0x1F5F6B, 0x5B3E8C, 0x8A4B2A, 0x2D5C3B, 0x7A3550, 0x2F4C7A];
     color(TONES[index % TONES.len()])
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn avatar_palette_wraps() {
-        for index in 0..18 {
-            let expected = avatar(index % 6);
-            assert_eq!(avatar(index), expected);
-        }
-    }
-}

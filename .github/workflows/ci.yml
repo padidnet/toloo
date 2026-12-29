@@ -57,6 +57,9 @@ jobs:
       - name: Test
         run: cargo test --locked --all-targets
 
+      - name: Test server storage and router
+        run: cargo test --locked --features server --test server
+
       - name: Upload Cargo.lock
         uses: actions/upload-artifact@v4
         with:

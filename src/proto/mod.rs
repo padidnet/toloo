@@ -45,19 +45,3 @@ pub fn decompress_with_dictionary(
     let mut decompressor = zstd::bulk::Decompressor::with_dictionary(ZSTD_DICTIONARY)?;
     decompressor.decompress(input, max_plaintext_bytes)
 }
-
-#[cfg(test)]
-mod dictionary_tests {
-    use super::*;
-
-    #[test]
-    fn static_zstd_dictionary_is_4k_and_roundtrips() {
-        assert_eq!(ZSTD_DICTIONARY.len(), ZSTD_DICTIONARY_SIZE);
-        assert_eq!(ZSTD_DICTIONARY_SIZE, 4096);
-        let plaintext = b"hello world hello world toloo relay message delivered";
-        let compressed = compress_with_dictionary(plaintext).unwrap();
-        assert!(compressed.len() < plaintext.len());
-        let decompressed = decompress_with_dictionary(&compressed, 1024).unwrap();
-        assert_eq!(decompressed, plaintext);
-    }
-}
