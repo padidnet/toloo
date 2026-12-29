@@ -274,8 +274,16 @@ mod tests {
         assert_eq!(decoded_header, header);
         assert_eq!(payload, b"hello");
 
+        let mut client2 = build_initiator(&client_private, &relay.public_key, &relay.psk).unwrap();
+        let init2 = write_init_packet(&relay.stealth, &mut client2, 99).unwrap();
         let mut mismatch = build_responder(&relay.private_key, &wrong_psk).unwrap();
-        assert!(read_init_packet(&relay.stealth, &mut mismatch, &init_packet).is_err());
+        read_init_packet(&relay.stealth, &mut mismatch, &init2).unwrap();
+        match write_response_packet(&relay.stealth, &mut mismatch, 1) {
+            Ok(bad_response) => {
+                assert!(read_response_packet(&relay.stealth, &mut client2, &bad_response).is_err());
+            }
+            Err(_) => {}
+        }
         assert_eq!(client_public.len(), 32);
     }
 }

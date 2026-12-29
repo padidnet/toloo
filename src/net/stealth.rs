@@ -562,11 +562,29 @@ impl SyncSlice {
 }
 
 /// 60-second anti-replay Bloom filter for handshake ephemeral keys.
-#[derive(Clone, Debug)]
+///
+/// Uses 60 one-second Bloom buckets so a key is rejected for a full minute
+/// without retaining raw ephemeral keys.
 pub struct ReplayFilter {
-    current: Box<[u64; 256]>,
-    previous: Box<[u64; 256]>,
-    bucket: u64,
+    buckets: Box<[[u64; 128]; 60]>,
+    bucket_ids: [u64; 60],
+}
+
+impl Clone for ReplayFilter {
+    fn clone(&self) -> Self {
+        Self {
+            buckets: self.buckets.clone(),
+            bucket_ids: self.bucket_ids,
+        }
+    }
+}
+
+impl fmt::Debug for ReplayFilter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReplayFilter")
+            .field("bucket_ids", &self.bucket_ids)
+            .finish()
+    }
 }
 
 impl Default for ReplayFilter {
@@ -578,23 +596,8 @@ impl Default for ReplayFilter {
 impl ReplayFilter {
     pub fn new() -> Self {
         Self {
-            current: Box::new([0; 256]),
-            previous: Box::new([0; 256]),
-            bucket: 0,
-        }
-    }
-
-    fn rotate(&mut self, now_secs: u64) {
-        let bucket = now_secs / 30;
-        if bucket != self.bucket {
-            if bucket == self.bucket + 1 {
-                std::mem::swap(&mut self.current, &mut self.previous);
-                self.current.fill(0);
-            } else {
-                self.current.fill(0);
-                self.previous.fill(0);
-            }
-            self.bucket = bucket;
+            buckets: Box::new([[0u64; 128]; 60]),
+            bucket_ids: [u64::MAX; 60],
         }
     }
 
@@ -602,36 +605,55 @@ impl ReplayFilter {
         let digest = blake3::hash(key);
         let bytes = digest.as_bytes();
         [
-            u16::from_le_bytes([bytes[0], bytes[1]]) as usize & 0x3fff,
-            u16::from_le_bytes([bytes[2], bytes[3]]) as usize & 0x3fff,
-            u16::from_le_bytes([bytes[4], bytes[5]]) as usize & 0x3fff,
-            u16::from_le_bytes([bytes[6], bytes[7]]) as usize & 0x3fff,
+            u16::from_le_bytes([bytes[0], bytes[1]]) as usize & 0x1fff,
+            u16::from_le_bytes([bytes[2], bytes[3]]) as usize & 0x1fff,
+            u16::from_le_bytes([bytes[4], bytes[5]]) as usize & 0x1fff,
+            u16::from_le_bytes([bytes[6], bytes[7]]) as usize & 0x1fff,
         ]
     }
 
-    fn contains(&self, key: &[u8; 32]) -> bool {
-        let indices = Self::indices(key);
-        let test = |bits: &[u64; 256]| {
-            indices
-                .iter()
-                .all(|index| bits[index / 64] & (1u64 << (index % 64)) != 0)
-        };
-        test(&self.current) || test(&self.previous)
+    fn slot_for(now_secs: u64) -> usize {
+        (now_secs % 60) as usize
     }
 
-    fn insert(&mut self, key: &[u8; 32]) {
+    fn prepare(&mut self, now_secs: u64) -> usize {
+        let slot = Self::slot_for(now_secs);
+        if self.bucket_ids[slot] != now_secs {
+            self.buckets[slot] = [0; 128];
+            self.bucket_ids[slot] = now_secs;
+        }
+        slot
+    }
+
+    fn contains(&self, key: &[u8; 32], now_secs: u64) -> bool {
+        let indices = Self::indices(key);
+        for (bucket_id, bits) in self.bucket_ids.iter().zip(self.buckets.iter()) {
+            if *bucket_id == u64::MAX || now_secs.saturating_sub(*bucket_id) >= 60 {
+                continue;
+            }
+            if indices
+                .iter()
+                .all(|index| bits[index / 64] & (1u64 << (index % 64)) != 0)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn insert(&mut self, slot: usize, key: &[u8; 32]) {
         for index in Self::indices(key) {
-            self.current[index / 64] |= 1u64 << (index % 64);
+            self.buckets[slot][index / 64] |= 1u64 << (index % 64);
         }
     }
 
     /// Returns `true` if this ephemeral key is fresh and was recorded.
     pub fn check_and_insert(&mut self, key: &[u8; 32], now_secs: u64) -> bool {
-        self.rotate(now_secs);
-        if self.contains(key) {
+        if self.contains(key, now_secs) {
             return false;
         }
-        self.insert(key);
+        let slot = self.prepare(now_secs);
+        self.insert(slot, key);
         true
     }
 }
@@ -810,7 +832,7 @@ mod tests {
         let key = [9u8; 32];
         assert!(filter.check_and_insert(&key, 100));
         assert!(!filter.check_and_insert(&key, 110));
-        assert!(!filter.check_and_insert(&key, 129));
-        assert!(filter.check_and_insert(&key, 131));
+        assert!(!filter.check_and_insert(&key, 131));
+        assert!(filter.check_and_insert(&key, 161));
     }
 }
