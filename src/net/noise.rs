@@ -195,11 +195,7 @@ pub fn read_data_packet(
     Ok((header, payload))
 }
 
-fn strip_packet<'a>(
-    packet: &'a [u8],
-    magic: u32,
-    padding_len: usize,
-) -> Result<&'a [u8], NetError> {
+fn strip_packet(packet: &[u8], magic: u32, padding_len: usize) -> Result<&[u8], NetError> {
     if packet.len() < 4 {
         return Err(NetError::Truncated);
     }

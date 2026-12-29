@@ -97,7 +97,7 @@ impl StealthConfig {
         for (word, chunk) in words.iter_mut().zip(random.chunks_exact(4)) {
             *word = u32::from_le_bytes(chunk.try_into().unwrap());
         }
-        if words.iter().any(|word| *word == 0) {
+        if words.contains(&0) {
             words[0] |= 1;
         }
         let s1 = MIN_PADDING + (words[4] % (MAX_PADDING - MIN_PADDING + 1) as u32) as u16;
