@@ -1,0 +1,23 @@
+[package]
+name = "toloo"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Toloo — a blazing-fast, text-first chat client"
+license = "MIT"
+repository = "https://github.com/padidnet/toloo"
+homepage = "https://github.com/padidnet/toloo"
+publish = false
+
+[dependencies]
+gpui-kit = "1.2.0"
+
+[dev-dependencies]
+gpui-kit = { version = "1.2.0", features = ["test-support"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
