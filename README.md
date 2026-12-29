@@ -127,6 +127,9 @@ src/
 | `src/proto/` | Frozen v3 envelope, PoW/eid/signatures, DM encryption/decryption, live budget math, 4 KiB zstd dictionary. |
 | `src/net/` | Stealth invite URI, Noise_IKpsk2 handshake/data helpers, masked frames, RESUME/SYNC_SLICE, replay Bloom filter. |
 | `src/server/` | Zero-copy storage pool, device-slot router/aliases, ratatui dashboard. |
+| `tests/client.rs` | Bidi, mock corpus, theme, `ChatStore`, and redb `LocalStore` tests. |
+| `tests/protocol.rs` | Envelope/PoW/signature vectors, DM cold-decrypt, budget limits, dictionary, stealth URI/framing, and Noise handshake tests. |
+| `tests/server.rs` | Storage pool/index/snapshot and session router/device-slot/alias tests. |
 | `tests/chat_view.rs` | Headless GPUI interaction, selection, budget, empty-state, IME, virtualization, and scroll tests. |
 | `tests/performance.rs` | Headless frame-budget benchmarks for scroll, room switch, and send. |
 
