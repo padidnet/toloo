@@ -101,7 +101,7 @@ impl StealthConfig {
             words[0] |= 1;
         }
         let s1 = MIN_PADDING + (words[4] % (MAX_PADDING - MIN_PADDING + 1) as u32) as u16;
-        let s2 = MIN_PADDING + (words[5] % (MAX_PADDING - MIN_PADDING + 1) as u16) as u16;
+        let s2 = MIN_PADDING + (words[5] % (MAX_PADDING - MIN_PADDING + 1) as u32) as u16;
         let junk_count =
             MIN_JUNK_COUNT + (words[6] % (MAX_JUNK_COUNT - MIN_JUNK_COUNT + 1) as u32) as u8;
         let junk_min = MIN_JUNK_LEN + (words[7] % 64) as u16;
