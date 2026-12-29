@@ -2,9 +2,8 @@ mod pool {
     use std::path::PathBuf;
 
     use ed25519_dalek::SigningKey;
-    use toloo::proto::envelope::{
-        EVENT_TYPE_TEXT, EnvelopeHeader, build_depth1_envelope, parse_envelope,
-    };
+    use toloo::proto::envelope::{EnvelopeHeader, build_depth1_envelope, parse_envelope};
+    use toloo::proto::events::EVENT_TYPE_MESSAGE;
     use toloo::server::pool::*;
     use zerocopy::byteorder::little_endian::{U16, U64};
 
@@ -22,7 +21,7 @@ mod pool {
 
     fn make_envelope(key: &SigningKey, text: &[u8]) -> Vec<u8> {
         let mut header = EnvelopeHeader {
-            event_type: U16::new(EVENT_TYPE_TEXT),
+            event_type: U16::new(EVENT_TYPE_MESSAGE),
             timestamp_ms: U64::new(1_800_000_000_000),
             room_or_tag: [0x55; 32],
             ..Default::default()

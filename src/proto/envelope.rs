@@ -1,7 +1,8 @@
 //! Frozen 296-byte fixed-header binary envelope (protocol version 3).
 //!
 //! Layout:
-//! - `0x0000..0x00A0`: immutable author block (160 bytes, with 8 reserved bytes)
+//! - `0x0000..0x00A0`: immutable author block (160 bytes, including the
+//!   8-byte zeroed `reserved` field at `0x0098..0x00A0`)
 //! - `0x00A0..0x0128`: mutable lifecycle block (136 bytes)
 //! - `0x0128..`: payload (`0..=3800` bytes), so a full envelope fits in one
 //!   4096-byte OS memory page.
@@ -12,65 +13,49 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use zerocopy::byteorder::little_endian::{U16, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
+use crate::proto::events::{EVENT_TYPE_MESSAGE, EventType, FlagError, validate_flags};
+
 /// Protocol version stored at byte `0x0000`.
 pub const PROTOCOL_VERSION: u8 = 0x03;
 /// Size of the frozen fixed header (`0x0128` bytes).
 pub const HEADER_LEN: usize = 296;
+/// Alias matching the specification constant name for the fixed header size.
+pub const HEADER_BYTES: usize = HEADER_LEN;
 /// A complete envelope must fit in a single 4 KiB physical page.
 pub const MAX_ENVELOPE_BYTES: usize = 4096;
 /// Maximum payload bytes (`4096 - 296 = 3800`).
 pub const MAX_PAYLOAD_BYTES: usize = MAX_ENVELOPE_BYTES - HEADER_LEN;
-/// End offset of the author-selected header prefix used by the eid and PoW.
+/// End offset of the author-selected header prefix hashed before `sig_depth1`.
 pub const EID_HEADER_END: usize = 0x58;
 /// BLAKE3 eid length.
 pub const EID_LEN: usize = 32;
+/// Offset of the frozen 8-byte reserved field inside the author block.
+pub const RESERVED_OFFSET: usize = 0x0098;
+/// Length of the frozen reserved author-block field.
+pub const RESERVED_LEN: usize = 8;
 /// Maximum allowed clock skew into the future for `timestamp_ms`.
 pub const MAX_TIMESTAMP_SKEW_MS: u64 = 300_000;
+/// Specification name for the maximum future clock skew.
+pub const MAX_FUTURE_SKEW_MS: u64 = MAX_TIMESTAMP_SKEW_MS;
 
-/// Bit 0: payload is an encrypted DM.
-pub const FLAG_IS_ENCRYPTED_DM: u8 = 1 << 0;
-/// Bit 1: payload is zstd-compressed.
-pub const FLAG_IS_ZSTD_COMPRESSED: u8 = 1 << 1;
-/// Bit 2: sender is a bot.
-pub const FLAG_BOT_SENDER: u8 = 1 << 2;
-/// Bit 3: ephemeral event that should not be stored.
-pub const FLAG_EPHEMERAL_NO_STORE: u8 = 1 << 3;
-/// Bit 4: burn after read.
-pub const FLAG_BURN_AFTER_READ: u8 = 1 << 4;
-/// Bit 5: sponsored event.
-pub const FLAG_SPONSORED: u8 = 1 << 5;
-
-/// `0x0001` plain UTF-8 text.
-pub const EVENT_TYPE_TEXT: u16 = 0x0001;
-/// `0x0002` encrypted private message.
-pub const EVENT_TYPE_ENCRYPTED_DM: u16 = 0x0002;
-/// `0x0003` reply.
-pub const EVENT_TYPE_REPLY: u16 = 0x0003;
-/// `0x0004` reaction.
-pub const EVENT_TYPE_REACTION: u16 = 0x0004;
-/// `0x0010` video/media manifest.
-pub const EVENT_TYPE_VIDEO_MANIFEST: u16 = 0x0010;
-/// `0x0020` poll.
-pub const EVENT_TYPE_POLL: u16 = 0x0020;
-/// `0x0101` node metadata / Gravatar.
-pub const EVENT_TYPE_BOT_META: u16 = 0x0101;
-/// `0x0102` trust vouch.
-pub const EVENT_TYPE_TRUST_VOUCH: u16 = 0x0102;
-/// `0x0103` trust flag.
-pub const EVENT_TYPE_TRUST_FLAG: u16 = 0x0103;
-/// `0x0104` trust list.
-pub const EVENT_TYPE_TRUST_LIST: u16 = 0x0104;
-/// `0x0200` mini-app card.
-pub const EVENT_TYPE_MINI_APP_CARD: u16 = 0x0200;
-/// `0x0300` signed ad.
-pub const EVENT_TYPE_SIGNED_AD: u16 = 0x0300;
-/// Start of custom app extension event IDs (`0x8000..=0xFFFF`).
-pub const EVENT_TYPE_CUSTOM_EXTENSION_START: u16 = 0x8000;
+/// Bit 0: payload starts with a 36-byte `ReplyHeader`.
+pub const FLAG_HAS_REPLY: u8 = 0x01;
+/// Bit 1: voluntary automated-account marker.
+pub const FLAG_IS_BOT_SENDER: u8 = 0x02;
+/// Bit 2: forward in RAM only; never persist to `pool.dat`.
+pub const FLAG_EPHEMERAL_NO_STORE: u8 = 0x04;
+/// Bit 3: wipe after view; valid only inside a Private inner header.
+pub const FLAG_BURN_AFTER_READ: u8 = 0x08;
+/// Bit 4: room-authority-approved sponsored Message.
+pub const FLAG_SPONSORED: u8 = 0x10;
+/// Bits 5..7 are reserved and must be zero.
+pub const FLAG_RESERVED_MASK: u8 = 0xE0;
 
 /// Frozen 296-byte envelope header.
 ///
 /// The 8-byte `reserved` field at `0x0098..0x00A0` completes the 160-byte
-/// immutable author block. It is zero on the wire.
+/// immutable author block. It is zero on the wire and included in both the
+/// eid and Depth 1 signature inputs.
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned,
@@ -84,8 +69,8 @@ pub struct EnvelopeHeader {
     pub payload_len: U16,
     /// `0x0004`: event type (`0x0001`, `0x0002`, ...).
     pub event_type: U16,
-    /// `0x0006`: expiry minutes or burn-after-read seconds.
-    pub ttl_or_sub: U16,
+    /// `0x0006`: room channel (`0` default `#general`, `0..=0xFFFF`; `0` for Private).
+    pub channel_id: U16,
     /// `0x0008`: Unix timestamp in milliseconds.
     pub timestamp_ms: U64,
     /// `0x0010`: BLAKE3 leading-zero-bit PoW nonce.
@@ -98,9 +83,9 @@ pub struct EnvelopeHeader {
     pub sig_depth1: [u8; 64],
     /// `0x0098`: reserved for future author-block fields; zero on the wire.
     pub reserved: [u8; 8],
-    /// `0x00A0`: commit timestamp in milliseconds (`0` if uncommitted).
+    /// `0x00A0`: commit timestamp in milliseconds (`0` if uncommitted or Private).
     pub commit_ts_ms: U64,
-    /// `0x00A8`: Depth 2 room-authority signature (zero for DMs).
+    /// `0x00A8`: Depth 2 room-authority signature (zero for DMs / drafts).
     pub sig_depth2: [u8; 64],
     /// `0x00E8`: Depth 3 author/recipient terminal acknowledgement.
     pub sig_depth3: [u8; 64],
@@ -114,8 +99,8 @@ impl Default for EnvelopeHeader {
             version: PROTOCOL_VERSION,
             flags: 0,
             payload_len: U16::new(0),
-            event_type: U16::new(EVENT_TYPE_TEXT),
-            ttl_or_sub: U16::new(0),
+            event_type: U16::new(EVENT_TYPE_MESSAGE),
+            channel_id: U16::new(0),
             timestamp_ms: U64::new(0),
             pow_nonce: U64::new(0),
             room_or_tag: [0; 32],
@@ -133,6 +118,11 @@ impl EnvelopeHeader {
     /// Payload length as a native `usize`.
     pub fn payload_len(&self) -> usize {
         self.payload_len.get() as usize
+    }
+
+    /// Room channel ID (`0` default, `0x0001..=0xFFFF` sub-channels).
+    pub fn channel_id(&self) -> u16 {
+        self.channel_id.get()
     }
 
     /// Unix timestamp in milliseconds.
@@ -166,6 +156,18 @@ pub enum EnvelopeError {
     PayloadTooLarge,
     /// Byte slice length does not match `296 + payload_len`.
     LengthMismatch,
+    /// The reserved author-block bytes are not all zero.
+    ReservedBytesNotZero,
+    /// The event type is not in the frozen v0.3 registry.
+    InvalidEventType,
+    /// Private wrapper carries a non-zero `channel_id`.
+    InvalidChannel,
+    /// Header flag bits are invalid for the event/depth combination.
+    InvalidFlagCombination(FlagError),
+    /// Lifecycle depth signatures are inconsistent.
+    InvalidDepth,
+    /// Commit timestamp must be zero when uncommitted/Private and non-zero when committed.
+    InvalidCommitTimestamp,
     /// Timestamp is too far in the future.
     TimestampTooFarInFuture,
     /// The PoW digest does not have enough leading zero bits.
@@ -174,25 +176,49 @@ pub enum EnvelopeError {
     InvalidPublicKey,
     /// Depth 1 signature is invalid.
     InvalidSignature,
+    /// Depth 2 signature is absent.
+    MissingDepth2Signature,
+    /// Depth 2 signature is invalid.
+    InvalidDepth2Signature,
+    /// Depth 3 signature is absent.
+    MissingDepth3Signature,
+    /// Depth 3 signature is invalid.
+    InvalidDepth3Signature,
     /// Batch verification failed.
     BatchVerificationFailed,
 }
 
 impl fmt::Display for EnvelopeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::TooShort => "envelope shorter than 296-byte header",
-            Self::TooLong => "envelope exceeds 4096-byte page limit",
-            Self::InvalidHeader => "invalid envelope header",
-            Self::UnsupportedVersion => "unsupported envelope protocol version",
-            Self::PayloadTooLarge => "payload exceeds 3800-byte limit",
-            Self::LengthMismatch => "envelope length does not match payload_len",
-            Self::TimestampTooFarInFuture => "envelope timestamp is too far in the future",
-            Self::PowNotMet => "envelope proof-of-work target not met",
-            Self::InvalidPublicKey => "invalid Ed25519 public key",
-            Self::InvalidSignature => "invalid Ed25519 signature",
-            Self::BatchVerificationFailed => "batch signature verification failed",
-        })
+        match self {
+            Self::TooShort => f.write_str("envelope shorter than 296-byte header"),
+            Self::TooLong => f.write_str("envelope exceeds 4096-byte page limit"),
+            Self::InvalidHeader => f.write_str("invalid envelope header"),
+            Self::UnsupportedVersion => f.write_str("unsupported envelope protocol version"),
+            Self::PayloadTooLarge => f.write_str("payload exceeds 3800-byte limit"),
+            Self::LengthMismatch => f.write_str("envelope length does not match payload_len"),
+            Self::ReservedBytesNotZero => {
+                f.write_str("envelope reserved author-block bytes must be zero")
+            }
+            Self::InvalidEventType => f.write_str("unregistered envelope event type"),
+            Self::InvalidChannel => f.write_str("Private envelope channel_id must be zero"),
+            Self::InvalidFlagCombination(error) => {
+                write!(f, "invalid envelope flag combination: {error}")
+            }
+            Self::InvalidDepth => f.write_str("inconsistent envelope depth signatures"),
+            Self::InvalidCommitTimestamp => f.write_str("inconsistent envelope commit timestamp"),
+            Self::TimestampTooFarInFuture => {
+                f.write_str("envelope timestamp is too far in the future")
+            }
+            Self::PowNotMet => f.write_str("envelope proof-of-work target not met"),
+            Self::InvalidPublicKey => f.write_str("invalid Ed25519 public key"),
+            Self::InvalidSignature => f.write_str("invalid Ed25519 signature"),
+            Self::MissingDepth2Signature => f.write_str("missing Depth 2 envelope signature"),
+            Self::InvalidDepth2Signature => f.write_str("invalid Depth 2 envelope signature"),
+            Self::MissingDepth3Signature => f.write_str("missing Depth 3 envelope signature"),
+            Self::InvalidDepth3Signature => f.write_str("invalid Depth 3 envelope signature"),
+            Self::BatchVerificationFailed => f.write_str("batch signature verification failed"),
+        }
     }
 }
 
@@ -236,22 +262,79 @@ impl<'a> Envelope<'a> {
         self.header.as_bytes()
     }
 
-    /// Validate version, length, and timestamp against `now_ms`.
-    pub fn validate(&self, now_ms: u64) -> Result<(), EnvelopeError> {
-        if self.header.version != PROTOCOL_VERSION {
+    /// Derived lifecycle depth: 3 if `sig_depth3` is set, 2 if `sig_depth2` is
+    /// set, otherwise 1.
+    pub fn depth(&self) -> u8 {
+        if self.header.sig_depth3 != [0; 64] {
+            3
+        } else if self.header.sig_depth2 != [0; 64] {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Validate version, registry, flags, reserved bytes, and lifecycle layout.
+    pub fn validate_static(&self) -> Result<(), EnvelopeError> {
+        let header = self.header;
+        if header.payload_len() > MAX_PAYLOAD_BYTES {
+            return Err(EnvelopeError::PayloadTooLarge);
+        }
+        if header.version != PROTOCOL_VERSION {
             return Err(EnvelopeError::UnsupportedVersion);
         }
+        if header.reserved != [0u8; RESERVED_LEN] {
+            return Err(EnvelopeError::ReservedBytesNotZero);
+        }
+        let raw_event = header.event_type.get();
+        let event = EventType::from_u16(raw_event).ok_or(EnvelopeError::InvalidEventType)?;
+        if event.is_private() && header.channel_id() != 0 {
+            return Err(EnvelopeError::InvalidChannel);
+        }
+
+        let sig2_zero = header.sig_depth2 == [0; 64];
+        let sig3_zero = header.sig_depth3 == [0; 64];
+        if event.is_private() {
+            if !sig2_zero {
+                return Err(EnvelopeError::InvalidDepth);
+            }
+            if header.commit_ts_ms() != 0 {
+                return Err(EnvelopeError::InvalidCommitTimestamp);
+            }
+        } else if sig2_zero {
+            if !sig3_zero {
+                return Err(EnvelopeError::InvalidDepth);
+            }
+            if header.commit_ts_ms() != 0 {
+                return Err(EnvelopeError::InvalidCommitTimestamp);
+            }
+        } else if header.commit_ts_ms() == 0 {
+            return Err(EnvelopeError::InvalidCommitTimestamp);
+        }
+
+        validate_flags(raw_event, header.flags, !sig2_zero, false)
+            .map_err(EnvelopeError::InvalidFlagCombination)?;
+        Ok(())
+    }
+
+    /// Validate static header rules plus payload length and timestamp against `now_ms`.
+    pub fn validate(&self, now_ms: u64) -> Result<(), EnvelopeError> {
         if self.payload.len() > MAX_PAYLOAD_BYTES {
             return Err(EnvelopeError::PayloadTooLarge);
         }
+        if self.payload.len() != self.header.payload_len() {
+            return Err(EnvelopeError::LengthMismatch);
+        }
+        self.validate_static()?;
         let timestamp = self.header.timestamp_ms();
-        if timestamp > now_ms.saturating_add(MAX_TIMESTAMP_SKEW_MS) {
+        if timestamp > now_ms.saturating_add(MAX_FUTURE_SKEW_MS) {
             return Err(EnvelopeError::TimestampTooFarInFuture);
         }
         Ok(())
     }
 
-    /// Content-addressed event ID: `BLAKE3(header[0..0x58] || payload)`.
+    /// Content-addressed event ID:
+    /// `BLAKE3(header[0x0000..0x0058] || reserved[0x0098..0x00A0] || payload)`.
     pub fn eid(&self) -> [u8; 32] {
         compute_eid(self.header.as_bytes(), self.payload)
     }
@@ -272,6 +355,37 @@ impl<'a> Envelope<'a> {
             .map_err(|_| EnvelopeError::InvalidSignature)
     }
 
+    /// Verify the Depth 2 room-authority signature against `room_or_tag`.
+    pub fn verify_depth2(&self) -> Result<(), EnvelopeError> {
+        if self.header.sig_depth2 == [0; 64] {
+            return Err(EnvelopeError::MissingDepth2Signature);
+        }
+        if self.header.event_type.get() == crate::proto::events::EVENT_TYPE_PRIVATE {
+            return Err(EnvelopeError::InvalidDepth);
+        }
+        let verifying_key = VerifyingKey::from_bytes(&self.header.room_or_tag)
+            .map_err(|_| EnvelopeError::InvalidPublicKey)?;
+        let signature = Signature::from_bytes(&self.header.sig_depth2);
+        let digest = depth2_digest(&self.eid(), self.header.commit_ts_ms());
+        verifying_key
+            .verify_strict(&digest, &signature)
+            .map_err(|_| EnvelopeError::InvalidDepth2Signature)
+    }
+
+    /// Verify the Depth 3 terminal acknowledgement with `signer_pk`.
+    pub fn verify_depth3(&self, signer_pk: &[u8; 32]) -> Result<(), EnvelopeError> {
+        if self.header.sig_depth3 == [0; 64] {
+            return Err(EnvelopeError::MissingDepth3Signature);
+        }
+        let verifying_key =
+            VerifyingKey::from_bytes(signer_pk).map_err(|_| EnvelopeError::InvalidPublicKey)?;
+        let signature = Signature::from_bytes(&self.header.sig_depth3);
+        let digest = depth3_digest(&self.eid(), self.header.commit_ts_ms());
+        verifying_key
+            .verify_strict(&digest, &signature)
+            .map_err(|_| EnvelopeError::InvalidDepth3Signature)
+    }
+
     /// Validate metadata, verify PoW before Ed25519, then verify Depth 1.
     pub fn verify(&self, now_ms: u64, min_pow_bits: u32) -> Result<(), EnvelopeError> {
         self.validate(now_ms)?;
@@ -282,21 +396,25 @@ impl<'a> Envelope<'a> {
     }
 }
 
-/// `BLAKE3(header[0x0000..0x0058] || payload)`.
-pub fn compute_eid(header_bytes: &[u8], payload: &[u8]) -> [u8; 32] {
-    debug_assert!(header_bytes.len() >= EID_HEADER_END);
-    let mut hasher = blake3::Hasher::new();
+fn update_author_fields(hasher: &mut blake3::Hasher, header_bytes: &[u8]) {
+    debug_assert!(header_bytes.len() >= RESERVED_OFFSET + RESERVED_LEN);
     hasher.update(&header_bytes[..EID_HEADER_END]);
+    hasher.update(&header_bytes[RESERVED_OFFSET..RESERVED_OFFSET + RESERVED_LEN]);
+}
+
+/// `BLAKE3(header[0x0000..0x0058] || reserved[0x0098..0x00A0] || payload)`.
+pub fn compute_eid(header_bytes: &[u8], payload: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    update_author_fields(&mut hasher, header_bytes);
     hasher.update(payload);
     *hasher.finalize().as_bytes()
 }
 
-/// `BLAKE3("toloo-v3-d1" || header[0x0000..0x0058] || payload)`.
+/// `BLAKE3("toloo-v3-d1" || header[0x0000..0x0058] || reserved[0x0098..0x00A0] || payload)`.
 pub fn depth1_digest(header_bytes: &[u8], payload: &[u8]) -> [u8; 32] {
-    debug_assert!(header_bytes.len() >= EID_HEADER_END);
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"toloo-v3-d1");
-    hasher.update(&header_bytes[..EID_HEADER_END]);
+    update_author_fields(&mut hasher, header_bytes);
     hasher.update(payload);
     *hasher.finalize().as_bytes()
 }
@@ -395,7 +513,7 @@ pub fn verify_depth1_batch(envelopes: &[Envelope<'_>]) -> Result<(), EnvelopeErr
         .map_err(|_| EnvelopeError::BatchVerificationFailed)
 }
 
-/// Finalize a Depth 1 envelope and return its serialized bytes.
+/// Finalize a Depth 1 envelope draft and return its serialized bytes.
 pub fn build_depth1_envelope(
     header: &mut EnvelopeHeader,
     payload: &[u8],
@@ -407,7 +525,10 @@ pub fn build_depth1_envelope(
     }
     header.version = PROTOCOL_VERSION;
     header.payload_len = U16::new(payload.len() as u16);
-    header.reserved = [0; 8];
+    header.reserved = [0; RESERVED_LEN];
+    header.commit_ts_ms = U64::new(0);
+    header.sig_depth2 = [0; 64];
+    header.sig_depth3 = [0; 64];
     header.sender_pk = signing_key.verifying_key().to_bytes();
     mine_pow(header, payload, pow_bits);
     sign_depth1(header, payload, signing_key);

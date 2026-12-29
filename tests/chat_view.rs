@@ -668,9 +668,9 @@ fn composer_budget_tracks_public_and_private_limits(cx: &mut TestAppContext) {
     cx.update(|cx| {
         view.update(cx, |view, cx| view.set_chat_mode(ChatMode::PrivateDm, cx));
         let budget = view.read(cx).budget();
-        assert_eq!(budget.max_plaintext_bytes, 3720);
+        assert_eq!(budget.max_plaintext_bytes, 3711);
         assert_eq!(budget.parts, 2);
-        assert_eq!(budget.payload_bytes, 81 + 80);
+        assert_eq!(budget.payload_bytes, 90 + 89);
     });
 }
 

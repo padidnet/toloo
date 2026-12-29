@@ -248,9 +248,9 @@ impl StoragePool {
             return Err(PoolError::InvalidEnvelope);
         }
         let envelope = parse_envelope(bytes).map_err(|_| PoolError::InvalidEnvelope)?;
-        if envelope.header.version != crate::proto::PROTOCOL_VERSION {
-            return Err(PoolError::InvalidEnvelope);
-        }
+        envelope
+            .validate_static()
+            .map_err(|_| PoolError::InvalidEnvelope)?;
         let eid = envelope.eid();
         let fingerprint = FlatIndex::fingerprint(&eid);
         if let Some(offset) = self.index.find(fingerprint) {

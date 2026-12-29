@@ -13,11 +13,11 @@ The client starts with no data by default; pass `--mock` to launch the standalon
 - **RTL and bidi coverage.** Persian, Arabic, Urdu, and Hebrew rooms include right-to-left messages plus deliberate LTR+RTL mixed messages. Mixed rooms combine scripts as well.
 - **Emoji coverage.** Every room contains at least one single-emoji message and at least one inline-emoji message.
 - **Local sending.** Type in the composer and press `Enter` (or click **Send**) to append a message to the active room. The room preview, timestamp, and message list update immediately. Empty messages are ignored.
-- **Live byte-budget ring.** The composer shows a circular budget indicator above **Send**. It counts UTF-8 bytes (3,800 B per public message, 3,720 B plaintext + 80 B crypto overhead per encrypted DM), turns amber above 88%, turns red when a message needs multiple parts, and reports the part count.
+- **Live byte-budget ring.** The composer shows a circular budget indicator above **Send**. It counts UTF-8 bytes (3,796 B plaintext + 4 B Message framing per public message; 3,711 B plaintext + 4 B Message framing + 5 B Private inner header + 80 B crypto overhead per encrypted DM), turns amber above 88%, turns red when a message needs multiple parts, and reports the part count.
 - **Local redb storage backend.** `LocalStore` persists identity keys, cached X25519 pair keys, TOFU pins, room message rows, and byte-offset sync cursors in a 4 KiB page-aligned redb B-tree.
 - **Relay storage and routing core.** `StoragePool` pre-allocates and maps `pool.dat` with `fallocate`/`mmap2`, appends fixed-header envelopes, upgrades Depth 2/3 signatures in-place, and maintains a flat `Box<[u64]>` Struct-of-Arrays index with `index.snap` checkpoints. `Router` enforces device-slot limits (4 per identity for `--profile server`, 2 for `--profile router`), LRU eviction, global u32 room/peer aliases, and a 60-second Bloom replay filter.
 - **Stealth relay transport.** `toloo-server keygen` creates per-relay magic headers H1..H4, S1/S2 padding lengths, junk packet settings, and a benign mimic template embedded in a `toloo://relay/...` invite URI. `toloo-server uri` reprints the URI from a key file. The transport implements Noise_IKpsk2, junk pre-packets, silent scanner drops, handshake response timestamps, multiplexed frame headers with masked TCP lengths, RESUME/SYNC_SLICE codecs, UDP + TCP listeners, and an optional `--tui` ratatui dashboard.
-- **Frozen v3 protocol core.** `src/proto/` implements the 296-byte zerocopy envelope header, BLAKE3 eid/PoW, Ed25519 Depth 1/2/3 signatures with batch verification, cold dual-decryption X25519/ChaCha20-Poly1305 DMs, and live budget math.
+- **Frozen v3 protocol core.** `src/proto/` implements the 296-byte zerocopy envelope header (`channel_id`, frozen flags, zeroed reserved bytes), the full event type registry, BLAKE3 eid/PoW, Ed25519 Depth 1/2/3 signatures with batch verification, the Private (`0x0001`) X25519/ChaCha20-Poly1305 wrapper with its 5-byte inner header, `AssetSource` and `Text` entity codecs/validation, and live budget math.
 - **Selectable message text.** Message bodies use native GPUI text selection, so dragging selects partial text inside a message (or across visible messages) and copies it with the platform copy shortcut.
 - **Message multi-selection.** Click messages to toggle selection, Shift-click to select a contiguous range, or hover a row to reveal its checkbox. Selected messages show a highlighted row/bubble and a selection toolbar with **Cancel**, **Copy**, and **Delete** actions.
 - **Message actions and shortcuts.** Right-click any message for a context menu with copy, select/deselect, and bulk-selection actions. `Escape` clears selection, `Delete`/`Backspace` deletes selected messages, and the platform copy shortcut copies selected messages.
@@ -95,7 +95,7 @@ The test suite covers:
 ```text
 src/
 ├── lib.rs                  # Exports proto, net, and feature-gated client/server modules
-├── proto/                  # Shared core: envelope, BLAKE3 eid/PoW, Ed25519, DMs, budget math
+├── proto/                  # Shared core: envelope, event registry, Private wrapper, AssetSource/Text, budget math
 ├── net/                    # Noise_IKpsk2, stealth URI/framing, RESUME/SYNC_SLICE, replay filter
 │   ├── mod.rs
 │   ├── stealth.rs
@@ -124,11 +124,11 @@ src/
 | `src/bin/toloo-server.rs` | Relay daemon entry point; `keygen`, `uri`, headless UDP/TCP listeners, `--tui`, `--profile`. |
 | `src/client/ui.rs` | `ChatView`: sidebar, selection toolbar, virtualized message list, message actions, budget ring, composer. |
 | `src/client/store.rs` | `ChatStore` mock/empty state and `LocalStore` redb persistence backend. |
-| `src/proto/` | Frozen v3 envelope, PoW/eid/signatures, DM encryption/decryption, live budget math, 4 KiB zstd dictionary. |
+| `src/proto/` | Frozen v3 envelope, event registry, PoW/eid/signatures, Private encryption/decryption, AssetSource/Text codecs, live budget math, 4 KiB zstd dictionary. |
 | `src/net/` | Stealth invite URI, Noise_IKpsk2 handshake/data helpers, masked frames, RESUME/SYNC_SLICE, replay Bloom filter. |
 | `src/server/` | Zero-copy storage pool, device-slot router/aliases, ratatui dashboard. |
 | `tests/client.rs` | Bidi, mock corpus, theme, `ChatStore`, and redb `LocalStore` tests. |
-| `tests/protocol.rs` | Envelope/PoW/signature vectors, DM cold-decrypt, budget limits, dictionary, stealth URI/framing, and Noise handshake tests. |
+| `tests/protocol.rs` | Envelope/flag/depth/PoW/signature vectors, Private wrapper cold-decrypt, AssetSource/Text validation, budget limits, dictionary, stealth URI/framing, and Noise handshake tests. |
 | `tests/server.rs` | Storage pool/index/snapshot and session router/device-slot/alias tests. |
 | `tests/chat_view.rs` | Headless GPUI interaction, selection, budget, empty-state, IME, virtualization, and scroll tests. |
 | `tests/performance.rs` | Headless frame-budget benchmarks for scroll, room switch, and send. |
@@ -178,6 +178,6 @@ The `sync-arch-package` job calls `.github/workflows/update-arch-package.yml` wi
 
 ## Roadmap
 
-1. **Foundation milestone (this repo state):** dual binary targets, frozen v3 protocol envelope and DM primitives, live budget ring, redb local storage, stealth Noise_IKpsk2 transport, zero-copy relay pool, device-slot router, keygen/uri CLI, and optional TUI.
+1. **Foundation milestone (this repo state):** dual binary targets, frozen v3 protocol envelope, event registry, Private wrapper and AssetSource/Text primitives, live budget ring, redb local storage, stealth Noise_IKpsk2 transport, zero-copy relay pool, device-slot router, keygen/uri CLI, and optional TUI.
 2. **Transport + relay follow-up:** wire the client sync path into incremental `ListState::splice` updates, complete 0-RTT state handoff on resume, and add Linux io_uring/SO_ZEROCOPY with ephemeral epoll fallback.
 3. **Mobile + web:** validate GPUI's IME, RTL shaping, and frame pacing on Android/iOS, and evaluate the mini-app web renderer separately before committing to a single mobile stack.

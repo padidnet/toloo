@@ -1,6 +1,11 @@
 mod envelope {
     use ed25519_dalek::SigningKey;
     use toloo::proto::envelope::*;
+    use toloo::proto::events::FlagError;
+    use toloo::proto::events::{
+        EVENT_TYPE_CALL_SIGNAL, EVENT_TYPE_MESSAGE, EVENT_TYPE_PRIVATE, EVENT_TYPE_REACTION,
+    };
+    use zerocopy::IntoBytes;
     use zerocopy::byteorder::little_endian::{U16, U64};
 
     fn test_signing_key(byte: u8) -> SigningKey {
@@ -14,7 +19,7 @@ mod envelope {
         assert_eq!(core::mem::offset_of!(EnvelopeHeader, flags), 0x0001);
         assert_eq!(core::mem::offset_of!(EnvelopeHeader, payload_len), 0x0002);
         assert_eq!(core::mem::offset_of!(EnvelopeHeader, event_type), 0x0004);
-        assert_eq!(core::mem::offset_of!(EnvelopeHeader, ttl_or_sub), 0x0006);
+        assert_eq!(core::mem::offset_of!(EnvelopeHeader, channel_id), 0x0006);
         assert_eq!(core::mem::offset_of!(EnvelopeHeader, timestamp_ms), 0x0008);
         assert_eq!(core::mem::offset_of!(EnvelopeHeader, pow_nonce), 0x0010);
         assert_eq!(core::mem::offset_of!(EnvelopeHeader, room_or_tag), 0x0018);
@@ -31,49 +36,343 @@ mod envelope {
         let signing_key = test_signing_key(7);
         let payload = b"Hello Toloo \xf0\x9f\x91\x8b";
         let mut header = EnvelopeHeader {
-            event_type: U16::new(EVENT_TYPE_TEXT),
+            event_type: U16::new(EVENT_TYPE_MESSAGE),
             timestamp_ms: U64::new(1_800_000_000_000),
             room_or_tag: [0x22; 32],
-            ttl_or_sub: U16::new(0),
+            channel_id: U16::new(0),
             ..Default::default()
         };
         let bytes = build_depth1_envelope(&mut header, payload, &signing_key, 8).unwrap();
         assert_eq!(bytes.len(), HEADER_LEN + payload.len());
+        assert_eq!(
+            &bytes[RESERVED_OFFSET..RESERVED_OFFSET + RESERVED_LEN],
+            &[0u8; 8]
+        );
 
         let envelope = parse_envelope(&bytes).unwrap();
-        assert_eq!(envelope.header.pow_nonce(), 233);
+        assert_eq!(envelope.header.pow_nonce(), 118);
         assert_eq!(
             envelope.eid(),
             [
-                0x00, 0x76, 0xeb, 0x0d, 0xb8, 0xd1, 0xbc, 0xd3, 0x6b, 0x1b, 0x33, 0x89, 0xfb, 0x17,
-                0xf0, 0xe9, 0xc4, 0x5a, 0x2d, 0x23, 0x6a, 0x52, 0x61, 0x8e, 0xe5, 0xc6, 0x0a, 0xe0,
-                0xcf, 0xe7, 0x34, 0x36,
+                0x00, 0x3b, 0xf9, 0x3a, 0x23, 0xc9, 0x48, 0x8e, 0x7a, 0x81, 0x01, 0xe3, 0x21, 0x8d,
+                0x88, 0x87, 0xe1, 0x12, 0x87, 0x05, 0x0e, 0x05, 0xdb, 0x92, 0xd2, 0x4d, 0xcf, 0x5f,
+                0x3f, 0x59, 0x81, 0x0a,
             ]
         );
         assert_eq!(
             depth1_digest(envelope.header_bytes(), payload),
             [
-                0xd8, 0x78, 0x38, 0xc9, 0x0d, 0x35, 0x12, 0x64, 0xf6, 0xc8, 0x87, 0x91, 0xfe, 0x08,
-                0x1e, 0x7a, 0xe5, 0x7a, 0x19, 0x5d, 0xab, 0xa2, 0xcc, 0x7d, 0x8d, 0x6a, 0xd2, 0x2c,
-                0x1b, 0x39, 0xdf, 0xe0,
+                0x8c, 0x48, 0xe4, 0xe5, 0x6d, 0xfc, 0x61, 0xd8, 0x93, 0xae, 0xcb, 0xfe, 0xc0, 0x12,
+                0xbb, 0xc7, 0x34, 0x7d, 0x0d, 0x1d, 0x2e, 0x55, 0xbc, 0xd8, 0x82, 0x62, 0x5a, 0x9d,
+                0x76, 0x92, 0x1f, 0xde,
             ]
         );
         assert_eq!(
             envelope.header.sig_depth1,
             [
-                0x33, 0x7c, 0x30, 0xac, 0xc2, 0xa9, 0x45, 0x33, 0x07, 0x6a, 0x23, 0x9c, 0x60, 0x3a,
-                0x99, 0xfc, 0x84, 0x5e, 0xb1, 0xf8, 0x26, 0x39, 0x67, 0x42, 0x9a, 0x48, 0xc9, 0x6f,
-                0x03, 0xfa, 0xd9, 0xab, 0xef, 0xf9, 0xb0, 0xc7, 0x66, 0x26, 0x8f, 0x23, 0x44, 0xb2,
-                0x56, 0xce, 0x71, 0x70, 0xf4, 0xc8, 0x5e, 0xd8, 0x43, 0xff, 0x9f, 0x09, 0x92, 0xdc,
-                0xb1, 0x0f, 0x25, 0x9b, 0x9a, 0xd5, 0x50, 0x02,
+                0xf7, 0x26, 0x52, 0xeb, 0xfa, 0x4e, 0xa4, 0x06, 0x7e, 0x7b, 0x10, 0xf8, 0xac, 0xc5,
+                0x58, 0xf4, 0x19, 0xa6, 0xd2, 0x3e, 0x9d, 0xd4, 0xf1, 0xa9, 0xd9, 0x8f, 0x20, 0x8a,
+                0x6f, 0x71, 0x61, 0x18, 0xdc, 0x55, 0x7d, 0xd7, 0x38, 0xdf, 0x91, 0x08, 0x53, 0xec,
+                0x6f, 0x55, 0xc1, 0x4f, 0x1a, 0x12, 0x0c, 0xd4, 0x6b, 0x43, 0x0c, 0x7b, 0xf1, 0x47,
+                0xf0, 0x6a, 0xae, 0x33, 0xca, 0xfc, 0x3a, 0x0c,
             ]
         );
         envelope.validate(1_800_000_001_000).unwrap();
-        assert_eq!(pow_leading_zero_bits(&envelope.eid()), 9);
+        assert_eq!(pow_leading_zero_bits(&envelope.eid()), 10);
         assert!(envelope.verify_pow(8));
+        assert!(envelope.verify_pow(10));
+        assert!(!envelope.verify_pow(11));
         envelope.verify_depth1().unwrap();
         envelope.verify(1_800_000_001_000, 8).unwrap();
-        assert!(envelope.verify(1_800_000_001_000, 10).is_err());
+        assert!(envelope.verify(1_800_000_001_000, 11).is_err());
+    }
+
+    #[test]
+    fn reserved_bytes_are_zero_enforced_and_hashed_into_eid_and_depth1() {
+        let signing_key = test_signing_key(7);
+        let payload = b"Hello Toloo \xf0\x9f\x91\x8b";
+        let mut header = EnvelopeHeader {
+            event_type: U16::new(EVENT_TYPE_MESSAGE),
+            timestamp_ms: U64::new(1_800_000_000_000),
+            room_or_tag: [0x22; 32],
+            ..Default::default()
+        };
+        let bytes = build_depth1_envelope(&mut header, payload, &signing_key, 8).unwrap();
+        let original_eid = parse_envelope(&bytes).unwrap().eid();
+
+        let mut mutated = bytes.clone();
+        mutated[RESERVED_OFFSET] = 0x01;
+        let envelope = parse_envelope(&mutated).unwrap();
+        assert_ne!(envelope.eid(), original_eid);
+        assert_eq!(
+            envelope.validate(1_800_000_001_000),
+            Err(EnvelopeError::ReservedBytesNotZero)
+        );
+        assert_eq!(
+            envelope.verify_depth1(),
+            Err(EnvelopeError::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn depth2_and_depth3_signatures_verify_with_room_and_author_keys() {
+        let author = test_signing_key(7);
+        let room = test_signing_key(19);
+        let payload = b"committed message";
+        let mut header = EnvelopeHeader {
+            event_type: U16::new(EVENT_TYPE_MESSAGE),
+            timestamp_ms: U64::new(1_800_000_000_000),
+            room_or_tag: room.verifying_key().to_bytes(),
+            ..Default::default()
+        };
+        let bytes = build_depth1_envelope(&mut header, payload, &author, 0).unwrap();
+        let eid = parse_envelope(&bytes).unwrap().eid();
+        assert_eq!(parse_envelope(&bytes).unwrap().depth(), 1);
+        assert_eq!(
+            parse_envelope(&bytes).unwrap().verify_depth2(),
+            Err(EnvelopeError::MissingDepth2Signature)
+        );
+
+        header.commit_ts_ms = U64::new(1_800_000_123_000);
+        sign_depth2(&mut header, &eid, &room);
+        let mut depth2 = header.as_bytes().to_vec();
+        depth2.extend_from_slice(payload);
+        let parsed = parse_envelope(&depth2).unwrap();
+        assert_eq!(parsed.depth(), 2);
+        parsed.validate(1_800_000_200_000).unwrap();
+        parsed.verify_depth2().unwrap();
+
+        sign_depth3(&mut header, &eid, &author);
+        let mut depth3 = header.as_bytes().to_vec();
+        depth3.extend_from_slice(payload);
+        let parsed = parse_envelope(&depth3).unwrap();
+        assert_eq!(parsed.depth(), 3);
+        parsed.validate(1_800_000_200_000).unwrap();
+        parsed.verify_depth2().unwrap();
+        parsed
+            .verify_depth3(&author.verifying_key().to_bytes())
+            .unwrap();
+    }
+
+    #[test]
+    fn rejects_invalid_flags_events_channels_and_lifecycle_combinations() {
+        let key = test_signing_key(9);
+        let now = 1_800_000_001_000;
+        let build = |mut header: EnvelopeHeader, payload: &[u8]| {
+            let bytes = build_depth1_envelope(&mut header, payload, &key, 0).unwrap();
+            (header, bytes)
+        };
+
+        let (_, bytes) = build(
+            EnvelopeHeader {
+                flags: 0x20,
+                timestamp_ms: U64::new(1_800_000_000_000),
+                ..Default::default()
+            },
+            b"x",
+        );
+        assert_eq!(
+            parse_envelope(&bytes).unwrap().validate(now),
+            Err(EnvelopeError::InvalidFlagCombination(
+                FlagError::ReservedBits
+            ))
+        );
+
+        let (_, bytes) = build(
+            EnvelopeHeader {
+                flags: FLAG_BURN_AFTER_READ,
+                timestamp_ms: U64::new(1_800_000_000_000),
+                ..Default::default()
+            },
+            b"x",
+        );
+        assert_eq!(
+            parse_envelope(&bytes).unwrap().validate(now),
+            Err(EnvelopeError::InvalidFlagCombination(
+                FlagError::BurnAfterReadOnOuterHeader
+            ))
+        );
+
+        let (_, bytes) = build(
+            EnvelopeHeader {
+                event_type: U16::new(0x0000),
+                timestamp_ms: U64::new(1_800_000_000_000),
+                ..Default::default()
+            },
+            b"x",
+        );
+        assert_eq!(
+            parse_envelope(&bytes).unwrap().validate(now),
+            Err(EnvelopeError::InvalidEventType)
+        );
+
+        let (_, bytes) = build(
+            EnvelopeHeader {
+                event_type: U16::new(0x8000),
+                timestamp_ms: U64::new(1_800_000_000_000),
+                ..Default::default()
+            },
+            b"x",
+        );
+        parse_envelope(&bytes).unwrap().validate(now).unwrap();
+
+        let (_, bytes) = build(
+            EnvelopeHeader {
+                event_type: U16::new(EVENT_TYPE_PRIVATE),
+                channel_id: U16::new(1),
+                timestamp_ms: U64::new(1_800_000_000_000),
+                ..Default::default()
+            },
+            b"x",
+        );
+        assert_eq!(
+            parse_envelope(&bytes).unwrap().validate(now),
+            Err(EnvelopeError::InvalidChannel)
+        );
+
+        let (_, bytes) = build(
+            EnvelopeHeader {
+                event_type: U16::new(EVENT_TYPE_PRIVATE),
+                flags: FLAG_HAS_REPLY,
+                timestamp_ms: U64::new(1_800_000_000_000),
+                ..Default::default()
+            },
+            b"x",
+        );
+        assert_eq!(
+            parse_envelope(&bytes).unwrap().validate(now),
+            Err(EnvelopeError::InvalidFlagCombination(
+                FlagError::ReplyOnPrivateOuter
+            ))
+        );
+
+        let (_, bytes) = build(
+            EnvelopeHeader {
+                event_type: U16::new(EVENT_TYPE_REACTION),
+                flags: FLAG_HAS_REPLY,
+                timestamp_ms: U64::new(1_800_000_000_000),
+                ..Default::default()
+            },
+            b"x",
+        );
+        assert_eq!(
+            parse_envelope(&bytes).unwrap().validate(now),
+            Err(EnvelopeError::InvalidFlagCombination(
+                FlagError::ReplyUnsupported
+            ))
+        );
+
+        let (_, bytes) = build(
+            EnvelopeHeader {
+                flags: FLAG_SPONSORED,
+                timestamp_ms: U64::new(1_800_000_000_000),
+                ..Default::default()
+            },
+            b"x",
+        );
+        assert_eq!(
+            parse_envelope(&bytes).unwrap().validate(now),
+            Err(EnvelopeError::InvalidFlagCombination(
+                FlagError::SponsoredRequiresRoomAuthority
+            ))
+        );
+
+        let (_, bytes) = build(
+            EnvelopeHeader {
+                event_type: U16::new(EVENT_TYPE_CALL_SIGNAL),
+                timestamp_ms: U64::new(1_800_000_000_000),
+                ..Default::default()
+            },
+            b"x",
+        );
+        assert_eq!(
+            parse_envelope(&bytes).unwrap().validate(now),
+            Err(EnvelopeError::InvalidFlagCombination(
+                FlagError::CallSignalRequiresEphemeral
+            ))
+        );
+
+        let (_, bytes) = build(
+            EnvelopeHeader {
+                event_type: U16::new(EVENT_TYPE_CALL_SIGNAL),
+                flags: FLAG_EPHEMERAL_NO_STORE,
+                timestamp_ms: U64::new(1_800_000_000_000),
+                ..Default::default()
+            },
+            b"x",
+        );
+        parse_envelope(&bytes).unwrap().validate(now).unwrap();
+
+        let (_, base_bytes) = build(EnvelopeHeader::default(), b"x");
+        let mut commit_on_draft = base_bytes.clone();
+        commit_on_draft[0xa0..0xa8].copy_from_slice(&42u64.to_le_bytes());
+        assert_eq!(
+            parse_envelope(&commit_on_draft).unwrap().validate(now),
+            Err(EnvelopeError::InvalidCommitTimestamp)
+        );
+
+        let mut depth3_without_depth2 = base_bytes.clone();
+        depth3_without_depth2[0xe8..0x128].copy_from_slice(&[0x44; 64]);
+        assert_eq!(
+            parse_envelope(&depth3_without_depth2)
+                .unwrap()
+                .validate(now),
+            Err(EnvelopeError::InvalidDepth)
+        );
+
+        let (_, mut private_sig2) = build(
+            EnvelopeHeader {
+                event_type: U16::new(EVENT_TYPE_PRIVATE),
+                timestamp_ms: U64::new(1_800_000_000_000),
+                ..Default::default()
+            },
+            b"x",
+        );
+        private_sig2[0xa8..0xe8].copy_from_slice(&[0x11; 64]);
+        assert_eq!(
+            parse_envelope(&private_sig2).unwrap().validate(now),
+            Err(EnvelopeError::InvalidDepth)
+        );
+
+        let mut private_commit = base_bytes;
+        private_commit[0x04..0x06].copy_from_slice(&EVENT_TYPE_PRIVATE.to_le_bytes());
+        private_commit[0xa0..0xa8].copy_from_slice(&7u64.to_le_bytes());
+        assert_eq!(
+            parse_envelope(&private_commit).unwrap().validate(now),
+            Err(EnvelopeError::InvalidCommitTimestamp)
+        );
+
+        let (_, mut private_depth3) = build(
+            EnvelopeHeader {
+                event_type: U16::new(EVENT_TYPE_PRIVATE),
+                timestamp_ms: U64::new(1_800_000_000_000),
+                ..Default::default()
+            },
+            b"x",
+        );
+        private_depth3[0xe8..0x128].copy_from_slice(&[0x55; 64]);
+        let parsed = parse_envelope(&private_depth3).unwrap();
+        assert_eq!(parsed.depth(), 3);
+        parsed.validate(now).unwrap();
+
+        let room = test_signing_key(33);
+        let (mut signed, bytes) = build(
+            EnvelopeHeader {
+                flags: FLAG_SPONSORED,
+                timestamp_ms: U64::new(1_800_000_000_000),
+                room_or_tag: room.verifying_key().to_bytes(),
+                ..Default::default()
+            },
+            b"x",
+        );
+        let eid = parse_envelope(&bytes).unwrap().eid();
+        signed.commit_ts_ms = U64::new(99);
+        sign_depth2(&mut signed, &eid, &room);
+        let mut depth2 = signed.as_bytes().to_vec();
+        depth2.extend_from_slice(b"x");
+        let parsed = parse_envelope(&depth2).unwrap();
+        parsed.validate(now).unwrap();
+        parsed.verify_depth2().unwrap();
     }
 
     #[test]
@@ -124,12 +423,24 @@ mod envelope {
     }
 }
 
-mod dm {
-    use toloo::proto::dm::*;
+mod private {
+    use toloo::proto::envelope::{FLAG_BURN_AFTER_READ, FLAG_HAS_REPLY, FLAG_RESERVED_MASK};
+    use toloo::proto::events::{
+        EVENT_TYPE_CALL_SIGNAL, EVENT_TYPE_MESSAGE, EVENT_TYPE_PRIVATE, FlagError,
+    };
+    use toloo::proto::private::*;
 
     const ALICE_PRIV: [u8; 32] = [0x11; 32];
     const BOB_PRIV: [u8; 32] = [0x22; 32];
     const SALT: [u8; 32] = [0x5a; 32];
+
+    fn message_header() -> PrivateInnerHeader {
+        PrivateInnerHeader {
+            inner_event_type: EVENT_TYPE_MESSAGE,
+            inner_flags: 0,
+            burn_after_sec: 0,
+        }
+    }
 
     #[test]
     fn commutative_pair_key_matches_both_sides() {
@@ -146,9 +457,13 @@ mod dm {
     fn sender_and_recipient_cold_decrypt_the_same_payload() {
         let alice_pub = public_key_for(&ALICE_PRIV);
         let bob_pub = public_key_for(&BOB_PRIV);
-        let plaintext = "سلام Toloo 👋".as_bytes();
-        let payload = encrypt_dm(&ALICE_PRIV, &bob_pub, &SALT, plaintext).unwrap();
-        assert_eq!(payload.len(), plaintext.len() + DM_OVERHEAD);
+        let header = message_header();
+        let inner = "سلام Toloo 👋".as_bytes();
+        let payload = encrypt_private(&ALICE_PRIV, &bob_pub, &SALT, header, inner).unwrap();
+        assert_eq!(
+            payload.len(),
+            inner.len() + PRIVATE_OVERHEAD + PRIVATE_INNER_HEADER_LEN
+        );
 
         let salt: &[u8; 32] = payload[..32].try_into().unwrap();
         let hint: &[u8; 32] = payload[32..64].try_into().unwrap();
@@ -158,45 +473,151 @@ mod dm {
             "sender can recover a one-off recipient public key from the hint"
         );
 
+        let decoded_by_bob = decrypt_private(&BOB_PRIV, &alice_pub, &payload).unwrap();
+        assert_eq!(decoded_by_bob.header, header);
+        assert_eq!(decoded_by_bob.inner_payload, inner);
+        let decoded_by_alice = decrypt_private(&ALICE_PRIV, &bob_pub, &payload).unwrap();
+        assert_eq!(decoded_by_alice, decoded_by_bob);
+    }
+
+    #[test]
+    fn inner_header_roundtrips_and_validates_burn_and_flags() {
+        let header = PrivateInnerHeader {
+            inner_event_type: EVENT_TYPE_MESSAGE,
+            inner_flags: FLAG_BURN_AFTER_READ | FLAG_HAS_REPLY,
+            burn_after_sec: 60,
+        };
+        assert_eq!(header.encode(), [0x02, 0x00, 0x09, 0x3c, 0x00]);
         assert_eq!(
-            decrypt_dm(&BOB_PRIV, &alice_pub, &payload).unwrap(),
-            plaintext
+            PrivateInnerHeader::decode(&header.encode()).unwrap(),
+            header
         );
+        header.validate().unwrap();
+
+        let bob_pub = public_key_for(&BOB_PRIV);
+        let payload = encrypt_private(&ALICE_PRIV, &bob_pub, &SALT, header, b"inner").unwrap();
         assert_eq!(
-            decrypt_dm(&ALICE_PRIV, &bob_pub, &payload).unwrap(),
-            plaintext
+            decrypt_private(&BOB_PRIV, &public_key_for(&ALICE_PRIV), &payload)
+                .unwrap()
+                .header,
+            header
+        );
+
+        let missing_duration = PrivateInnerHeader {
+            inner_event_type: EVENT_TYPE_MESSAGE,
+            inner_flags: FLAG_BURN_AFTER_READ,
+            burn_after_sec: 0,
+        };
+        assert_eq!(
+            missing_duration.validate(),
+            Err(PrivateError::InvalidBurnAfterRead)
+        );
+        let stray_duration = PrivateInnerHeader {
+            inner_event_type: EVENT_TYPE_MESSAGE,
+            inner_flags: 0,
+            burn_after_sec: 5,
+        };
+        assert_eq!(
+            stray_duration.validate(),
+            Err(PrivateError::InvalidBurnAfterRead)
+        );
+        let nested_private = PrivateInnerHeader {
+            inner_event_type: EVENT_TYPE_PRIVATE,
+            inner_flags: 0,
+            burn_after_sec: 0,
+        };
+        assert_eq!(
+            nested_private.validate(),
+            Err(PrivateError::InvalidInnerEvent)
+        );
+        let unknown_event = PrivateInnerHeader {
+            inner_event_type: 0x0000,
+            inner_flags: 0,
+            burn_after_sec: 0,
+        };
+        assert_eq!(
+            unknown_event.validate(),
+            Err(PrivateError::InvalidInnerEvent)
+        );
+        let reserved_flags = PrivateInnerHeader {
+            inner_event_type: EVENT_TYPE_MESSAGE,
+            inner_flags: FLAG_RESERVED_MASK,
+            burn_after_sec: 0,
+        };
+        assert_eq!(
+            reserved_flags.validate(),
+            Err(PrivateError::InvalidInnerFlags(FlagError::ReservedBits))
+        );
+        let call_without_ephemeral = PrivateInnerHeader {
+            inner_event_type: EVENT_TYPE_CALL_SIGNAL,
+            inner_flags: 0,
+            burn_after_sec: 0,
+        };
+        assert_eq!(
+            call_without_ephemeral.validate(),
+            Err(PrivateError::InvalidInnerFlags(
+                FlagError::CallSignalRequiresEphemeral
+            ))
         );
     }
 
     #[test]
-    fn rejects_tampered_ciphertext_and_oversized_plaintext() {
+    fn rejects_tampered_ciphertext_and_oversized_inner_payload() {
         let bob_pub = public_key_for(&BOB_PRIV);
-        let mut payload = encrypt_dm(&ALICE_PRIV, &bob_pub, &SALT, b"secret").unwrap();
+        let mut payload =
+            encrypt_private(&ALICE_PRIV, &bob_pub, &SALT, message_header(), b"secret").unwrap();
         *payload.last_mut().unwrap() ^= 0xff;
         assert_eq!(
-            decrypt_dm(&BOB_PRIV, &public_key_for(&ALICE_PRIV), &payload),
-            Err(DmError::DecryptionFailed)
+            decrypt_private(&BOB_PRIV, &public_key_for(&ALICE_PRIV), &payload),
+            Err(PrivateError::DecryptionFailed)
         );
 
-        let too_large = vec![b'a'; DM_MAX_PLAINTEXT_BYTES + 1];
+        let too_large = vec![b'a'; MAX_PRIVATE_INNER_BYTES + 1];
         assert_eq!(
-            encrypt_dm(&ALICE_PRIV, &bob_pub, &SALT, &too_large),
-            Err(DmError::PlaintextTooLarge)
+            encrypt_private(&ALICE_PRIV, &bob_pub, &SALT, message_header(), &too_large),
+            Err(PrivateError::InnerPayloadTooLarge)
+        );
+
+        let max_inner = vec![b'a'; MAX_PRIVATE_INNER_BYTES];
+        let payload =
+            encrypt_private(&ALICE_PRIV, &bob_pub, &SALT, message_header(), &max_inner).unwrap();
+        assert_eq!(payload.len(), 3800);
+        assert_eq!(
+            decrypt_private(&BOB_PRIV, &public_key_for(&ALICE_PRIV), &payload)
+                .unwrap()
+                .inner_payload,
+            max_inner
         );
     }
 
     #[test]
     fn deterministic_golden_vector_has_stable_layout() {
         let bob_pub = public_key_for(&BOB_PRIV);
-        let payload = encrypt_dm(&ALICE_PRIV, &bob_pub, &SALT, b"hello").unwrap();
-        assert_eq!(DM_MAX_PLAINTEXT_BYTES, 3720);
-        assert_eq!(DM_OVERHEAD, 80);
-        assert_eq!(payload.len(), 5 + DM_OVERHEAD);
-        assert_eq!(&payload[..DM_SALT_LEN], &SALT);
+        let payload =
+            encrypt_private(&ALICE_PRIV, &bob_pub, &SALT, message_header(), b"hello").unwrap();
+        assert_eq!(MAX_PRIVATE_INNER_BYTES, 3715);
+        assert_eq!(MAX_PRIVATE_PLAINTEXT_BYTES, 3720);
+        assert_eq!(PRIVATE_OVERHEAD, 80);
+        assert_eq!(PRIVATE_INNER_HEADER_LEN, 5);
+        assert_eq!(payload.len(), 5 + PRIVATE_OVERHEAD + 5);
+        assert_eq!(&payload[..PRIVATE_SALT_LEN], &SALT);
         assert_eq!(
-            &payload[DM_SALT_LEN..DM_SALT_LEN + DM_HINT_LEN],
+            &payload[PRIVATE_SALT_LEN..PRIVATE_SALT_LEN + PRIVATE_HINT_LEN],
             &recipient_hint(&ALICE_PRIV, &SALT, &bob_pub)
         );
+    }
+
+    #[test]
+    fn rotating_dm_tag_is_eight_bytes_zero_padded_and_day_scoped() {
+        let pair_key = [0x33; 32];
+        assert_eq!(day_epoch(0), 0);
+        assert_eq!(day_epoch(DM_TAG_EPOCH_MS * 20_000 + 1), 20_000);
+        let tag = rotating_dm_tag(&pair_key, 20_000);
+        assert_eq!(&tag[8..], &[0u8; 24]);
+        assert_ne!(&tag[..8], &[0u8; 8]);
+        assert_eq!(tag, rotating_dm_tag(&pair_key, 20_000));
+        assert_ne!(tag, rotating_dm_tag(&pair_key, 20_001));
+        assert_ne!(tag, rotating_dm_tag(&[0x34; 32], 20_000));
     }
 }
 
@@ -210,12 +631,16 @@ mod budget {
         assert_eq!(empty.parts, 1);
         assert_eq!(empty.payload_bytes, 0);
         assert_eq!(empty.ratio, 0.0);
+        assert_eq!(PUBLIC_MAX_PLAINTEXT_BYTES, 3796);
+        assert_eq!(PUBLIC_MAX_PAYLOAD_BYTES, 3800);
 
-        let ascii = "a".repeat(PUBLIC_MAX_BYTES);
+        let ascii = "a".repeat(PUBLIC_MAX_PLAINTEXT_BYTES);
         let full = measure_message_budget(&ascii, ChatMode::PublicRoom);
-        assert_eq!(full.text_bytes, 3800);
+        assert_eq!(full.text_bytes, 3796);
         assert_eq!(full.parts, 1);
         assert_eq!(full.payload_bytes, 3800);
+        assert_eq!(full.max_plaintext_bytes, 3796);
+        assert_eq!(full.max_payload_bytes, 3800);
         assert_eq!(full.ratio, 1.0);
         assert!(!full.exceeded);
         assert!(full.is_warning());
@@ -224,7 +649,7 @@ mod budget {
         let over = format!("{ascii}b");
         let split = measure_message_budget(&over, ChatMode::PublicRoom);
         assert_eq!(split.parts, 2);
-        assert_eq!(split.payload_bytes, 1);
+        assert_eq!(split.payload_bytes, 1 + 4);
         assert!(split.exceeded);
         assert_eq!(split.parts_label(), "2 messages");
     }
@@ -233,43 +658,430 @@ mod budget {
     fn utf8_emoji_counts_as_four_bytes() {
         let status = measure_message_budget("🚀", ChatMode::PublicRoom);
         assert_eq!(status.text_bytes, 4);
-        assert_eq!(status.payload_bytes, 4);
+        assert_eq!(status.payload_bytes, 4 + 4);
     }
 
     #[test]
-    fn golden_dm_budget_vectors_include_crypto_overhead() {
+    fn golden_dm_budget_vectors_include_inner_header_and_crypto_overhead() {
+        assert_eq!(DM_MAX_PLAINTEXT_BYTES, 3711);
         let one = "a".repeat(100);
         let status = measure_message_budget(&one, ChatMode::PrivateDm);
         assert_eq!(status.text_bytes, 100);
-        assert_eq!(status.payload_bytes, 180);
+        assert_eq!(status.payload_bytes, 100 + 89);
         assert_eq!(status.parts, 1);
-        assert_eq!(status.max_plaintext_bytes, 3720);
+        assert_eq!(status.max_plaintext_bytes, 3711);
+        assert_eq!(status.max_payload_bytes, 3800);
 
-        let full = "a".repeat(3720);
+        let full = "a".repeat(3711);
         let full = measure_message_budget(&full, ChatMode::PrivateDm);
         assert_eq!(full.parts, 1);
         assert_eq!(full.payload_bytes, 3800);
         assert_eq!(full.ratio, 1.0);
 
-        let over = "a".repeat(3721);
+        let over = "a".repeat(3712);
         let over = measure_message_budget(&over, ChatMode::PrivateDm);
         assert_eq!(over.parts, 2);
         assert!(over.exceeded);
-        assert_eq!(over.payload_bytes, 1 + 80);
+        assert_eq!(over.payload_bytes, 1 + 89);
     }
 
     #[test]
     fn warning_threshold_is_eighty_eight_percent() {
-        let below = measure_message_budget(
-            &"a".repeat((PUBLIC_MAX_BYTES as f32 * 0.87) as usize),
-            ChatMode::PublicRoom,
-        );
+        let below = measure_message_budget(&"a".repeat(3800 * 87 / 100), ChatMode::PublicRoom);
         assert!(!below.is_warning());
-        let above = measure_message_budget(
-            &"a".repeat((PUBLIC_MAX_BYTES as f32 * 0.89) as usize),
-            ChatMode::PublicRoom,
-        );
+        let above = measure_message_budget(&"a".repeat(3800 * 89 / 100), ChatMode::PublicRoom);
         assert!(above.is_warning());
+    }
+}
+
+mod asset {
+    use toloo::proto::asset::*;
+
+    fn source(urls: &[&str]) -> AssetSource {
+        AssetSource::new(urls.iter().map(|url| (*url).to_owned()).collect()).unwrap()
+    }
+
+    #[test]
+    fn asset_source_binary_layout_roundtrips_and_rejects_bad_inputs() {
+        let urls = [
+            "tl/logo.webp",
+            "https://example.org/a",
+            "http://example.org/b",
+            "npm/pkg@1.2.3/file.js",
+        ];
+        let original = source(&urls);
+        let encoded = original.encode().unwrap();
+        assert_eq!(encoded[0], 4);
+        assert_eq!(AssetSource::parse(&encoded).unwrap(), original);
+        assert_eq!(
+            AssetSource::parse(&encoded[..encoded.len() - 1]),
+            Err(AssetError::Truncated)
+        );
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert_eq!(
+            AssetSource::parse(&trailing),
+            Err(AssetError::TrailingBytes)
+        );
+
+        assert_eq!(
+            AssetSource::new(Vec::new()),
+            Err(AssetError::InvalidMirrorCount)
+        );
+        assert_eq!(
+            AssetSource::new(vec!["https://a.example/x".to_owned(); 5]),
+            Err(AssetError::InvalidMirrorCount)
+        );
+        assert_eq!(
+            AssetSource::new(vec![String::new()]),
+            Err(AssetError::EmptyUrl)
+        );
+        let long_url = format!("https://example.org/{}", "x".repeat(2040));
+        assert!(long_url.len() > MAX_URL_BYTES);
+        assert_eq!(
+            AssetSource::new(vec![long_url]),
+            Err(AssetError::UrlTooLong)
+        );
+        assert_eq!(
+            AssetSource::new(vec!["ftp://example.org/x".to_owned()]),
+            Err(AssetError::InvalidSource)
+        );
+        assert_eq!(AssetSource::parse(&[1, 1, 8]), Err(AssetError::UrlTooLong));
+        assert_eq!(
+            AssetSource::parse(&[0]),
+            Err(AssetError::InvalidMirrorCount)
+        );
+    }
+
+    #[test]
+    fn asset_source_expansions_are_deterministic_and_https_first() {
+        let original = source(&[
+            "http://plain.example/x",
+            "gh/alice/repo@v1/src/a.png",
+            "npm/lib@2.0/index.js",
+            "tl/icon.webp",
+        ]);
+        let expanded = original.expand().unwrap();
+        assert_eq!(
+            expanded,
+            vec![
+                "https://raw.githubusercontent.com/alice/repo/v1/src/a.png",
+                "https://cdn.jsdelivr.net/gh/alice/repo@v1/src/a.png",
+                "https://cdn.jsdelivr.net/npm/lib@2.0/index.js",
+                "https://unpkg.com/lib@2.0/index.js",
+                "https://toloo.org/icon.webp",
+                "https://toloo.org/icon.webp",
+                "http://plain.example/x",
+            ]
+        );
+        assert_eq!(
+            expand_source("gh/alice/repo/src/a.png").unwrap(),
+            vec![
+                "https://raw.githubusercontent.com/alice/repo/HEAD/src/a.png",
+                "https://cdn.jsdelivr.net/gh/alice/repo/src/a.png",
+            ]
+        );
+        assert_eq!(
+            expand_source("npm/lib/index.js").unwrap(),
+            vec![
+                "https://cdn.jsdelivr.net/npm/lib/index.js",
+                "https://unpkg.com/lib/index.js",
+            ]
+        );
+        assert_eq!(
+            expand_source("https://example.org/x").unwrap(),
+            vec!["https://example.org/x"]
+        );
+        assert_eq!(
+            expand_source("http://example.org/x").unwrap(),
+            vec!["http://example.org/x"]
+        );
+        assert_eq!(
+            expand_source("ftp://example.org/x"),
+            Err(AssetError::InvalidSource)
+        );
+    }
+
+    #[test]
+    fn text_roundtrips_with_style_link_code_and_custom_emoji_entities() {
+        let emoji_asset = source(&["tl/emoji.webp"]).encode().unwrap();
+        let text = "Hello world code";
+        let entities = vec![
+            ParsedTextEntity {
+                offset: 0,
+                len: 5,
+                kind: EntityKind::Bold,
+                extra: b"",
+            },
+            ParsedTextEntity {
+                offset: 6,
+                len: 5,
+                kind: EntityKind::ExplicitLink,
+                extra: b"https://example.org",
+            },
+            ParsedTextEntity {
+                offset: 12,
+                len: 4,
+                kind: EntityKind::CodeBlock,
+                extra: b"rust",
+            },
+        ];
+        let message = ParsedText { text, entities };
+        let encoded = message.encode().unwrap();
+        assert_eq!(ParsedText::parse(&encoded).unwrap(), message);
+
+        let (prefix, used) = ParsedText::parse_prefix(&encoded).unwrap();
+        assert_eq!(used, encoded.len());
+        assert_eq!(prefix, message);
+        let mut with_trailer = encoded.clone();
+        with_trailer.extend_from_slice(b"has_media");
+        let (_, prefix_used) = ParsedText::parse_prefix(&with_trailer).unwrap();
+        assert_eq!(prefix_used, encoded.len());
+        assert_eq!(
+            ParsedText::parse(&with_trailer),
+            Err(TextError::TrailingBytes)
+        );
+
+        let emoji_message = ParsedText {
+            text: "Hi 👍",
+            entities: vec![ParsedTextEntity {
+                offset: 3,
+                len: 4,
+                kind: EntityKind::CustomEmoji,
+                extra: &emoji_asset,
+            }],
+        };
+        assert_eq!(
+            ParsedText::parse(&emoji_message.encode().unwrap()).unwrap(),
+            emoji_message
+        );
+    }
+
+    #[test]
+    fn text_table_validation_checks_shape_ordering_and_boundaries() {
+        let table_extra = [1u8, 2, 2, 0, 6, 0];
+        let table = ParsedText {
+            text: "abcdef",
+            entities: vec![ParsedTextEntity {
+                offset: 0,
+                len: 6,
+                kind: EntityKind::Table,
+                extra: &table_extra,
+            }],
+        };
+        let encoded = table.encode().unwrap();
+        assert_eq!(ParsedText::parse(&encoded).unwrap(), table);
+
+        let bad_rows = [0u8, 1, 0, 0];
+        assert_eq!(
+            (ParsedText {
+                text: "abcdef",
+                entities: vec![ParsedTextEntity {
+                    offset: 0,
+                    len: 6,
+                    kind: EntityKind::Table,
+                    extra: &bad_rows,
+                }],
+            })
+            .encode(),
+            Err(TextError::InvalidTable)
+        );
+        let bad_cols = [1u8, 17, 0, 0, 0, 0];
+        assert_eq!(
+            (ParsedText {
+                text: "abcdef",
+                entities: vec![ParsedTextEntity {
+                    offset: 0,
+                    len: 6,
+                    kind: EntityKind::Table,
+                    extra: &bad_cols,
+                }],
+            })
+            .validate(),
+            Err(TextError::InvalidTable)
+        );
+        let bad_len = [1u8, 2, 2, 0];
+        assert_eq!(
+            (ParsedText {
+                text: "abcdef",
+                entities: vec![ParsedTextEntity {
+                    offset: 0,
+                    len: 6,
+                    kind: EntityKind::Table,
+                    extra: &bad_len,
+                }],
+            })
+            .validate(),
+            Err(TextError::InvalidTable)
+        );
+        let non_monotonic = [1u8, 2, 6, 0, 2, 0];
+        assert_eq!(
+            (ParsedText {
+                text: "abcdef",
+                entities: vec![ParsedTextEntity {
+                    offset: 0,
+                    len: 6,
+                    kind: EntityKind::Table,
+                    extra: &non_monotonic,
+                }],
+            })
+            .validate(),
+            Err(TextError::InvalidTable)
+        );
+        let outside = [1u8, 1, 7, 0];
+        assert_eq!(
+            (ParsedText {
+                text: "abcdef",
+                entities: vec![ParsedTextEntity {
+                    offset: 0,
+                    len: 6,
+                    kind: EntityKind::Table,
+                    extra: &outside,
+                }],
+            })
+            .validate(),
+            Err(TextError::InvalidTable)
+        );
+        let mid_char = [1u8, 1, 1, 0];
+        assert_eq!(
+            (ParsedText {
+                text: "éa",
+                entities: vec![ParsedTextEntity {
+                    offset: 0,
+                    len: 3,
+                    kind: EntityKind::Table,
+                    extra: &mid_char,
+                }],
+            })
+            .validate(),
+            Err(TextError::InvalidTable)
+        );
+    }
+
+    #[test]
+    fn text_rejects_invalid_spans_kinds_extras_and_counts() {
+        assert_eq!(
+            (ParsedText {
+                text: "abc",
+                entities: vec![
+                    ParsedTextEntity {
+                        offset: 0,
+                        len: 2,
+                        kind: EntityKind::Bold,
+                        extra: b"",
+                    },
+                    ParsedTextEntity {
+                        offset: 1,
+                        len: 2,
+                        kind: EntityKind::Italic,
+                        extra: b"",
+                    },
+                ],
+            })
+            .validate(),
+            Err(TextError::EntitiesNotSortedOrOverlapping)
+        );
+        assert_eq!(
+            (ParsedText {
+                text: "é",
+                entities: vec![ParsedTextEntity {
+                    offset: 1,
+                    len: 1,
+                    kind: EntityKind::Bold,
+                    extra: b"",
+                }],
+            })
+            .validate(),
+            Err(TextError::EntityNotCharBoundary)
+        );
+        assert_eq!(
+            (ParsedText {
+                text: "a",
+                entities: vec![ParsedTextEntity {
+                    offset: 0,
+                    len: 2,
+                    kind: EntityKind::Bold,
+                    extra: b"",
+                }],
+            })
+            .validate(),
+            Err(TextError::EntityOutOfBounds)
+        );
+        assert_eq!(
+            ParsedText::parse(&[1, 0, b'a', 1, 0, 0, 1, 0, 0x0b, 0]),
+            Err(TextError::UnknownEntityKind(0x0b))
+        );
+        assert_eq!(
+            (ParsedText {
+                text: "a",
+                entities: vec![ParsedTextEntity {
+                    offset: 0,
+                    len: 1,
+                    kind: EntityKind::Bold,
+                    extra: b"x",
+                }],
+            })
+            .validate(),
+            Err(TextError::InvalidExtra)
+        );
+        assert_eq!(
+            (ParsedText {
+                text: "a",
+                entities: vec![ParsedTextEntity {
+                    offset: 0,
+                    len: 1,
+                    kind: EntityKind::ExplicitLink,
+                    extra: b"",
+                }],
+            })
+            .validate(),
+            Err(TextError::InvalidExtra)
+        );
+        assert_eq!(
+            (ParsedText {
+                text: "a",
+                entities: vec![ParsedTextEntity {
+                    offset: 0,
+                    len: 1,
+                    kind: EntityKind::CustomEmoji,
+                    extra: b"",
+                }],
+            })
+            .validate(),
+            Err(TextError::InvalidAssetSource(AssetError::Truncated))
+        );
+
+        let too_many = vec![
+            ParsedTextEntity {
+                offset: 0,
+                len: 0,
+                kind: EntityKind::Bold,
+                extra: b"",
+            };
+            256
+        ];
+        assert_eq!(
+            (ParsedText {
+                text: "",
+                entities: too_many,
+            })
+            .encode(),
+            Err(TextError::TooManyEntities)
+        );
+        let huge = "a".repeat(65_536);
+        assert_eq!(
+            (ParsedText {
+                text: &huge,
+                entities: Vec::new(),
+            })
+            .encode(),
+            Err(TextError::TextTooLong)
+        );
+        assert_eq!(ParsedText::parse(&[5, 0, b'a']), Err(TextError::Truncated));
+        assert_eq!(
+            ParsedText::parse(&[1, 0, 0xff, 0]),
+            Err(TextError::InvalidUtf8)
+        );
     }
 }
 

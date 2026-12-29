@@ -1,27 +1,35 @@
 //! Live message byte-budget accounting.
 //!
-//! Public room messages have a 3,800-byte UTF-8 payload budget. Encrypted DMs
-//! add 80 bytes of fixed crypto overhead (salt, recipient hint, Poly1305 tag),
-//! leaving 3,720 plaintext bytes per part. The arithmetic here is integer-only
-//! and designed to stay well under 500 ns on every Input change.
+//! Public `Message` payloads have a 3,800-byte wire budget and a 4-byte framing
+//! header (`text_len` u16 + `entity_count` u8 + `has_media` u8), leaving 3,796
+//! UTF-8 bytes for plain text. Private DMs wrap that same Message payload in a
+//! 5-byte inner header and 80 bytes of crypto overhead, leaving 3,711 bytes of
+//! plain UTF-8 text. The arithmetic here is integer-only and designed to stay
+//! well under 500 ns on every Input change.
 
-use crate::proto::dm::{DM_MAX_PLAINTEXT_BYTES as DM_PLAINTEXT_MAX, DM_OVERHEAD};
 use crate::proto::envelope::MAX_PAYLOAD_BYTES;
+use crate::proto::events::MESSAGE_FRAMING_BYTES;
+use crate::proto::private::{MAX_PRIVATE_INNER_BYTES, PRIVATE_INNER_HEADER_LEN, PRIVATE_OVERHEAD};
 
-/// Maximum unencrypted public-room payload bytes per message.
-pub const PUBLIC_MAX_BYTES: usize = MAX_PAYLOAD_BYTES;
-/// Maximum encrypted-DM plaintext bytes per message.
-pub const DM_MAX_PLAINTEXT_BYTES: usize = DM_PLAINTEXT_MAX;
+/// Maximum unencrypted public-room wire payload bytes per message.
+pub const PUBLIC_MAX_PAYLOAD_BYTES: usize = MAX_PAYLOAD_BYTES;
+/// Maximum plain UTF-8 text bytes in one public-room `Message`.
+pub const PUBLIC_MAX_PLAINTEXT_BYTES: usize = PUBLIC_MAX_PAYLOAD_BYTES - MESSAGE_FRAMING_BYTES;
+/// Maximum plain UTF-8 text bytes in one private `Message`.
+pub const DM_MAX_PLAINTEXT_BYTES: usize = MAX_PRIVATE_INNER_BYTES - MESSAGE_FRAMING_BYTES;
 /// Warning threshold for the circular composer ring (88%).
 pub const WARNING_RATIO: f32 = 0.88;
+
+const _: () = assert!(PUBLIC_MAX_PLAINTEXT_BYTES == 3796);
+const _: () = assert!(DM_MAX_PLAINTEXT_BYTES == 3711);
 
 /// Whether the message is a public room message or an encrypted DM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatMode {
-    /// Public room: plain UTF-8 bytes count directly against 3,800 bytes.
+    /// Public room: plain UTF-8 bytes count against 3,796 bytes plus 4 B framing.
     PublicRoom,
-    /// Private DM: plaintext bytes count against 3,720 bytes and add 80 bytes
-    /// of encrypted payload overhead per part.
+    /// Private DM: plain UTF-8 bytes count against 3,711 bytes plus 4 B Message
+    /// framing, 5 B private inner header, and 80 B crypto overhead.
     PrivateDm,
 }
 
@@ -30,7 +38,8 @@ pub enum ChatMode {
 pub struct BudgetStatus {
     /// UTF-8 byte length of the current text.
     pub text_bytes: usize,
-    /// Encrypted wire payload bytes for the current part (includes DM overhead).
+    /// Wire payload bytes for the current part (includes framing and, for DMs,
+    /// inner-header and crypto overhead).
     pub payload_bytes: usize,
     /// Maximum wire payload bytes in one envelope.
     pub max_payload_bytes: usize,
@@ -74,8 +83,11 @@ impl BudgetStatus {
 pub fn measure_message_budget(text: &str, mode: ChatMode) -> BudgetStatus {
     let text_bytes = text.len();
     let (max_plaintext_bytes, overhead) = match mode {
-        ChatMode::PublicRoom => (PUBLIC_MAX_BYTES, 0usize),
-        ChatMode::PrivateDm => (DM_MAX_PLAINTEXT_BYTES, DM_OVERHEAD),
+        ChatMode::PublicRoom => (PUBLIC_MAX_PLAINTEXT_BYTES, MESSAGE_FRAMING_BYTES),
+        ChatMode::PrivateDm => (
+            DM_MAX_PLAINTEXT_BYTES,
+            MESSAGE_FRAMING_BYTES + PRIVATE_INNER_HEADER_LEN + PRIVATE_OVERHEAD,
+        ),
     };
 
     let parts = if text_bytes == 0 {
@@ -98,12 +110,12 @@ pub fn measure_message_budget(text: &str, mode: ChatMode) -> BudgetStatus {
     } else {
         current_plaintext + overhead
     };
-    let ratio = (payload_bytes as f32 / PUBLIC_MAX_BYTES as f32).clamp(0.0, 1.0);
+    let ratio = (payload_bytes as f32 / PUBLIC_MAX_PAYLOAD_BYTES as f32).clamp(0.0, 1.0);
 
     BudgetStatus {
         text_bytes,
         payload_bytes,
-        max_payload_bytes: PUBLIC_MAX_BYTES,
+        max_payload_bytes: PUBLIC_MAX_PAYLOAD_BYTES,
         max_plaintext_bytes,
         parts,
         ratio,

@@ -4,27 +4,46 @@
 //! OS or GUI dependencies. The 296-byte envelope layout is intentionally
 //! frozen; see [`envelope::EnvelopeHeader`] for the field offsets.
 
+pub mod asset;
 pub mod budget;
-pub mod dm;
 pub mod envelope;
+pub mod events;
+pub mod private;
 
-pub use budget::{
-    BudgetStatus, ChatMode, DM_MAX_PLAINTEXT_BYTES, PUBLIC_MAX_BYTES, measure_message_budget,
+pub use asset::{
+    AssetError, AssetSource, EntityKind, MAX_ASSET_MIRRORS, MAX_TABLE_COLS, MAX_TABLE_ROWS,
+    MAX_URL_BYTES, ParsedText, ParsedTextEntity, TextError, expand_source,
 };
-pub use dm::{
-    DM_HINT_LEN, DM_OVERHEAD, DM_SALT_LEN, DmError, decrypt_dm, derive_dm_key, derive_pair_key,
-    encrypt_dm, recipient_hint, recover_recipient_pub,
+pub use budget::{
+    BudgetStatus, ChatMode, DM_MAX_PLAINTEXT_BYTES, PUBLIC_MAX_PAYLOAD_BYTES,
+    PUBLIC_MAX_PLAINTEXT_BYTES, measure_message_budget,
 };
 pub use envelope::{
-    EID_HEADER_END, EID_LEN, EVENT_TYPE_BOT_META, EVENT_TYPE_CUSTOM_EXTENSION_START,
-    EVENT_TYPE_ENCRYPTED_DM, EVENT_TYPE_MINI_APP_CARD, EVENT_TYPE_POLL, EVENT_TYPE_REACTION,
-    EVENT_TYPE_REPLY, EVENT_TYPE_SIGNED_AD, EVENT_TYPE_TEXT, EVENT_TYPE_TRUST_VOUCH,
-    EVENT_TYPE_VIDEO_MANIFEST, Envelope, EnvelopeError, EnvelopeHeader, FLAG_BOT_SENDER,
-    FLAG_BURN_AFTER_READ, FLAG_EPHEMERAL_NO_STORE, FLAG_IS_ENCRYPTED_DM, FLAG_IS_ZSTD_COMPRESSED,
-    FLAG_SPONSORED, HEADER_LEN, MAX_ENVELOPE_BYTES, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION,
+    EID_HEADER_END, EID_LEN, Envelope, EnvelopeError, EnvelopeHeader, FLAG_BURN_AFTER_READ,
+    FLAG_EPHEMERAL_NO_STORE, FLAG_HAS_REPLY, FLAG_IS_BOT_SENDER, FLAG_RESERVED_MASK,
+    FLAG_SPONSORED, HEADER_BYTES, HEADER_LEN, MAX_ENVELOPE_BYTES, MAX_FUTURE_SKEW_MS,
+    MAX_PAYLOAD_BYTES, MAX_TIMESTAMP_SKEW_MS, PROTOCOL_VERSION, RESERVED_LEN, RESERVED_OFFSET,
     build_depth1_envelope, compute_eid, depth1_digest, depth2_digest, depth3_digest, mine_pow,
     parse_envelope, pow_leading_zero_bits, sign_depth1, sign_depth2, sign_depth3,
     verify_depth1_batch,
+};
+pub use events::{
+    AccessMode, EVENT_TYPE_APP_MARKET, EVENT_TYPE_ASSET_MARKET, EVENT_TYPE_CALL_SIGNAL,
+    EVENT_TYPE_CONTACT_CARD, EVENT_TYPE_CURATOR_LIST, EVENT_TYPE_CUSTOM_END,
+    EVENT_TYPE_CUSTOM_START, EVENT_TYPE_LOCATION, EVENT_TYPE_MESSAGE, EVENT_TYPE_NODE_META,
+    EVENT_TYPE_POLL, EVENT_TYPE_POLL_VOTE, EVENT_TYPE_PRIVATE, EVENT_TYPE_REACTION,
+    EVENT_TYPE_RELAY_ANNOUNCE, EVENT_TYPE_ROOM_MEMBER, EVENT_TYPE_ROOM_META, EVENT_TYPE_ROOM_PIN,
+    EVENT_TYPE_ROOM_ROTATE, EVENT_TYPE_ROOM_RULES, EVENT_TYPE_STICKER, EVENT_TYPE_TOMBSTONE,
+    EVENT_TYPE_TRUST_FLAG, EVENT_TYPE_TRUST_VOUCH, EventType, FlagError, MAX_MEDIA_GROUP_ITEMS,
+    MEDIA_KIND_AUDIO, MEDIA_KIND_DOCUMENT, MEDIA_KIND_PHOTO, MEDIA_KIND_VIDEO,
+    MESSAGE_FRAMING_BYTES, MemberRole, RETENTION_LRU_MINS, UNCOMMITTED_TTL_MS,
+};
+pub use private::{
+    DM_TAG_EPOCH_MS, DecryptedPrivate, MAX_PRIVATE_INNER_BYTES, MAX_PRIVATE_PLAINTEXT_BYTES,
+    MIN_PRIVATE_PAYLOAD_BYTES, PRIVATE_HINT_LEN, PRIVATE_INNER_HEADER_LEN, PRIVATE_OVERHEAD,
+    PRIVATE_SALT_LEN, PRIVATE_TAG_LEN, PrivateError, PrivateInnerHeader, day_epoch,
+    decrypt_private, derive_pair_key, derive_private_key, encrypt_private, public_key_for,
+    recipient_hint, recover_recipient_pub, rotating_dm_tag,
 };
 
 /// Pre-shared 4 KiB static zstd dictionary compiled into the protocol crate.
