@@ -125,13 +125,12 @@ impl FlatIndex {
     }
 
     fn grow(&mut self) {
-        let old_eids = std::mem::replace(
-            &mut self.eids,
-            vec![0u64; self.capacity() * 2].into_boxed_slice(),
-        );
+        let new_capacity = self.capacity() * 2;
+        let old_eids =
+            std::mem::replace(&mut self.eids, vec![0u64; new_capacity].into_boxed_slice());
         let old_offsets = std::mem::replace(
             &mut self.offsets,
-            vec![EMPTY_OFFSET; self.capacity() * 2].into_boxed_slice(),
+            vec![EMPTY_OFFSET; new_capacity].into_boxed_slice(),
         );
         self.mask = self.offsets.len() - 1;
         self.len = 0;
