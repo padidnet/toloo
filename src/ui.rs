@@ -9,9 +9,9 @@
 use gpui_kit::component::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Div, Entity, FollowMode, FontWeight, Hsla,
-    ListAlignment, ListState, Render, SharedString, Subscription, WeakEntity, Window, div, list,
-    px, relative, uniform_list,
+    AnyElement, App, ClickEvent, Context, Div, Entity, FollowMode, FontWeight, Hsla, ListAlignment,
+    ListState, Render, SharedString, Subscription, WeakEntity, Window, div, list, px, relative,
+    uniform_list,
 };
 
 use crate::data::Room;
@@ -43,10 +43,8 @@ impl ChatView {
             ListAlignment::Bottom,
             px(80.),
         );
-        message_list.reset_with_uniform_height(
-            store.active_room().messages.len(),
-            px(MESSAGE_HEIGHT_HINT),
-        );
+        message_list
+            .reset_with_uniform_height(store.active_room().messages.len(), px(MESSAGE_HEIGHT_HINT));
         message_list.set_follow_mode(FollowMode::Tail);
         message_list.scroll_to_end();
 
@@ -90,8 +88,7 @@ impl ChatView {
             .reset_with_uniform_height(count, px(MESSAGE_HEIGHT_HINT));
         self.message_list.set_follow_mode(FollowMode::Tail);
         self.message_list.scroll_to_end();
-        self.input
-            .update(cx, |input, cx| input.focus(window, cx));
+        self.input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
 
@@ -170,13 +167,7 @@ impl ChatView {
                     )
                     .child(badge("Mock", theme::accent_soft(), theme::accent())),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(room_list),
-            )
+            .child(div().flex_1().min_h_0().w_full().child(room_list))
     }
 
     fn render_header(&self) -> Div {
@@ -333,12 +324,10 @@ impl ChatView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::accent_hover()))
-                    .on_click(cx.listener(
-                        |this: &mut Self, _: &ClickEvent, window, cx| {
-                            let value = this.input.read(cx).value();
-                            this.send_message(&value, window, cx);
-                        },
-                    ))
+                    .on_click(cx.listener(|this: &mut Self, _: &ClickEvent, window, cx| {
+                        let value = this.input.read(cx).value();
+                        this.send_message(&value, window, cx);
+                    }))
                     .child("Send"),
             )
     }
@@ -369,11 +358,7 @@ impl Render for ChatView {
     }
 }
 
-fn render_room_row(
-    this: &mut ChatView,
-    ix: usize,
-    weak: &WeakEntity<ChatView>,
-) -> AnyElement {
+fn render_room_row(this: &mut ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> AnyElement {
     let room = &this.store.rooms()[ix];
     let active = this.store.active_index() == ix;
 
@@ -560,7 +545,9 @@ fn render_message(this: &ChatView, ix: usize) -> AnyElement {
         .child(
             div()
                 .when(is_single_emoji, |body| body.text_2xl().line_height(px(34.)))
-                .when(!is_single_emoji, |body| body.text_base().line_height(px(23.)))
+                .when(!is_single_emoji, |body| {
+                    body.text_base().line_height(px(23.))
+                })
                 .when(is_rtl, |body| body.text_right())
                 .when(!is_rtl, |body| body.text_left())
                 .text_color(if is_own {

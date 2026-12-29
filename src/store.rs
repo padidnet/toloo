@@ -228,7 +228,10 @@ mod tests {
         assert_eq!(store.active_room().messages.last().unwrap().id, sent.id);
         assert_eq!(store.rooms()[1].messages.len(), other_len);
         assert_eq!(store.rooms()[1].preview, other_preview);
-        assert_eq!(store.rooms()[2].messages.last().unwrap().text, "Only in room two");
+        assert_eq!(
+            store.rooms()[2].messages.last().unwrap().text,
+            "Only in room two"
+        );
     }
 
     #[test]

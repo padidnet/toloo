@@ -36,7 +36,18 @@ const MIXED_LINES: [&str; 12] = [
 const MIXED_POS4: &str = "Toloo 2.0 — سلام دنیا — welcome 🌍";
 
 const MIXED_NAMES: [&str; 12] = [
-    "Maya", "سارا", "小明", "أحمد", "Camille", "Luca", "Анна", "ゆうき", "지우", "Priya", "דנה", "Amina",
+    "Maya",
+    "سارا",
+    "小明",
+    "أحمد",
+    "Camille",
+    "Luca",
+    "Анна",
+    "ゆうき",
+    "지우",
+    "Priya",
+    "דנה",
+    "Amina",
 ];
 
 struct LanguagePack {
@@ -78,12 +89,7 @@ const PACKS: [LanguagePack; LANGUAGE_COUNT] = [
         name: "Persian",
         rtl: true,
         you: "شما",
-        titles: [
-            "گفتگوی آزاد",
-            "تیم طراحی",
-            "خبرهای فناوری",
-            "کتاب و مطالعه",
-        ],
+        titles: ["گفتگوی آزاد", "تیم طراحی", "خبرهای فناوری", "کتاب و مطالعه"],
         lines: &[
             "سلام، حال همه چطور است؟",
             "امروز هوا خیلی خوب شده.",
@@ -257,7 +263,12 @@ const PACKS: [LanguagePack; LANGUAGE_COUNT] = [
         name: "Japanese",
         rtl: false,
         you: "あなた",
-        titles: ["雑談ルーム", "デザインチーム", "テックニュース", "週末の読書"],
+        titles: [
+            "雑談ルーム",
+            "デザインチーム",
+            "テックニュース",
+            "週末の読書",
+        ],
         lines: &[
             "新しいビルドはかなり速くなりました。",
             "今日の会議のメモは誰か持っていますか？",
@@ -293,12 +304,7 @@ const PACKS: [LanguagePack; LANGUAGE_COUNT] = [
         name: "Hindi",
         rtl: false,
         you: "आप",
-        titles: [
-            "सामान्य चर्चा",
-            "डिज़ाइन टीम",
-            "तकनीकी समाचार",
-            "सप्ताहांत पढ़ाई",
-        ],
+        titles: ["सामान्य चर्चा", "डिज़ाइन टीम", "तकनीकी समाचार", "सप्ताहांत पढ़ाई"],
         lines: &[
             "नया बिल्ड काफी तेज़ लग रहा है।",
             "किसके पास आज की बैठक के नोट्स हैं?",
@@ -523,12 +529,7 @@ const PACKS: [LanguagePack; LANGUAGE_COUNT] = [
         name: "Thai",
         rtl: false,
         you: "คุณ",
-        titles: [
-            "คุยกันทั่วไป",
-            "ทีมออกแบบ",
-            "ข่าวเทคโนโลยี",
-            "อ่านหนังสือวันหยุด",
-        ],
+        titles: ["คุยกันทั่วไป", "ทีมออกแบบ", "ข่าวเทคโนโลยี", "อ่านหนังสือวันหยุด"],
         lines: &[
             "เวอร์ชันใหม่รู้สึกเร็วขึ้นมาก",
             "มีใครมีบันทึกการประชุมวันนี้ไหม",
@@ -661,12 +662,7 @@ const PACKS: [LanguagePack; LANGUAGE_COUNT] = [
         name: "Bengali",
         rtl: false,
         you: "আপনি",
-        titles: [
-            "সাধারণ আলোচনা",
-            "ডিজাইন দল",
-            "প্রযুক্তির খবর",
-            "সপ্তাহান্তের পাঠ",
-        ],
+        titles: ["সাধারণ আলোচনা", "ডিজাইন দল", "প্রযুক্তির খবর", "সপ্তাহান্তের পাঠ"],
         lines: &[
             "নতুন সংস্করণটি অনেক দ্রুত মনে হচ্ছে।",
             "আজকের সভার নোট কার কাছে আছে?",
@@ -913,7 +909,10 @@ fn generate_room(room_id: usize, pack: &LanguagePack, variant: usize, kind: Room
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bidi::{contains_emoji, contains_ltr_letter, contains_rtl, has_inline_emoji, is_mixed_direction, is_single_emoji};
+    use crate::bidi::{
+        contains_emoji, contains_ltr_letter, contains_rtl, has_inline_emoji, is_mixed_direction,
+        is_single_emoji,
+    };
 
     #[test]
     fn corpus_has_expected_shape() {
@@ -928,15 +927,22 @@ mod tests {
         assert_eq!(codes.len(), LANGUAGE_COUNT);
 
         for code in &codes {
-            let per_language: Vec<&Room> = rooms.iter().filter(|r| r.language_code == *code).collect();
+            let per_language: Vec<&Room> =
+                rooms.iter().filter(|r| r.language_code == *code).collect();
             assert_eq!(per_language.len(), ROOMS_PER_LANGUAGE, "language {code}");
             assert_eq!(
-                per_language.iter().filter(|r| r.kind == RoomKind::Native).count(),
+                per_language
+                    .iter()
+                    .filter(|r| r.kind == RoomKind::Native)
+                    .count(),
                 4,
                 "language {code}"
             );
             assert_eq!(
-                per_language.iter().filter(|r| r.kind == RoomKind::Mixed).count(),
+                per_language
+                    .iter()
+                    .filter(|r| r.kind == RoomKind::Mixed)
+                    .count(),
                 1,
                 "language {code}"
             );
@@ -958,7 +964,10 @@ mod tests {
     fn required_languages_and_directions_exist() {
         let rooms = generate_corpus();
         for code in ["en", "fr", "zh", "ar", "fa", "ur", "he"] {
-            assert!(rooms.iter().any(|r| r.language_code == code), "missing {code}");
+            assert!(
+                rooms.iter().any(|r| r.language_code == code),
+                "missing {code}"
+            );
         }
         for code in ["ar", "fa", "ur", "he"] {
             let room = rooms

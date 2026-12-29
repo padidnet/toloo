@@ -130,14 +130,8 @@ mod tests {
 
     #[test]
     fn uses_first_strong_character_for_mixed_text() {
-        assert_eq!(
-            first_strong_direction("Toloo سلام دنیا"),
-            Direction::Ltr
-        );
-        assert_eq!(
-            first_strong_direction("سلام Toloo"),
-            Direction::Rtl
-        );
+        assert_eq!(first_strong_direction("Toloo سلام دنیا"), Direction::Ltr);
+        assert_eq!(first_strong_direction("سلام Toloo"), Direction::Rtl);
         assert_eq!(
             first_strong_direction("نسخهٔ Toloo 2.0 روی macOS"),
             Direction::Rtl

@@ -82,10 +82,7 @@ fn clicking_send_button_sends_the_message(cx: &mut TestAppContext) {
 
         let room = view.read(cx).store().active_room();
         assert_eq!(room.messages.len(), before_len + 1);
-        assert_eq!(
-            room.messages.last().unwrap().text,
-            "Sent with the button"
-        );
+        assert_eq!(room.messages.last().unwrap().text, "Sent with the button");
         assert_eq!(window.find("composer").value(), Some(""));
     })
     .unwrap();
@@ -117,9 +114,7 @@ fn shift_enter_and_empty_messages_do_not_send(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn sending_rtl_text_updates_direction_and_survives_room_switch_isolation(
-    cx: &mut TestAppContext,
-) {
+fn sending_rtl_text_updates_direction_and_survives_room_switch_isolation(cx: &mut TestAppContext) {
     let (handle, view) = mount(cx);
 
     cx.update_window(handle.into(), |_, window, cx| {
