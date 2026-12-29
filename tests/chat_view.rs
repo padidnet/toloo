@@ -27,11 +27,11 @@ fn clicking_sidebar_rows_switches_rooms_and_clears_unread(cx: &mut TestAppContex
     cx.update_window(handle.into(), |_, window, cx| {
         assert_eq!(view.read(cx).store().active_index(), 0);
 
-        window.click(("room-row", 3), cx);
+        window.click(("room-row", 3usize), cx);
         assert_eq!(view.read(cx).store().active_index(), 3);
         assert_eq!(view.read(cx).store().active_room().unread, 0);
 
-        window.click(("room-row", 5), cx);
+        window.click(("room-row", 5usize), cx);
         assert_eq!(view.read(cx).store().active_index(), 5);
         assert_eq!(view.read(cx).store().active_room().language_code, "fa");
         assert_eq!(
@@ -118,7 +118,7 @@ fn sending_rtl_text_updates_direction_and_survives_room_switch_isolation(cx: &mu
     let (handle, view) = mount(cx);
 
     cx.update_window(handle.into(), |_, window, cx| {
-        window.click(("room-row", 5), cx);
+        window.click(("room-row", 5usize), cx);
         let other_len = view.read(cx).store().rooms()[0].messages.len();
 
         window.click("composer", cx);
