@@ -484,11 +484,11 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           EPOCH: ${{ steps.chain.outputs.epoch }}
           PREVIOUS: ${{ steps.chain.outputs.previous }}
-          TOLOO_DEVELOPER_PRIVATE_KEY: ${{ secrets.TOLOO_DEVELOPER_PRIVATE_KEY }}
+          TOLOO_RELEASE_SIGNER_PRIVATE_KEY: ${{ secrets.TOLOO_RELEASE_SIGNER_PRIVATE_KEY }}
         run: |
           set -euo pipefail
-          if [ -z "${TOLOO_DEVELOPER_PRIVATE_KEY:-}" ]; then
-            echo "::warning title=Release head not signed::TOLOO_DEVELOPER_PRIVATE_KEY secret is not configured; skipping signed release head publication."
+          if [ -z "${TOLOO_RELEASE_SIGNER_PRIVATE_KEY:-}" ]; then
+            echo "::warning title=Release head not signed::TOLOO_RELEASE_SIGNER_PRIVATE_KEY secret is not configured; skipping signed release head publication."
             echo "signed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi

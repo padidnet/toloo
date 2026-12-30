@@ -3,12 +3,12 @@
 use core::fmt;
 
 use crate::protocol::envelope::{
-    Envelope, EnvelopeError, parse_event_envelope_any, parse_report_envelope,
-    parse_statement_envelope,
+    Envelope, EnvelopeError, parse_event_envelope_any, parse_identity_envelope,
+    parse_report_envelope, parse_statement_envelope,
 };
 use crate::protocol::payload::{PayloadError, validate_event_payload, validate_statement_payload};
 use crate::protocol::registry::{RegistryError, VerifiedRegistry};
-use crate::protocol::types::{EnvelopeClass, TypeId};
+use crate::protocol::types::{EnvelopeClass, TYPE_IDENTITY, TypeId};
 
 /// Error from the registry-aware envelope validation pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,6 +84,13 @@ pub fn parse_validated_envelope<'a>(
         | EnvelopeClass::Trust
         | EnvelopeClass::Room
         | EnvelopeClass::Directory => {
+            if type_id == TYPE_IDENTITY {
+                let record = parse_identity_envelope(bytes)?;
+                record
+                    .validate_static()
+                    .map_err(|_| EnvelopeError::InvalidIdentity)?;
+                return Ok(Envelope::Identity(record));
+            }
             let envelope = parse_statement_envelope(bytes)?;
             envelope.validate_static()?;
             validate_statement_payload(type_id, envelope.payload)?;

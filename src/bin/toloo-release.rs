@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ed25519_dalek::SigningKey;
-use toloo::config::{DEVELOPER_IDENTITY, RELEASE_HEAD_FILE, RELEASE_PROOF_FILE};
+use toloo::config::{RELEASE_HEAD_FILE, RELEASE_PROOF_FILE, RELEASE_SIGNER};
 use toloo::protocol::registry::{
     REGISTRY_FORMAT, RegistryPayload, SCHEMA_ENGINE_VERSION, sign_registry,
 };
@@ -20,7 +20,7 @@ use toloo::update::head::{
     sign_release_head, verify_asset, verify_release_head,
 };
 
-const DEFAULT_KEY_ENV: &str = "TOLOO_DEVELOPER_PRIVATE_KEY";
+const DEFAULT_KEY_ENV: &str = "TOLOO_RELEASE_SIGNER_PRIVATE_KEY";
 
 const HELP: &str = "\
 toloo-release — Toloo signed release and registry helper
@@ -49,7 +49,7 @@ build-head options:
   --api-version <u16>           Default: 1
   --asset <name>|<platform>|<url>|<path>
                                 Add an asset and hash it from disk (repeatable)
-  --key-env <name>              Signing seed env var (default: TOLOO_DEVELOPER_PRIVATE_KEY)
+  --key-env <name>              Signing seed env var (default: TOLOO_RELEASE_SIGNER_PRIVATE_KEY)
   --out <path>                  Head output (default: release-head.json)
   --proof-out <path>            Proof output (default: release-head.sig)
 
@@ -108,9 +108,9 @@ fn load_signing_key(env_name: &str) -> Result<SigningKey, String> {
     let seed = decode_hex_32(value.trim(), "signing key")
         .map_err(|_| "signing seed must be 64 lowercase hex characters".to_owned())?;
     let key = SigningKey::from_bytes(&seed);
-    if key.verifying_key().to_bytes() != DEVELOPER_IDENTITY {
+    if key.verifying_key().to_bytes() != RELEASE_SIGNER {
         return Err(
-            "signing key does not match DEVELOPER_IDENTITY compiled into src/config.rs".to_owned(),
+            "signing key does not match RELEASE_SIGNER compiled into src/config.rs".to_owned(),
         );
     }
     Ok(key)
@@ -239,7 +239,7 @@ fn command_build_head(args: Vec<String>) -> Result<(), String> {
     let key = load_signing_key(&key_env)?;
     let (head_bytes, proof_bytes) =
         sign_release_head(&head, &key).map_err(|error| error.to_string())?;
-    verify_release_head(&head_bytes, &proof_bytes, &DEVELOPER_IDENTITY)
+    verify_release_head(&head_bytes, &proof_bytes, &RELEASE_SIGNER)
         .map_err(|error| format!("self-verification failed: {error}"))?;
     write_file(&out, &head_bytes)?;
     write_file(&proof_out, &proof_bytes)?;
@@ -281,7 +281,7 @@ fn command_verify(args: Vec<String>) -> Result<(), String> {
         .map_err(|error| format!("cannot read {}: {error}", head_path.display()))?;
     let proof_bytes = fs::read(&proof_path)
         .map_err(|error| format!("cannot read {}: {error}", proof_path.display()))?;
-    let verified = verify_release_head(&head_bytes, &proof_bytes, &DEVELOPER_IDENTITY)
+    let verified = verify_release_head(&head_bytes, &proof_bytes, &RELEASE_SIGNER)
         .map_err(|error| format!("release head verification failed: {error}"))?;
     let mut verified_names = BTreeSet::new();
     for spec in asset_paths {
@@ -327,7 +327,7 @@ fn command_verify(args: Vec<String>) -> Result<(), String> {
         "verified release head epoch={} version={} signer={} assets={}",
         verified.head.epoch,
         verified.head.version,
-        encode_hex(&DEVELOPER_IDENTITY),
+        encode_hex(&RELEASE_SIGNER),
         verified_names.len()
     );
     Ok(())
@@ -360,9 +360,9 @@ fn command_keygen(args: Vec<String>) -> Result<(), String> {
     getrandom::getrandom(&mut seed).map_err(|_| "OS randomness unavailable".to_owned())?;
     let key = SigningKey::from_bytes(&seed);
     let public = key.verifying_key().to_bytes();
-    println!("TOLOO_DEVELOPER_PRIVATE_KEY={}", encode_hex(&seed));
+    println!("TOLOO_RELEASE_SIGNER_PRIVATE_KEY={}", encode_hex(&seed));
     println!("developer_identity_hex={}", encode_hex(&public));
-    println!("DEVELOPER_IDENTITY = [");
+    println!("RELEASE_SIGNER = [");
     for chunk in public.chunks(16) {
         let line = chunk
             .iter()

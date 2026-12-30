@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod broker;
+pub mod policy;
 pub mod pool;
 pub mod quarantine;
 pub mod router;
@@ -11,6 +12,7 @@ pub mod update;
 
 pub use api::{EnvelopeDisposition, RelayEngine, RelayEngineError};
 pub use broker::{BrokerError, BrokerStats, StorageBrokerHandle};
+pub use policy::PrivateRelayPolicy;
 pub use pool::{PoolError, PoolStats, StoragePool};
 pub use quarantine::{
     PromotionReport, QuarantineConfig, QuarantineError, QuarantineOutcome, QuarantineRecord,

@@ -6,15 +6,15 @@ blackout propagation, and package-managed deployments.
 ## Trust root
 
 - The only release authority is a canonical `release-head.json` signed by the
-  Ed25519 identity compiled in `src/config.rs` (`DEVELOPER_IDENTITY`).
+  Ed25519 identity compiled in `src/config.rs` (`RELEASE_SIGNER`).
 - `release-head.sig` is a detached canonical proof containing the signer public
   key, the domain-separated head digest, and the Ed25519 signature over
   `BLAKE3("toloo-release-head-v1" || canonical_head)`.
 - Release heads carry a monotonic `epoch`, `previous_head_blake3`, protocol /
   registry / transport / API versions, and per-asset `size` + BLAKE3 hashes.
 - There is no `lastupdate` file or unsigned version authority anywhere.
-- Third-party implementations replace the single `DEVELOPER_IDENTITY` line in
-  `src/config.rs`, set `TOLOO_DEVELOPER_PRIVATE_KEY` in their release CI, and
+- Third-party implementations replace the single `RELEASE_SIGNER` line in
+  `src/config.rs`, set `TOLOO_RELEASE_SIGNER_PRIVATE_KEY` in their release CI, and
   use `toloo-release` to sign heads. The compiled identity verifies every
   downloaded head locally before any state is persisted.
 
@@ -29,7 +29,7 @@ Offline / CI helper examples:
 
 ```bash
 toloo-release keygen
-TOLOO_DEVELOPER_PRIVATE_KEY=<seed-hex> toloo-release build-head \
+TOLOO_RELEASE_SIGNER_PRIVATE_KEY=<seed-hex> toloo-release build-head \
   --kind toloo --channel stable --epoch 42 --version 1.0.0 \
   --previous <previous-digest-or-none> --minimum-from 1.0.0 \
   --asset "toloo-1.0.0-linux-x86_64.tar.gz|linux-x86_64|releases/download/v1.0.0/toloo-1.0.0-linux-x86_64.tar.gz|dist/toloo-1.0.0-linux-x86_64.tar.gz" \

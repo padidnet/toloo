@@ -2,7 +2,7 @@
 //!
 //! There is no unsigned `lastupdate` file. A release head is authoritative only
 //! after its canonical bytes are verified against the developer identity pinned
-//! in [`crate::config::DEVELOPER_IDENTITY`].
+//! in [`crate::config::RELEASE_SIGNER`].
 
 pub mod fetch;
 pub mod head;

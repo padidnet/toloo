@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::TOLOO_API_VERSION;
 use crate::config::{
-    DEFAULT_MIRROR_URLS, DEFAULT_UPSTREAM_URL, DEVELOPER_IDENTITY, MIRROR_URLS_ENV,
-    RELEASE_HEAD_FILE, RELEASE_PROOF_FILE, UPSTREAM_URL_ENV,
+    DEFAULT_MIRROR_URLS, DEFAULT_UPSTREAM_URL, MIRROR_URLS_ENV, RELEASE_HEAD_FILE,
+    RELEASE_PROOF_FILE, RELEASE_SIGNER, UPSTREAM_URL_ENV,
 };
 use crate::protocol::PROTOCOL_VERSION;
 use crate::transport::TOLOO_TRANSPORT_VERSION;
@@ -89,7 +89,7 @@ impl UpdateConfig {
             poll_interval_ms: DEFAULT_POLL_INTERVAL_MS,
             jitter_ms: DEFAULT_POLL_JITTER_MS,
             request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
-            developer_identity: DEVELOPER_IDENTITY,
+            developer_identity: RELEASE_SIGNER,
             self_replace_enabled: true,
         }
     }

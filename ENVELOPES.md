@@ -243,7 +243,8 @@ EVENT flags (`u16` at offset `0x0002`):
 | 2 | `0x0004` | `EPHEMERAL_NO_STORE` | Forward in RAM only; never persist |
 | 3 | `0x0008` | `BURN_AFTER_READ` | Private inner flags only; local wipe after view |
 | 4 | `0x0010` | `SPONSORED` | Message with Depth 2 room authority only |
-| 5–15 | — | Unassigned | MUST be zero |
+| 5 | `0x0020` | `AD_SPONSORED` | Message rendered with the “Ad / Sponsored” badge; private relays filter this bit without a new event type |
+| 6–15 | — | Unassigned | MUST be zero |
 
 Flag combinations:
 
@@ -253,6 +254,10 @@ Flag combinations:
   in the 5-byte inner header of `Private`, and requires `burn_after_sec > 0`.
 - `SPONSORED` is valid only on `Message` (EVENT type `0x0002`) when
   `sig_depth2` is nonzero.
+- `AD_SPONSORED` (`0x20`) is valid only on `Message` and leaves the UI and
+  MediaAttachment layout identical except for the “Ad / Sponsored” badge.
+  Private/allowlisted relays may reject it with one bit test
+  (`flags & 0x0020 != 0`).
 - `CallSignal` (`EVENT` type `0x000A`) MUST set `EPHEMERAL_NO_STORE`.
 - `HAS_REPLY` on an `EVENT` media album is valid only with `group_index == 0`.
 
@@ -541,6 +546,58 @@ A user has at most one current `UserStatus` per revision chain. Expired statuses
 are hidden locally after `expires_at_ms`. A sequence of personal posts is a
 personal room (ordinary ROOM class with the user's authority key), not a
 UserStatus stream.
+
+#### `0x0103` Identity
+
+Full self-signed profile snapshot with optional Depth-2 `IdentityIssuer`
+verification and Depth-3 organization affiliation overlay. Fixed header
+(327 bytes including shell) followed by variable profile bytes:
+
+```text
+0x0000  2 B   type_id                  u16 (LE)  0x0103
+0x0002  32 B  subject_pk               [u8; 32]  User Ed25519 identity key
+0x0022  8 B   sequence                 u64 (LE)  Monotonic revision
+0x002A  8 B   issued_at_ms             u64 (LE)  Original issuance/renewal anchor
+0x0032  8 B   expires_at_ms            u64 (LE)  Issuer term expiry (0 if unverified)
+0x003A  1 B   kind                     u8        IdentityKind 0x00..=0x05
+0x003B  2 B   max_affiliates           u16 (LE)  Depth-2 parent quota (0 for non-parents)
+0x003D  2 B   affiliate_slot           u16 (LE)  Depth-3 numbered seat
+0x003F  8 B   affiliate_expires_at_ms  u64 (LE)  Depth-3 affiliation expiry
+0x0047  64 B  user_sig                 [u8; 64]  Depth 1: subject signature
+0x0087  32 B  issuer_pk                [u8; 32]  IdentityIssuer key (zero if self-signed)
+0x00A7  64 B  issuer_sig               [u8; 64]  Depth 2: IdentityIssuer cosignature
+0x00E7  32 B  org_pk                   [u8; 32]  Approved parent org key (zero if none)
+0x0107  64 B  org_sig                  [u8; 64]  Depth 3: parent affiliation signature
+0x0147  1 B   handle_len               u8         1..=64
+0x0148  ...   handle                   utf8
+...     2 B   display_name_len         u16 (LE)   0..=256
+...     ...   display_name             utf8
+...     32 B  avatar_hash              [u8; 32]   BLAKE3 of avatar bytes
+```
+
+- `IdentityKind`: `0x00 Standard`, `0x01 Personal`, `0x02 Organization`,
+  `0x03 Community`, `0x04 Government`, `0x05 Unofficial`.
+- Verified kinds (`0x01..=0x05`) grant premium relay access and require an
+  `IdentityIssuer` cosignature. `Standard` is self-signed only.
+- Depth 1 signs `BLAKE3("toloo-identity-user-v1" || core fields)`.
+- Depth 2 signs `BLAKE3("toloo-identity-issuer-v1" || core || user_sig ||
+  issuer_pk || expires_at_ms || max_affiliates)` and requires term
+  `1 year <= expires_at_ms - issued_at_ms <= 5 years`.
+- Depth 3 signs `BLAKE3("toloo-identity-affiliate-v1" || identity_id ||
+  org_pk || affiliate_slot || affiliate_expires_at_ms)`. `identity_id` is
+  `BLAKE3("toloo-identity-id-v1" || leaf identity fields + issuer cosign)`.
+- A Depth-3 parent must itself hold a verified Depth-2 Organization,
+  Community, or Government identity. Validators require
+  `affiliate_slot < parent.max_affiliates` and
+  `affiliate_expires_at_ms <= parent.expires_at_ms`. Reassigning a slot with a
+  newer `issued_at_ms` supersedes the old member; equal/older conflicts are
+  rejected.
+
+Identity cosignature approval is executed by the hard-coded IdentityIssuer
+service; clients can publish a self-signed (`issuer_sig == 0`) draft while a
+central review is pending. No blocked recipient waits on network lookups:
+clients and relays verify the three Ed25519 signatures and quota bounds
+offline.
 
 ### 5.2 TRUST (type range `0x0200..=0x02FF`)
 

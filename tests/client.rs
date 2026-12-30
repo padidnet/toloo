@@ -1146,3 +1146,32 @@ const TEST_IDENTITY: [u8; 32] = [
     0xea, 0x4a, 0x6c, 0x63, 0xe2, 0x9c, 0x52, 0x0a, 0xbe, 0xf5, 0x50, 0x7b, 0x13, 0x2e, 0xc5, 0xf9,
     0x95, 0x47, 0x76, 0xae, 0xbe, 0xbe, 0x7b, 0x92, 0x42, 0x1e, 0xea, 0x69, 0x14, 0x46, 0xd2, 0x2c,
 ];
+
+mod badges {
+    use toloo::client::badges::{
+        AD_SPONSORED_LABEL, AFFILIATE_MINI_BADGE_SVG, COMMUNITY_BADGE_SVG, GOVERNMENT_BADGE_SVG,
+        ORGANIZATION_BADGE_SVG, PERSONAL_BADGE_SVG, UNOFFICIAL_BADGE_SVG, badge_color, badge_svg,
+    };
+    use toloo::protocol::identity::IdentityKind;
+
+    #[test]
+    fn embedded_badge_svgs_are_monochrome_and_mapped_by_kind() {
+        for (kind, svg, color) in [
+            (IdentityKind::Personal, PERSONAL_BADGE_SVG, 0x1D9BF0),
+            (IdentityKind::Organization, ORGANIZATION_BADGE_SVG, 0xF59E0B),
+            (IdentityKind::Community, COMMUNITY_BADGE_SVG, 0x10B981),
+            (IdentityKind::Government, GOVERNMENT_BADGE_SVG, 0x64748B),
+            (IdentityKind::Unofficial, UNOFFICIAL_BADGE_SVG, 0x71717A),
+        ] {
+            assert_eq!(badge_svg(kind), Some(svg));
+            assert_eq!(badge_color(kind), Some(color));
+            assert!(svg.contains("<svg"));
+            assert!(svg.contains("viewBox=\"0 0 16 16\""));
+            assert!(svg.contains("currentColor"));
+        }
+        assert_eq!(badge_svg(IdentityKind::Standard), None);
+        assert_eq!(badge_color(IdentityKind::Standard), None);
+        assert!(AFFILIATE_MINI_BADGE_SVG.contains("viewBox=\"0 0 12 12\""));
+        assert_eq!(AD_SPONSORED_LABEL, "Ad / Sponsored");
+    }
+}

@@ -95,6 +95,10 @@ name = "payload"
 path = "tests/payload.rs"
 
 [[test]]
+name = "identity"
+path = "tests/identity.rs"
+
+[[test]]
 name = "server"
 path = "tests/server.rs"
 required-features = ["server"]

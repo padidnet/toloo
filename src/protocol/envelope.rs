@@ -13,8 +13,9 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use getrandom::getrandom;
 
+use crate::protocol::identity::IdentityRecord;
 use crate::protocol::types::{
-    EnvelopeClass, FlagError, TYPE_MESSAGE, TYPE_PRIVATE, TypeId, validate_flags,
+    EnvelopeClass, FlagError, TYPE_IDENTITY, TYPE_MESSAGE, TYPE_PRIVATE, TypeId, validate_flags,
     validate_unknown_event_flags,
 };
 
@@ -57,8 +58,18 @@ pub const FLAG_BURN_AFTER_READ: u16 = 0x0008;
 pub const INNER_FLAG_BURN_AFTER_READ: u8 = 0x08;
 /// Sponsored Message flag.
 pub const FLAG_SPONSORED: u16 = 0x0010;
+/// Ad / Sponsored badge flag for the existing Message type.
+///
+/// Premium/private relays can filter ad-bearing messages with a single
+/// `flags & FLAG_AD_SPONSORED != 0` test without adding a separate event type.
+pub const FLAG_AD_SPONSORED: u16 = 0x0020;
 /// Unassigned flag bits that must be zero.
-pub const FLAG_RESERVED_MASK: u16 = 0xFFE0;
+pub const FLAG_RESERVED_MASK: u16 = 0xFFC0;
+
+/// Single-instruction ad/sponsored flag test for relay filtering.
+pub const fn has_ad_sponsored_flag(flags: u16) -> bool {
+    flags & FLAG_AD_SPONSORED != 0
+}
 
 const EVENT_AUTHOR_PREFIX_BYTES: usize = 0x56;
 /// REPORT flag: anonymous submission.
@@ -152,6 +163,10 @@ impl EventHeader {
     pub fn commit_ts_ms(&self) -> u64 {
         self.commit_ts_ms
     }
+
+    pub const fn is_ad_sponsored(&self) -> bool {
+        has_ad_sponsored_flag(self.flags)
+    }
 }
 
 fn put_u16(dst: &mut [u8], value: u16) {
@@ -193,6 +208,7 @@ pub enum EnvelopeError {
     InvalidReport,
     InvalidReportFlags,
     InvalidReportSignature,
+    InvalidIdentity,
 }
 
 impl fmt::Display for EnvelopeError {
@@ -223,6 +239,7 @@ impl fmt::Display for EnvelopeError {
             Self::InvalidReport => f.write_str("invalid report envelope"),
             Self::InvalidReportFlags => f.write_str("invalid report flags/reporter combination"),
             Self::InvalidReportSignature => f.write_str("invalid report reporter signature"),
+            Self::InvalidIdentity => f.write_str("invalid Identity envelope"),
         }
     }
 }
@@ -510,6 +527,7 @@ impl<'a> ReportEnvelope<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Envelope<'a> {
     Event(EventEnvelope<'a>),
+    Identity(IdentityRecord),
     Statement(StatementEnvelope<'a>),
     Report(ReportEnvelope<'a>),
 }
@@ -518,6 +536,7 @@ impl<'a> Envelope<'a> {
     pub fn type_id(&self) -> u16 {
         match self {
             Self::Event(envelope) => envelope.header.event_type,
+            Self::Identity(_) => TYPE_IDENTITY,
             Self::Statement(envelope) => envelope.type_id,
             Self::Report(envelope) => envelope.type_id,
         }
@@ -526,6 +545,7 @@ impl<'a> Envelope<'a> {
     pub fn class(&self) -> EnvelopeClass {
         match self {
             Self::Event(_) => EnvelopeClass::Event,
+            Self::Identity(_) => EnvelopeClass::User,
             Self::Statement(envelope) => envelope.class,
             Self::Report(_) => EnvelopeClass::Report,
         }
@@ -534,6 +554,7 @@ impl<'a> Envelope<'a> {
     pub fn id(&self) -> [u8; 32] {
         match self {
             Self::Event(envelope) => envelope.eid(),
+            Self::Identity(identity) => identity.identity_id(),
             Self::Statement(envelope) => envelope.content_id(),
             Self::Report(envelope) => envelope.id(),
         }
@@ -542,6 +563,9 @@ impl<'a> Envelope<'a> {
     pub fn validate_static(&self) -> Result<(), EnvelopeError> {
         match self {
             Self::Event(envelope) => envelope.validate_static(),
+            Self::Identity(identity) => identity
+                .validate_static()
+                .map_err(|_| EnvelopeError::InvalidIdentity),
             Self::Statement(envelope) => envelope.validate_static(),
             Self::Report(envelope) => envelope.validate_static(),
         }
@@ -550,6 +574,9 @@ impl<'a> Envelope<'a> {
     pub fn validate(&self, now_ms: u64) -> Result<(), EnvelopeError> {
         match self {
             Self::Event(envelope) => envelope.validate(now_ms),
+            Self::Identity(identity) => identity
+                .validate_at(now_ms)
+                .map_err(|_| EnvelopeError::InvalidIdentity),
             Self::Statement(envelope) => envelope.validate(now_ms),
             Self::Report(envelope) => {
                 envelope.validate_static()?;
@@ -584,6 +611,9 @@ pub fn parse_envelope(bytes: &[u8]) -> Result<Envelope<'_>, EnvelopeError> {
     };
     if bytes.len() > max {
         return Err(EnvelopeError::TooLong);
+    }
+    if type_id == TYPE_IDENTITY {
+        return Ok(Envelope::Identity(parse_identity_envelope(bytes)?));
     }
     match class {
         EnvelopeClass::Event => Ok(Envelope::Event(parse_event_envelope(bytes)?)),
@@ -636,6 +666,11 @@ pub fn parse_event_envelope_any(bytes: &[u8]) -> Result<EventEnvelope<'_>, Envel
     Ok(EventEnvelope { header, payload })
 }
 
+/// Parse a signed/cosigned Identity envelope (`USER` type `0x0103`).
+pub fn parse_identity_envelope(bytes: &[u8]) -> Result<IdentityRecord, EnvelopeError> {
+    IdentityRecord::parse(bytes).map_err(|_| EnvelopeError::InvalidIdentity)
+}
+
 /// Parse a signed statement envelope.
 pub fn parse_statement_envelope(bytes: &[u8]) -> Result<StatementEnvelope<'_>, EnvelopeError> {
     if bytes.len() < STATEMENT_PREFIX_BYTES {
@@ -645,6 +680,9 @@ pub fn parse_statement_envelope(bytes: &[u8]) -> Result<StatementEnvelope<'_>, E
         return Err(EnvelopeError::TooLong);
     }
     let type_id = get_u16(&bytes[..2]);
+    if type_id == TYPE_IDENTITY {
+        return Err(EnvelopeError::InvalidClass);
+    }
     let ty = TypeId::from_u16(type_id).ok_or(EnvelopeError::InvalidType)?;
     let class = ty.class();
     if !matches!(

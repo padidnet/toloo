@@ -12,7 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use snow::TransportState;
 use toloo::api::{API_STREAM_ID, decode_message, encode_message};
 use toloo::server::{
-    DashboardStats, Router, RouterProfile, StorageBrokerHandle, Supervisor, run_dashboard,
+    DashboardStats, PrivateRelayPolicy, Router, RouterProfile, StorageBrokerHandle, Supervisor,
+    run_dashboard,
 };
 use toloo::transport::{
     FRAME_TYPE_DATA, FrameHeader, RelayConfig, ResumeBody, build_responder,
@@ -37,6 +38,7 @@ Options:
   --port <port>                      Public/listen port (default: 443)
   --profile <server|router>          Device-slot profile (default: server)
   --max-devices-per-identity <n>     Override device-slot limit (default: 4 / 2)
+  --allowed-pks <pks>                Comma-separated allowed public keys (private relay; filters flags & 0x20)
   --tui                              Show the ratatui operator dashboard
   --out <path>                       keygen output file (default: relay.key)
   -h, --help                         Show this help
@@ -52,6 +54,7 @@ struct Options {
     port: Option<u16>,
     profile: RouterProfile,
     max_devices: Option<usize>,
+    allowed_pks: Option<String>,
     tui: bool,
     out: Option<PathBuf>,
 }
@@ -67,6 +70,7 @@ impl Default for Options {
             port: None,
             profile: RouterProfile::Server,
             max_devices: None,
+            allowed_pks: None,
             tui: false,
             out: None,
         }
@@ -89,6 +93,7 @@ struct Shared {
     tui: Arc<RwLock<DashboardStats>>,
     session_counter: AtomicU64,
     tcp_mask: u16,
+    policy: PrivateRelayPolicy,
 }
 
 struct UdpSession {
@@ -180,6 +185,7 @@ fn parse_command() -> Result<Command, String> {
                         .map_err(|_| "invalid --max-devices-per-identity".to_string())?,
                 );
             }
+            "--allowed-pks" => options.allowed_pks = Some(next_value(&mut iter, "--allowed-pks")?),
             "--out" => options.out = Some(PathBuf::from(next_value(&mut iter, "--out")?)),
             other => return Err(format!("unknown option `{other}`")),
         }
@@ -283,6 +289,13 @@ fn run_daemon(options: Options) -> Result<(), String> {
     let tcp =
         TcpListener::bind(&bind).map_err(|error| format!("cannot bind TCP {bind}: {error}"))?;
     let tcp_mask = tcp_length_mask(&config.stealth);
+    let policy = match &options.allowed_pks {
+        Some(value) => {
+            let keys = PrivateRelayPolicy::parse_allowed(value)?;
+            PrivateRelayPolicy::with_allowed(keys)
+        }
+        None => PrivateRelayPolicy::public(),
+    };
     let shared = Arc::new(Shared {
         config,
         router: Mutex::new(router),
@@ -291,6 +304,7 @@ fn run_daemon(options: Options) -> Result<(), String> {
         tui: tui_stats.clone(),
         session_counter: AtomicU64::new(1),
         tcp_mask,
+        policy,
     });
 
     let udp_shared = shared.clone();
@@ -492,9 +506,11 @@ fn run_udp_loop(shared: Arc<Shared>, socket: UdpSocket) {
                         let _ = socket.send_to(&response_packet, addr);
                     }
                 }
-            } else {
+            } else if shared.policy.admits(&payload) {
                 let _ = shared.broker.accept_batch(vec![payload], now_ms());
                 publish_stats(&shared);
+            } else {
+                increment_dropped(&shared);
             }
         } else if packet.len() >= 4 && packet[..4] == magic[2].to_le_bytes() {
             let _ = ResumeBody::decode_packet(packet, magic[2]);
@@ -570,9 +586,11 @@ fn handle_tcp_connection(shared: Arc<Shared>, mut stream: TcpStream) {
                                 write_tcp_packet(&mut stream, &response_packet, shared.tcp_mask);
                         }
                     }
-                } else {
+                } else if shared.policy.admits(&payload) {
                     let _ = shared.broker.accept_batch(vec![payload], now_ms());
                     publish_stats(&shared);
+                } else {
+                    increment_dropped(&shared);
                 }
             } else if packet.len() >= 4 && packet[..4] == magic[2].to_le_bytes() {
                 let _ = ResumeBody::decode_packet(&packet, magic[2]);

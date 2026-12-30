@@ -7,6 +7,7 @@
 pub mod asset;
 pub mod budget;
 pub mod envelope;
+pub mod identity;
 pub mod payload;
 pub mod private;
 pub mod registry;
@@ -24,16 +25,21 @@ pub use budget::{
 };
 pub use envelope::{
     EID_LEN, ENVELOPE_SHELL_BYTES, EVENT_HEADER_BYTES, EVENT_MAX_PAYLOAD_BYTES, Envelope,
-    EnvelopeError, EventEnvelope, EventHeader, FLAG_BURN_AFTER_READ, FLAG_EPHEMERAL_NO_STORE,
-    FLAG_HAS_REPLY, FLAG_IS_BOT_SENDER, FLAG_RESERVED_MASK, FLAG_SPONSORED,
-    INNER_FLAG_BURN_AFTER_READ, MAX_ENVELOPE_BYTES, MAX_FUTURE_SKEW_MS, MAX_PAYLOAD_BYTES,
-    MAX_REPORT_ENVELOPE_BYTES, MAX_TIMESTAMP_SKEW_MS, PROTOCOL_VERSION, REPORT_FLAG_ANONYMOUS,
-    REPORT_FLAG_SIGNED, REPORT_PREFIX_BYTES, STATEMENT_MAX_PAYLOAD_BYTES, STATEMENT_PREFIX_BYTES,
-    StatementEnvelope, StatementHeader, build_depth1_envelope, build_statement_envelope,
-    compute_eid, depth1_digest, depth2_digest, depth3_digest, mine_pow, open_report_body,
-    parse_envelope, parse_event_envelope, parse_event_envelope_any, parse_report_envelope,
-    parse_statement_envelope, pow_leading_zero_bits, seal_report_body, sign_depth1, sign_depth2,
-    sign_depth3, verify_depth1_batch,
+    EnvelopeError, EventEnvelope, EventHeader, FLAG_AD_SPONSORED, FLAG_BURN_AFTER_READ,
+    FLAG_EPHEMERAL_NO_STORE, FLAG_HAS_REPLY, FLAG_IS_BOT_SENDER, FLAG_RESERVED_MASK,
+    FLAG_SPONSORED, INNER_FLAG_BURN_AFTER_READ, MAX_ENVELOPE_BYTES, MAX_FUTURE_SKEW_MS,
+    MAX_PAYLOAD_BYTES, MAX_REPORT_ENVELOPE_BYTES, MAX_TIMESTAMP_SKEW_MS, PROTOCOL_VERSION,
+    REPORT_FLAG_ANONYMOUS, REPORT_FLAG_SIGNED, REPORT_PREFIX_BYTES, STATEMENT_MAX_PAYLOAD_BYTES,
+    STATEMENT_PREFIX_BYTES, StatementEnvelope, StatementHeader, build_depth1_envelope,
+    build_statement_envelope, compute_eid, depth1_digest, depth2_digest, depth3_digest, mine_pow,
+    open_report_body, parse_envelope, parse_event_envelope, parse_event_envelope_any,
+    parse_report_envelope, parse_statement_envelope, pow_leading_zero_bits, seal_report_body,
+    sign_depth1, sign_depth2, sign_depth3, verify_depth1_batch,
+};
+pub use identity::{
+    AffiliationRecord, IDENTITY_HEADER_BYTES, IDENTITY_MAX_TERM_MS, IDENTITY_MIN_TERM_MS,
+    IDENTITY_YEAR_MS, IdentityDirectory, IdentityError, IdentityKind, IdentityRecord,
+    IdentityVerdict, MAX_IDENTITY_DISPLAY_NAME_BYTES, MAX_IDENTITY_HANDLE_BYTES,
 };
 pub use payload::{PayloadError, validate_event_payload, validate_statement_payload};
 pub use private::{
@@ -57,12 +63,13 @@ pub use types::{
     AccessMode, EnvelopeClass, FlagError, MAX_MEDIA_GROUP_ITEMS, MEDIA_KIND_AUDIO,
     MEDIA_KIND_DOCUMENT, MEDIA_KIND_PHOTO, MEDIA_KIND_VIDEO, MESSAGE_FRAMING_BYTES, MemberRole,
     RETENTION_LRU_MINS, TYPE_APP_MARKET, TYPE_ASSET_MARKET, TYPE_CALL_SIGNAL, TYPE_CONTACT_CARD,
-    TYPE_CURATOR_LIST, TYPE_LOCATION, TYPE_MESSAGE, TYPE_POLL, TYPE_POLL_VOTE, TYPE_PRIVATE,
-    TYPE_REACTION, TYPE_RELAY_ANNOUNCE, TYPE_REPORT_ABUSE, TYPE_REPORT_BUG, TYPE_REPORT_FAULT,
-    TYPE_REPORT_MANUAL, TYPE_REPORT_TELEMETRY, TYPE_ROOM_ANNOUNCE, TYPE_ROOM_FORK,
-    TYPE_ROOM_MEMBER, TYPE_ROOM_META, TYPE_ROOM_PIN, TYPE_ROOM_ROTATE, TYPE_ROOM_RULES,
-    TYPE_ROOM_STATE_CHECKPOINT, TYPE_STICKER, TYPE_TOMBSTONE, TYPE_TRUST_FLAG, TYPE_TRUST_VOUCH,
-    TYPE_USER_META, TYPE_USER_STATUS, TypeId, UNCOMMITTED_TTL_MS, validate_unknown_event_flags,
+    TYPE_CURATOR_LIST, TYPE_IDENTITY, TYPE_LOCATION, TYPE_MESSAGE, TYPE_POLL, TYPE_POLL_VOTE,
+    TYPE_PRIVATE, TYPE_REACTION, TYPE_RELAY_ANNOUNCE, TYPE_REPORT_ABUSE, TYPE_REPORT_BUG,
+    TYPE_REPORT_FAULT, TYPE_REPORT_MANUAL, TYPE_REPORT_TELEMETRY, TYPE_ROOM_ANNOUNCE,
+    TYPE_ROOM_FORK, TYPE_ROOM_MEMBER, TYPE_ROOM_META, TYPE_ROOM_PIN, TYPE_ROOM_ROTATE,
+    TYPE_ROOM_RULES, TYPE_ROOM_STATE_CHECKPOINT, TYPE_STICKER, TYPE_TOMBSTONE, TYPE_TRUST_FLAG,
+    TYPE_TRUST_VOUCH, TYPE_USER_META, TYPE_USER_STATUS, TypeId, UNCOMMITTED_TTL_MS,
+    validate_unknown_event_flags,
 };
 pub use validation::{ValidationError, parse_validated_envelope};
 

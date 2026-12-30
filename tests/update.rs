@@ -1,7 +1,5 @@
 use ed25519_dalek::SigningKey;
-use toloo::config::{
-    DEFAULT_UPSTREAM_URL, DEVELOPER_IDENTITY, RELEASE_HEAD_FILE, RELEASE_PROOF_FILE,
-};
+use toloo::config::{DEFAULT_UPSTREAM_URL, RELEASE_HEAD_FILE, RELEASE_PROOF_FILE, RELEASE_SIGNER};
 use toloo::update::{
     AcceptedRelease, RELEASE_HEAD_FORMAT, ReleaseAsset, ReleaseHead, ReleaseProof, ReleaseVersion,
     UpdateError, encode_hex, sign_release_head, verify_asset, verify_release_head,
@@ -48,7 +46,7 @@ fn release_head(epoch: u64, previous: Option<[u8; 32]>) -> ReleaseHead {
 fn config_identity_matches_developer_public_key() {
     assert!(DEFAULT_UPSTREAM_URL.starts_with("https://github.com/"));
     assert_eq!(
-        encode_hex(&DEVELOPER_IDENTITY),
+        encode_hex(&RELEASE_SIGNER),
         "55b953a961ecf4290910f4da3f0b731aa04de43c7893ccaa407adbd312085cf2"
     );
 }
@@ -287,11 +285,11 @@ fn release_cli_uses_compiled_identity_and_rejects_wrong_keys() {
             "--proof-out",
             proof_path.to_str().unwrap(),
         ])
-        .env("TOLOO_DEVELOPER_PRIVATE_KEY", encode_hex(&[7u8; 32]))
+        .env("TOLOO_RELEASE_SIGNER_PRIVATE_KEY", encode_hex(&[7u8; 32]))
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("does not match DEVELOPER_IDENTITY"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not match RELEASE_SIGNER"));
 
     // A head signed for the fixture identity fails verification against the
     // compiled developer identity.

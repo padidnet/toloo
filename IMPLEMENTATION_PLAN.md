@@ -50,7 +50,7 @@ The implementation keeps independently versioned layers:
 
 ```text
 src/
-├── config.rs               # Developer identity + default upstream/mirror config
+├── config.rs               # ReleaseSigner identity + default upstream/mirror config
 ├── protocol/               # Data protocol: envelope shell, types, registry,
 │                           #   schema engine, signatures, encryption, budgets
 ├── api/                    # Request/API layer: Hello/capabilities, sync,
@@ -77,7 +77,7 @@ Dependency direction:
   developer identity from `config.rs`.
 - `server`/`client` compose layers and own local state.
 
-## 3. Developer identity and release proof model
+## 3. ReleaseSigner identity and release proof model
 
 ### 3.1 Identity
 
@@ -86,14 +86,14 @@ key is compiled into `src/config.rs`:
 
 ```rust
 // src/config.rs
-pub const DEVELOPER_IDENTITY: [u8; 32] = [/* 32-byte Ed25519 public key */];
+pub const RELEASE_SIGNER: [u8; 32] = [/* 32-byte Ed25519 public key */];
 pub const DEFAULT_UPSTREAM_URL: &str =
     "https://github.com/padidnet/toloo/releases/latest/download";
 ```
 
 Rules:
 
-- Third-party implementations replace `DEVELOPER_IDENTITY` (one identity line;
+- Third-party implementations replace `RELEASE_SIGNER` (one identity line;
   upstream URL is independently configurable).
 - The private key is stored only in GitHub Actions secrets as a normal Toloo
   identity seed/private key. Signing happens only in CI or an offline release
@@ -110,7 +110,7 @@ There is no `lastupdate` file. The only authoritative version announcement is a
 signed release head. Each GitHub release includes:
 
 - `release-head.json` — canonical deterministic JSON manifest
-- `release-head.sig` — detached Ed25519 signature by `DEVELOPER_IDENTITY`
+- `release-head.sig` — detached Ed25519 signature by `RELEASE_SIGNER`
 - all platform assets referenced by the head
 - checksum proof inside the signed head (BLAKE3 per asset)
 
@@ -155,7 +155,7 @@ Verification:
 1. Decode/canonicalize the head deterministically; reject ambiguous JSON,
    unknown fields unless explicitly allowed, duplicate keys, and oversized
    heads.
-2. Verify Ed25519 signature with the compiled `DEVELOPER_IDENTITY`.
+2. Verify Ed25519 signature with the compiled `RELEASE_SIGNER`.
 3. Verify monotonic `epoch` against the local accepted head and chain via
    `previous_head_blake3`; reject equal/older epochs and rollback attempts.
 4. Verify every selected asset's `blake3` and `size`.
@@ -173,15 +173,15 @@ Update the release workflow to:
 1. Build all release assets.
 2. Compute BLAKE3 hashes for all assets.
 3. Generate canonical `release-head.json` for the release.
-4. Sign the head with `TOLOO_DEVELOPER_PRIVATE_KEY` from GitHub Actions secrets
+4. Sign the head with `TOLOO_RELEASE_SIGNER_PRIVATE_KEY` from GitHub Actions secrets
    (a normal Toloo identity key; never committed).
 5. Upload `release-head.json`, `release-head.sig`, and assets to the GitHub
    release.
 6. Add a CI verification job that verifies the signed head and every asset using
    the public key compiled in `config.rs`.
 
-A third-party implementation changes `DEVELOPER_IDENTITY` in `config.rs`, sets
-its own `TOLOO_DEVELOPER_PRIVATE_KEY`, and publishes its own signed heads. No
+A third-party implementation changes `RELEASE_SIGNER` in `config.rs`, sets
+its own `TOLOO_RELEASE_SIGNER_PRIVATE_KEY`, and publishes its own signed heads. No
 other verification code changes are required.
 
 ## 4. Data-protocol forward compatibility
@@ -205,7 +205,7 @@ Ship a bundled `types.json` (or canonical equivalent) with every binary:
 - `format_version`, `protocol_version`, `minimum_engine_version`, `epoch`,
   `previous_epoch_hash`, type definitions and declarative payload schemas,
   developer signature.
-- Verify signature against `DEVELOPER_IDENTITY` on installation/startup.
+- Verify signature against `RELEASE_SIGNER` on installation/startup.
 - Reject malformed, redefined, rolled-back, or engine-incompatible registries.
 - Store the accepted registry atomically with a rollback copy.
 - Registry updates can be delivered by update heads, API exchange, `.toloo`
@@ -387,7 +387,7 @@ Rules:
 1. Supervisor polls signed release head from configured upstream and/or
    user-configured mirror URLs every 15 minutes with jitter and conditional HTTP
    caching (`ETag`/`If-None-Match`).
-2. Verify signature against `DEVELOPER_IDENTITY`, epoch/monotonicity, previous
+2. Verify signature against `RELEASE_SIGNER`, epoch/monotonicity, previous
    hash, compatibility ranges, and asset hash/size.
 3. Download selected artifact to a private temp directory; verify BLAKE3/size
    again after download.
@@ -452,11 +452,11 @@ Acceptance:
 - Strict rejection tests cover unknown/unassigned type IDs, invalid classes,
   malformed payloads.
 
-### M1 — Developer identity, release head, and signing workflow
+### M1 — ReleaseSigner identity, release head, and signing workflow
 
 Tasks:
 
-- Add `src/config.rs` with `DEVELOPER_IDENTITY` and default upstream URL.
+- Add `src/config.rs` with `RELEASE_SIGNER` and default upstream URL.
 - Add `src/update/` release-head codec/canonicalization/signature
   verification (Ed25519, domain-separated).
 - Add release signing CLI/helper used only in CI/offline release process.
@@ -465,7 +465,7 @@ Tasks:
 
 Acceptance:
 
-- CI verifies an example release head against `DEVELOPER_IDENTITY`.
+- CI verifies an example release head against `RELEASE_SIGNER`.
 - Tampered head/asset/rollback/wrong signer/unknown fields tests fail closed.
 - Changing one identity line is sufficient for a third-party implementation to
   validate its own signed head.
@@ -580,7 +580,7 @@ Add GitHub Actions jobs/tests for:
 
 - No executable action from an unsigned or invalidly signed file.
 - No `lastupdate` timestamp trust; only signed release heads with monotonic
-  epoch/chain and pinned `DEVELOPER_IDENTITY`.
+  epoch/chain and pinned `RELEASE_SIGNER`.
 - Release head signature domain is distinct from event/statement signatures.
 - Registry and type IDs are append-only; no ID reuse/redefinition.
 - Unknown types are never applied to authoritative state.
@@ -588,7 +588,7 @@ Add GitHub Actions jobs/tests for:
   authoritative storage.
 - One writer for storage pool/index; no concurrent mmap mutation.
 - Package-managed binaries are not overwritten by self-update.
-- Developer private key stays in CI/offline release infrastructure; no runtime
+- ReleaseSigner private key stays in CI/offline release infrastructure; no runtime
   key material on clients/servers.
 
 ## 10. Rollout order

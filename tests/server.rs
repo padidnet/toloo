@@ -310,7 +310,7 @@ mod quarantine {
         ));
         assert!(1_800_000_500_000 > NOW + MAX_FUTURE_SKEW_MS);
 
-        let reserved = envelope_with_flags(&key, 0x000C, b"flags", 0x0020);
+        let reserved = envelope_with_flags(&key, 0x000C, b"flags", 0x0040);
         assert!(matches!(
             store.offer(&reserved, NOW),
             Err(QuarantineError::Envelope(
@@ -1911,3 +1911,55 @@ const TEST_IDENTITY: [u8; 32] = [
     0xea, 0x4a, 0x6c, 0x63, 0xe2, 0x9c, 0x52, 0x0a, 0xbe, 0xf5, 0x50, 0x7b, 0x13, 0x2e, 0xc5, 0xf9,
     0x95, 0x47, 0x76, 0xae, 0xbe, 0xbe, 0x7b, 0x92, 0x42, 0x1e, 0xea, 0x69, 0x14, 0x46, 0xd2, 0x2c,
 ];
+
+mod relay_policy {
+    use ed25519_dalek::SigningKey;
+    use toloo::protocol::envelope::{EventHeader, FLAG_AD_SPONSORED, build_depth1_envelope};
+    use toloo::protocol::types::TYPE_MESSAGE;
+    use toloo::server::PrivateRelayPolicy;
+
+    fn message(key: &SigningKey, flags: u16) -> Vec<u8> {
+        let mut header = EventHeader {
+            event_type: TYPE_MESSAGE,
+            flags,
+            timestamp_ms: 1_800_000_000_000,
+            room_or_tag: [0x22; 32],
+            ..Default::default()
+        };
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&2u16.to_le_bytes());
+        payload.extend_from_slice(b"hi");
+        payload.push(0);
+        payload.push(0);
+        build_depth1_envelope(&mut header, &payload, key, 0).unwrap()
+    }
+
+    #[test]
+    fn private_relay_filters_ad_flag_and_enforces_allowed_pks() {
+        let allowed_key = SigningKey::from_bytes(&[31u8; 32]);
+        let other_key = SigningKey::from_bytes(&[32u8; 32]);
+        let allowed_pk = allowed_key.verifying_key().to_bytes();
+        let allowed_hex = toloo::api::encode_hex(&allowed_pk);
+
+        let keys =
+            PrivateRelayPolicy::parse_allowed(&format!(" {allowed_hex} , {allowed_hex} ")).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert!(PrivateRelayPolicy::parse_allowed("abcd").is_err());
+        assert!(PrivateRelayPolicy::parse_allowed(" , ").is_err());
+
+        let policy = PrivateRelayPolicy::with_allowed(keys);
+        assert!(policy.is_private());
+        assert!(policy.admits(&message(&allowed_key, 0)));
+        assert!(!policy.admits(&message(&allowed_key, FLAG_AD_SPONSORED)));
+        assert!(!policy.admits(&message(&other_key, 0)));
+        assert!(!policy.admits(b"x"));
+
+        let public = PrivateRelayPolicy::public();
+        assert!(!public.is_private());
+        assert!(public.admits(&message(&other_key, 0)));
+        assert!(public.admits(&message(&other_key, FLAG_AD_SPONSORED)));
+        assert!(toloo::protocol::envelope::has_ad_sponsored_flag(
+            FLAG_AD_SPONSORED
+        ));
+    }
+}

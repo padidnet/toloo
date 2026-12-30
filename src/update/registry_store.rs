@@ -57,7 +57,7 @@ pub struct RegistryStore {
 impl RegistryStore {
     /// Open a store using the compiled-in developer identity.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, RegistryStoreError> {
-        Self::open_with_identity(dir, &crate::config::DEVELOPER_IDENTITY)
+        Self::open_with_identity(dir, &crate::config::RELEASE_SIGNER)
     }
 
     /// Open a store verifying documents against an explicit identity.
@@ -103,7 +103,7 @@ impl RegistryStore {
         &mut self,
         document_bytes: &[u8],
     ) -> Result<&VerifiedRegistry, RegistryStoreError> {
-        self.accept_with_identity(document_bytes, &crate::config::DEVELOPER_IDENTITY)
+        self.accept_with_identity(document_bytes, &crate::config::RELEASE_SIGNER)
     }
 
     /// Same as [`Self::accept`] with an explicit verification identity.

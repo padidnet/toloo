@@ -13,6 +13,7 @@ use crate::api::{
     decode_hex, encode_hex, local_hello,
 };
 use crate::protocol::envelope::{Envelope, EnvelopeError, FLAG_EPHEMERAL_NO_STORE};
+use crate::protocol::identity::{IdentityDirectory, IdentityError};
 use crate::protocol::registry::verify_registry;
 use crate::protocol::types::{EnvelopeClass, TypeId};
 use crate::protocol::validation::{ValidationError, parse_validated_envelope};
@@ -41,6 +42,7 @@ pub enum RelayEngineError {
     Pool(PoolError),
     Quarantine(QuarantineError),
     RegistryStore(RegistryStoreError),
+    Identity(IdentityError),
 }
 
 impl fmt::Display for RelayEngineError {
@@ -52,6 +54,7 @@ impl fmt::Display for RelayEngineError {
             Self::Pool(error) => write!(f, "storage pool error: {error}"),
             Self::Quarantine(error) => write!(f, "quarantine error: {error}"),
             Self::RegistryStore(error) => write!(f, "registry store error: {error}"),
+            Self::Identity(error) => write!(f, "identity validation error: {error}"),
         }
     }
 }
@@ -94,6 +97,12 @@ impl From<RegistryStoreError> for RelayEngineError {
     }
 }
 
+impl From<IdentityError> for RelayEngineError {
+    fn from(error: IdentityError) -> Self {
+        Self::Identity(error)
+    }
+}
+
 const MAX_CACHED_HEADS: usize = 16;
 const MAX_CACHED_ARTIFACTS: usize = 16;
 const MAX_PENDING_ASSEMBLIES: usize = 64;
@@ -132,32 +141,54 @@ pub struct RelayEngine {
     cached_artifacts: BTreeMap<String, Vec<u8>>,
     software_version: String,
     developer_identity: [u8; 32],
+    identity_issuer: [u8; 32],
+    identities: IdentityDirectory,
 }
 
 impl RelayEngine {
-    /// Open a relay engine using the compiled developer identity.
+    /// Open a relay engine using the compiled ReleaseSigner and IdentityIssuer.
     pub fn open(
         pool_path: impl AsRef<Path>,
         capacity: u64,
         registry_dir: impl AsRef<Path>,
         quarantine_path: impl AsRef<Path>,
     ) -> Result<Self, RelayEngineError> {
-        Self::open_with_identity(
+        Self::open_with_identities(
             pool_path,
             capacity,
             registry_dir,
             quarantine_path,
-            crate::config::DEVELOPER_IDENTITY,
+            crate::config::RELEASE_SIGNER,
+            crate::config::IDENTITY_ISSUER,
         )
     }
 
-    /// Open a relay engine verifying documents with an explicit identity.
+    /// Open a relay engine with an explicit ReleaseSigner identity.
     pub fn open_with_identity(
         pool_path: impl AsRef<Path>,
         capacity: u64,
         registry_dir: impl AsRef<Path>,
         quarantine_path: impl AsRef<Path>,
         developer_identity: [u8; 32],
+    ) -> Result<Self, RelayEngineError> {
+        Self::open_with_identities(
+            pool_path,
+            capacity,
+            registry_dir,
+            quarantine_path,
+            developer_identity,
+            crate::config::IDENTITY_ISSUER,
+        )
+    }
+
+    /// Open a relay engine with explicit ReleaseSigner and IdentityIssuer keys.
+    pub fn open_with_identities(
+        pool_path: impl AsRef<Path>,
+        capacity: u64,
+        registry_dir: impl AsRef<Path>,
+        quarantine_path: impl AsRef<Path>,
+        developer_identity: [u8; 32],
+        identity_issuer: [u8; 32],
     ) -> Result<Self, RelayEngineError> {
         let registry = RegistryStore::open_with_identity(registry_dir, &developer_identity)?;
         let pool_path = pool_path.as_ref();
@@ -182,6 +213,8 @@ impl RelayEngine {
             cached_artifacts: BTreeMap::new(),
             software_version: env!("CARGO_PKG_VERSION").to_owned(),
             developer_identity,
+            identity_issuer,
+            identities: IdentityDirectory::default(),
         })
     }
 
@@ -208,6 +241,11 @@ impl RelayEngine {
     /// Mutable quarantine store for broker flush/maintenance.
     pub fn quarantine_mut(&mut self) -> &mut QuarantineStore {
         &mut self.quarantine
+    }
+
+    /// Offline verified Identity/affiliation directory.
+    pub fn identities(&self) -> &IdentityDirectory {
+        &self.identities
     }
 
     /// Build this relay's `Hello` message for the current registry state.
@@ -252,6 +290,10 @@ impl RelayEngine {
                     if event.header.flags & FLAG_EPHEMERAL_NO_STORE != 0 {
                         return Ok(EnvelopeDisposition::Ephemeral { id: event.eid() });
                     }
+                }
+                Envelope::Identity(identity) => {
+                    let issuer = self.identity_issuer;
+                    self.identities.ingest(identity.clone(), &issuer, now_ms)?;
                 }
                 Envelope::Statement(statement) => {
                     statement.validate(now_ms)?;

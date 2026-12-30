@@ -3,8 +3,8 @@
 use core::fmt;
 
 use crate::protocol::envelope::{
-    FLAG_BURN_AFTER_READ, FLAG_EPHEMERAL_NO_STORE, FLAG_HAS_REPLY, FLAG_RESERVED_MASK,
-    FLAG_SPONSORED,
+    FLAG_AD_SPONSORED, FLAG_BURN_AFTER_READ, FLAG_EPHEMERAL_NO_STORE, FLAG_HAS_REPLY,
+    FLAG_RESERVED_MASK, FLAG_SPONSORED,
 };
 
 /// Relays retain uncommitted Depth 1 drafts for five minutes.
@@ -50,6 +50,8 @@ pub const TYPE_CALL_SIGNAL: u16 = 0x000A;
 pub const TYPE_USER_META: u16 = 0x0101;
 /// Identity: personal status/story pin.
 pub const TYPE_USER_STATUS: u16 = 0x0102;
+/// Identity: self-signed, optionally IdentityIssuer-cosigned and affiliated profile snapshot.
+pub const TYPE_IDENTITY: u16 = 0x0103;
 
 /// Trust: vouch for a target public key.
 pub const TYPE_TRUST_VOUCH: u16 = 0x0201;
@@ -152,6 +154,7 @@ pub enum TypeId {
     CallSignal,
     UserMeta,
     UserStatus,
+    Identity,
     TrustVouch,
     TrustFlag,
     CuratorList,
@@ -189,6 +192,7 @@ impl TypeId {
             TYPE_CALL_SIGNAL => Some(Self::CallSignal),
             TYPE_USER_META => Some(Self::UserMeta),
             TYPE_USER_STATUS => Some(Self::UserStatus),
+            TYPE_IDENTITY => Some(Self::Identity),
             TYPE_TRUST_VOUCH => Some(Self::TrustVouch),
             TYPE_TRUST_FLAG => Some(Self::TrustFlag),
             TYPE_CURATOR_LIST => Some(Self::CuratorList),
@@ -227,6 +231,7 @@ impl TypeId {
             Self::CallSignal => TYPE_CALL_SIGNAL,
             Self::UserMeta => TYPE_USER_META,
             Self::UserStatus => TYPE_USER_STATUS,
+            Self::Identity => TYPE_IDENTITY,
             Self::TrustVouch => TYPE_TRUST_VOUCH,
             Self::TrustFlag => TYPE_TRUST_FLAG,
             Self::CuratorList => TYPE_CURATOR_LIST,
@@ -262,7 +267,7 @@ impl TypeId {
             | Self::Poll
             | Self::PollVote
             | Self::CallSignal => EnvelopeClass::Event,
-            Self::UserMeta | Self::UserStatus => EnvelopeClass::User,
+            Self::UserMeta | Self::UserStatus | Self::Identity => EnvelopeClass::User,
             Self::TrustVouch | Self::TrustFlag | Self::CuratorList => EnvelopeClass::Trust,
             Self::RoomMeta
             | Self::RoomRules
@@ -378,6 +383,8 @@ pub enum FlagError {
     ReplyUnsupported,
     /// `SPONSORED` requires Message depth-2 room authority.
     SponsoredRequiresRoomAuthority,
+    /// Ad / Sponsored badge flag is only valid on Message envelopes.
+    AdRequiresMessage,
     /// `CallSignal` requires `EPHEMERAL_NO_STORE`.
     CallSignalRequiresEphemeral,
     /// The event ID is not in the Protocol 1.0 registry.
@@ -396,6 +403,7 @@ impl fmt::Display for FlagError {
             Self::SponsoredRequiresRoomAuthority => {
                 "SPONSORED requires a Message with depth-2 room authority"
             }
+            Self::AdRequiresMessage => "Ad/Sponsored flag is only valid on Message events",
             Self::CallSignalRequiresEphemeral => "CallSignal requires EPHEMERAL_NO_STORE",
             Self::UnknownEvent => "unknown event type",
         })
@@ -445,6 +453,9 @@ pub fn validate_flags(
     }
     if flags & FLAG_SPONSORED != 0 && (ty != TypeId::Message || !has_depth2) {
         return Err(FlagError::SponsoredRequiresRoomAuthority);
+    }
+    if flags & FLAG_AD_SPONSORED != 0 && ty != TypeId::Message {
+        return Err(FlagError::AdRequiresMessage);
     }
     if ty == TypeId::CallSignal && flags & FLAG_EPHEMERAL_NO_STORE == 0 {
         return Err(FlagError::CallSignalRequiresEphemeral);

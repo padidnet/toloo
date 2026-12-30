@@ -147,7 +147,7 @@ mod envelope {
 
         let (_, bytes) = build(
             EventHeader {
-                flags: 0x0020,
+                flags: 0x0040,
                 timestamp_ms: 1_800_000_000_000,
                 ..Default::default()
             },
