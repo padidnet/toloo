@@ -7810,7 +7810,7 @@ dependencies = [
 
 [[package]]
 name = "toloo"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "chacha20poly1305",
