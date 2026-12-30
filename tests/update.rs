@@ -45,12 +45,11 @@ fn release_head(epoch: u64, previous: Option<[u8; 32]>) -> ReleaseHead {
 }
 
 #[test]
-fn config_identity_matches_test_key() {
+fn config_identity_matches_developer_public_key() {
     assert!(DEFAULT_UPSTREAM_URL.starts_with("https://github.com/"));
     assert_eq!(
-        DEVELOPER_IDENTITY,
-        test_key().verifying_key().to_bytes(),
-        "update the test fixture or DEVELOPER_IDENTITY consistently"
+        encode_hex(&DEVELOPER_IDENTITY),
+        "55b953a961ecf4290910f4da3f0b731aa04de43c7893ccaa407adbd312085cf2"
     );
 }
 
@@ -58,7 +57,7 @@ fn config_identity_matches_test_key() {
 fn signed_release_head_roundtrips_and_rejects_tampering() {
     let head = release_head(1, None);
     let (head_bytes, proof_bytes) = sign_release_head(&head, &test_key()).unwrap();
-    let verified = verify_release_head(&head_bytes, &proof_bytes, &DEVELOPER_IDENTITY).unwrap();
+    let verified = verify_release_head(&head_bytes, &proof_bytes, &TEST_IDENTITY).unwrap();
     assert_eq!(verified.head, head);
     assert_eq!(verified.canonical_bytes, head.canonical_bytes().unwrap());
 
@@ -66,7 +65,7 @@ fn signed_release_head_roundtrips_and_rejects_tampering() {
     let mut spaced = head_bytes.clone();
     spaced.insert(0, b' ');
     assert!(matches!(
-        verify_release_head(&spaced, &proof_bytes, &DEVELOPER_IDENTITY),
+        verify_release_head(&spaced, &proof_bytes, &TEST_IDENTITY),
         Err(UpdateError::Json(_)) | Err(UpdateError::NonCanonical)
     ));
 
@@ -77,7 +76,7 @@ fn signed_release_head_roundtrips_and_rejects_tampering() {
         .unwrap();
     mutated[position] = b'2';
     assert_eq!(
-        verify_release_head(&mutated, &proof_bytes, &DEVELOPER_IDENTITY),
+        verify_release_head(&mutated, &proof_bytes, &TEST_IDENTITY),
         Err(UpdateError::HeadHashMismatch)
     );
 
@@ -85,11 +84,11 @@ fn signed_release_head_roundtrips_and_rejects_tampering() {
     let other_head = release_head(2, None);
     let (other_bytes, other_proof) = sign_release_head(&other_head, &test_key()).unwrap();
     assert_eq!(
-        verify_release_head(&other_bytes, &proof_bytes, &DEVELOPER_IDENTITY),
+        verify_release_head(&other_bytes, &proof_bytes, &TEST_IDENTITY),
         Err(UpdateError::HeadHashMismatch)
     );
     assert_eq!(
-        verify_release_head(&head_bytes, &other_proof, &DEVELOPER_IDENTITY),
+        verify_release_head(&head_bytes, &other_proof, &TEST_IDENTITY),
         Err(UpdateError::HeadHashMismatch)
     );
 
@@ -108,7 +107,7 @@ fn release_proof_parses_canonically() {
     let (_, proof_bytes) = sign_release_head(&head, &test_key()).unwrap();
     let proof = ReleaseProof::parse(&proof_bytes).unwrap();
     assert_eq!(proof.format, RELEASE_HEAD_FORMAT);
-    assert_eq!(proof.signer, encode_hex(&DEVELOPER_IDENTITY));
+    assert_eq!(proof.signer, encode_hex(&TEST_IDENTITY));
     assert_eq!(
         proof.signature.len(),
         128,
@@ -120,7 +119,7 @@ fn release_proof_parses_canonically() {
 fn transition_requires_monotonic_epoch_and_previous_hash() {
     let head1 = release_head(1, None);
     let (bytes1, proof1) = sign_release_head(&head1, &test_key()).unwrap();
-    let verified1 = verify_release_head(&bytes1, &proof1, &DEVELOPER_IDENTITY).unwrap();
+    let verified1 = verify_release_head(&bytes1, &proof1, &TEST_IDENTITY).unwrap();
     let accepted1 = verify_transition(None, &verified1.head, verified1.digest).unwrap();
     assert_eq!(
         accepted1,
@@ -133,7 +132,7 @@ fn transition_requires_monotonic_epoch_and_previous_hash() {
 
     let head2 = release_head(2, Some(verified1.digest));
     let (bytes2, proof2) = sign_release_head(&head2, &test_key()).unwrap();
-    let verified2 = verify_release_head(&bytes2, &proof2, &DEVELOPER_IDENTITY).unwrap();
+    let verified2 = verify_release_head(&bytes2, &proof2, &TEST_IDENTITY).unwrap();
     let accepted2 = verify_transition(Some(&accepted1), &verified2.head, verified2.digest).unwrap();
     assert_eq!(accepted2.epoch, 2);
 
@@ -222,20 +221,20 @@ fn invalid_release_heads_fail_structure_checks() {
 fn third_party_identity_validates_its_own_signed_release_head() {
     let alt_key = SigningKey::from_bytes(&[9u8; 32]);
     let alt_identity = alt_key.verifying_key().to_bytes();
-    assert_ne!(alt_identity, DEVELOPER_IDENTITY);
+    assert_ne!(alt_identity, TEST_IDENTITY);
 
     let head = release_head(1, None);
     let (head_bytes, proof_bytes) = sign_release_head(&head, &alt_key).unwrap();
     let verified = verify_release_head(&head_bytes, &proof_bytes, &alt_identity).unwrap();
     assert_eq!(verified.head, head);
     assert_eq!(
-        verify_release_head(&head_bytes, &proof_bytes, &DEVELOPER_IDENTITY),
+        verify_release_head(&head_bytes, &proof_bytes, &TEST_IDENTITY),
         Err(UpdateError::WrongSigner)
     );
 }
 
 #[test]
-fn release_cli_signs_and_verifies_canonical_heads() {
+fn release_cli_uses_compiled_identity_and_rejects_wrong_keys() {
     let exe = env!("CARGO_BIN_EXE_toloo-release");
     let base = std::env::temp_dir().join(format!(
         "toloo-release-cli-{}-{}",
@@ -251,11 +250,19 @@ fn release_cli_signs_and_verifies_canonical_heads() {
     std::fs::write(&asset_path, asset_bytes).unwrap();
     let head_path = base.join(RELEASE_HEAD_FILE);
     let proof_path = base.join(RELEASE_PROOF_FILE);
-
     let asset_spec = format!(
         "server.tar.gz|linux-x86_64-musl|releases/download/v1.0.0/server.tar.gz|{}",
         asset_path.display()
     );
+
+    let version = std::process::Command::new(exe)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(version.status.success());
+    assert!(String::from_utf8_lossy(&version.stdout).contains("toloo-release "));
+
+    // The fixture seed does not match the compiled developer identity.
     let output = std::process::Command::new(exe)
         .args([
             "build-head",
@@ -283,20 +290,16 @@ fn release_cli_signs_and_verifies_canonical_heads() {
         .env("TOLOO_DEVELOPER_PRIVATE_KEY", encode_hex(&[7u8; 32]))
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "build-head failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let head_bytes = std::fs::read(&head_path).unwrap();
-    let proof_bytes = std::fs::read(&proof_path).unwrap();
-    let verified = verify_release_head(&head_bytes, &proof_bytes, &DEVELOPER_IDENTITY).unwrap();
-    assert_eq!(verified.head.epoch, 7);
-    assert_eq!(verified.head.version, "1.0.0");
-    assert_eq!(verified.head.assets.len(), 1);
-    verify_asset(&verified.head.assets[0], asset_bytes).unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not match DEVELOPER_IDENTITY"));
 
-    let verify_output = std::process::Command::new(exe)
+    // A head signed for the fixture identity fails verification against the
+    // compiled developer identity.
+    let head = release_head(1, None);
+    let (head_bytes, proof_bytes) = sign_release_head(&head, &test_key()).unwrap();
+    std::fs::write(&head_path, &head_bytes).unwrap();
+    std::fs::write(&proof_path, &proof_bytes).unwrap();
+    let verified = std::process::Command::new(exe)
         .args([
             "verify",
             "--head",
@@ -308,51 +311,12 @@ fn release_cli_signs_and_verifies_canonical_heads() {
         ])
         .output()
         .unwrap();
-    assert!(
-        verify_output.status.success(),
-        "verify failed: {}",
-        String::from_utf8_lossy(&verify_output.stderr)
-    );
-
-    // Tampered asset fails verification.
-    std::fs::write(&asset_path, b"tampered").unwrap();
-    let tampered = std::process::Command::new(exe)
-        .args([
-            "verify",
-            "--head",
-            head_path.to_str().unwrap(),
-            "--proof",
-            proof_path.to_str().unwrap(),
-            "--asset",
-            &format!("server.tar.gz={}", asset_path.display()),
-        ])
-        .output()
-        .unwrap();
-    assert!(!tampered.status.success());
-
-    // Wrong signing seed cannot produce a head for the compiled identity.
-    let wrong_key = std::process::Command::new(exe)
-        .args([
-            "build-head",
-            "--kind",
-            "server",
-            "--epoch",
-            "8",
-            "--version",
-            "1.0.1",
-            "--previous",
-            "none",
-            "--asset",
-            &asset_spec,
-            "--out",
-            base.join("wrong-head.json").to_str().unwrap(),
-            "--proof-out",
-            base.join("wrong-proof.json").to_str().unwrap(),
-        ])
-        .env("TOLOO_DEVELOPER_PRIVATE_KEY", encode_hex(&[9u8; 32]))
-        .output()
-        .unwrap();
-    assert!(!wrong_key.status.success());
+    assert!(!verified.status.success());
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+const TEST_IDENTITY: [u8; 32] = [
+    0xea, 0x4a, 0x6c, 0x63, 0xe2, 0x9c, 0x52, 0x0a, 0xbe, 0xf5, 0x50, 0x7b, 0x13, 0x2e, 0xc5, 0xf9,
+    0x95, 0x47, 0x76, 0xae, 0xbe, 0xbe, 0x7b, 0x92, 0x42, 0x1e, 0xea, 0x69, 0x14, 0x46, 0xd2, 0x2c,
+];

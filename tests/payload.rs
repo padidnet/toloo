@@ -1,5 +1,4 @@
 use ed25519_dalek::SigningKey;
-use toloo::config::DEVELOPER_IDENTITY;
 use toloo::protocol::asset::AssetSource;
 use toloo::protocol::envelope::{
     EventHeader, FLAG_HAS_REPLY, build_depth1_envelope, build_statement_envelope,
@@ -274,7 +273,7 @@ fn registry_aware_pipeline_validates_core_and_dynamic_payloads() {
         Err(ValidationError::Payload(_))
     ));
 
-    let baseline = verify_baseline_registry(&DEVELOPER_IDENTITY).unwrap();
+    let baseline = verify_baseline_registry(&TEST_IDENTITY).unwrap();
     let payload = RegistryPayload {
         format: REGISTRY_FORMAT,
         protocol_version: 1,
@@ -295,7 +294,7 @@ fn registry_aware_pipeline_validates_core_and_dynamic_payloads() {
         }],
     };
     let registry_bytes = sign_registry(&payload, &key).unwrap();
-    let registry = verify_registry(&registry_bytes, &DEVELOPER_IDENTITY).unwrap();
+    let registry = verify_registry(&registry_bytes, &TEST_IDENTITY).unwrap();
     let mut header = EventHeader {
         event_type: 0x000B,
         timestamp_ms: 1_800_000_000_000,
@@ -314,3 +313,8 @@ fn registry_aware_pipeline_validates_core_and_dynamic_payloads() {
         Err(ValidationError::Registry(_))
     ));
 }
+
+const TEST_IDENTITY: [u8; 32] = [
+    0xea, 0x4a, 0x6c, 0x63, 0xe2, 0x9c, 0x52, 0x0a, 0xbe, 0xf5, 0x50, 0x7b, 0x13, 0x2e, 0xc5, 0xf9,
+    0x95, 0x47, 0x76, 0xae, 0xbe, 0xbe, 0x7b, 0x92, 0x42, 0x1e, 0xea, 0x69, 0x14, 0x46, 0xd2, 0x2c,
+];

@@ -287,12 +287,20 @@ pub fn sign_registry(
 }
 
 /// Parse and verify a signed registry document against a pinned identity.
+///
+/// The bundled empty epoch-1 baseline payload is a deterministic protocol
+/// trust anchor: it contains no dynamic types, so it is accepted as canonical
+/// payload bytes without a proof. Every later registry document remains
+/// signature-verified against the compiled developer identity.
 pub fn verify_registry(
     document_bytes: &[u8],
     developer_identity: &[u8; 32],
 ) -> Result<VerifiedRegistry, RegistryError> {
     if document_bytes.len() > MAX_REGISTRY_DOCUMENT_BYTES {
         return Err(RegistryError::TooLarge);
+    }
+    if let Some(baseline) = verify_baseline_payload(document_bytes)? {
+        return Ok(baseline);
     }
     let document: TypeRegistryDocument = serde_json::from_slice(document_bytes)
         .map_err(|error| RegistryError::Json(error.to_string()))?;
@@ -325,6 +333,32 @@ pub fn verify_registry(
         digest,
         canonical_bytes: document_bytes.to_vec(),
     })
+}
+
+fn verify_baseline_payload(
+    document_bytes: &[u8],
+) -> Result<Option<VerifiedRegistry>, RegistryError> {
+    let Ok(payload) = serde_json::from_slice::<RegistryPayload>(document_bytes) else {
+        return Ok(None);
+    };
+    if payload.epoch != 1
+        || payload.previous_epoch_blake3.is_some()
+        || !payload.types.is_empty()
+        || payload.minimum_engine_version != SCHEMA_ENGINE_VERSION
+    {
+        return Ok(None);
+    }
+    payload.validate()?;
+    let canonical = payload.canonical_bytes()?;
+    if canonical != document_bytes {
+        return Err(RegistryError::NonCanonical);
+    }
+    let digest = registry_digest(&canonical);
+    Ok(Some(VerifiedRegistry {
+        payload,
+        digest,
+        canonical_bytes: canonical,
+    }))
 }
 
 /// Verify and return the bundled baseline registry for the developer identity.

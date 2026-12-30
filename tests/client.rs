@@ -507,7 +507,6 @@ mod quarantine {
     use ed25519_dalek::SigningKey;
     use toloo::client::quarantine::*;
     use toloo::client::store::LocalStore;
-    use toloo::config::DEVELOPER_IDENTITY;
     use toloo::protocol::envelope::{
         EventHeader, FLAG_EPHEMERAL_NO_STORE, build_depth1_envelope, parse_event_envelope_any,
     };
@@ -567,7 +566,7 @@ mod quarantine {
             types,
         };
         let bytes = sign_registry(&payload, &key).unwrap();
-        verify_registry(&bytes, &DEVELOPER_IDENTITY).unwrap()
+        verify_registry(&bytes, &crate::TEST_IDENTITY).unwrap()
     }
 
     #[test]
@@ -624,7 +623,7 @@ mod quarantine {
         let store = LocalStore::open(&path).unwrap();
         let quarantine = ClientQuarantine::new(&store, config);
         assert_eq!(quarantine.stats().unwrap().records, 3);
-        let baseline = verify_baseline_registry(&DEVELOPER_IDENTITY).unwrap();
+        let baseline = verify_baseline_registry(&crate::TEST_IDENTITY).unwrap();
         let registry2 = signed_registry(
             2,
             Some(baseline.digest),
@@ -1142,3 +1141,8 @@ mod cli_and_paths {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+const TEST_IDENTITY: [u8; 32] = [
+    0xea, 0x4a, 0x6c, 0x63, 0xe2, 0x9c, 0x52, 0x0a, 0xbe, 0xf5, 0x50, 0x7b, 0x13, 0x2e, 0xc5, 0xf9,
+    0x95, 0x47, 0x76, 0xae, 0xbe, 0xbe, 0x7b, 0x92, 0x42, 0x1e, 0xea, 0x69, 0x14, 0x46, 0xd2, 0x2c,
+];

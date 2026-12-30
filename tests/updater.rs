@@ -7,7 +7,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
-use toloo::config::DEVELOPER_IDENTITY;
 use toloo::update::fetch::{FetchError, resolve_source_url};
 use toloo::update::{
     FetchResponse, Fetcher, HttpFetcher, RELEASE_HEAD_FILE, RELEASE_PROOF_FILE, ReleaseAsset,
@@ -260,7 +259,7 @@ fn build_head(
         assets: vec![asset],
     };
     let (head_bytes, proof_bytes) = sign_release_head(&head, &test_key()).unwrap();
-    let digest = verify_release_head(&head_bytes, &proof_bytes, &DEVELOPER_IDENTITY)
+    let digest = verify_release_head(&head_bytes, &proof_bytes, &TEST_IDENTITY)
         .unwrap()
         .digest;
     (head, head_bytes, proof_bytes, digest)
@@ -321,6 +320,7 @@ fn poller_verifies_conditional_cache_and_persists_accepted_chain() {
     );
     config.upstream_url = server.base("upstream");
     config.mirror_urls.clear();
+    config.developer_identity = TEST_IDENTITY;
 
     let mut poller = http_poller(config.clone());
     let first = poller.poll(1).unwrap();
@@ -433,6 +433,7 @@ fn poller_rejects_conflicts_rollbacks_tampering_and_reports_no_source() {
     );
     config.upstream_url = server.base("upstream");
     config.mirror_urls = vec![server.base("mirror-a"), server.base("mirror-b")];
+    config.developer_identity = TEST_IDENTITY;
     let mut poller = http_poller(config.clone());
     let outcome = poller.poll(1).unwrap();
     assert!(outcome.changed);
@@ -519,6 +520,7 @@ fn download_stage_install_rollback_prune_and_fail_closed() {
     );
     config.upstream_url = server.base("upstream");
     config.mirror_urls = vec![server.base("mirror-a")];
+    config.developer_identity = TEST_IDENTITY;
     let mut poller = http_poller(config.clone());
     let first = poller.poll(1).unwrap();
     assert!(first.changed);
@@ -590,8 +592,7 @@ fn download_stage_install_rollback_prune_and_fail_closed() {
     // Version compatibility and upgrade-path checks fail before download.
     let (_hv, head_v2_bytes, proof_v2_bytes, _) =
         build_head(3, None, "1.2.0", 2, "artifact3.bin", b"v3");
-    let verified_v2 =
-        verify_release_head(&head_v2_bytes, &proof_v2_bytes, &DEVELOPER_IDENTITY).unwrap();
+    let verified_v2 = verify_release_head(&head_v2_bytes, &proof_v2_bytes, &TEST_IDENTITY).unwrap();
     assert!(matches!(
         poller.download_and_stage(&verified_v2),
         Err(UpdaterError::UnsupportedProtocolVersion { .. })
@@ -600,8 +601,7 @@ fn download_stage_install_rollback_prune_and_fail_closed() {
     let mut current_config = config.clone();
     current_config.current_version = ReleaseVersion::parse("1.0.0").unwrap();
     let current_poller = http_poller(current_config);
-    let verified_head1 =
-        verify_release_head(&head1_bytes, &proof1_bytes, &DEVELOPER_IDENTITY).unwrap();
+    let verified_head1 = verify_release_head(&head1_bytes, &proof1_bytes, &TEST_IDENTITY).unwrap();
     assert!(matches!(
         current_poller.download_and_stage(&verified_head1),
         Err(UpdaterError::AlreadyCurrent { .. })
@@ -656,6 +656,7 @@ fn memory_fetcher_poll_handles_missing_sources() {
     );
     config.upstream_url = "https://updates.example.test/releases".to_owned();
     config.mirror_urls.clear();
+    config.developer_identity = TEST_IDENTITY;
     let mut poller = UpdatePoller::new(config, Box::new(fetcher)).unwrap();
     assert!(matches!(
         poller.poll(1),
@@ -663,3 +664,8 @@ fn memory_fetcher_poll_handles_missing_sources() {
     ));
     let _ = std::fs::remove_dir_all(&base);
 }
+
+const TEST_IDENTITY: [u8; 32] = [
+    0xea, 0x4a, 0x6c, 0x63, 0xe2, 0x9c, 0x52, 0x0a, 0xbe, 0xf5, 0x50, 0x7b, 0x13, 0x2e, 0xc5, 0xf9,
+    0x95, 0x47, 0x76, 0xae, 0xbe, 0xbe, 0x7b, 0x92, 0x42, 0x1e, 0xea, 0x69, 0x14, 0x46, 0xd2, 0x2c,
+];

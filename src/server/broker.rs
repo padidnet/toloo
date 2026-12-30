@@ -112,7 +112,8 @@ impl StorageBrokerHandle {
         })
     }
 
-    /// Open persistent storage paths and start the broker thread.
+    /// Open persistent storage paths and start the broker thread using the
+    /// compiled developer identity.
     pub fn open(
         pool_path: impl AsRef<std::path::Path>,
         capacity: u64,
@@ -120,6 +121,25 @@ impl StorageBrokerHandle {
         quarantine_path: impl AsRef<std::path::Path>,
     ) -> Result<Self, BrokerError> {
         let engine = RelayEngine::open(pool_path, capacity, registry_dir, quarantine_path)?;
+        Self::start(engine)
+    }
+
+    /// Open persistent storage paths verifying documents against an explicit
+    /// developer identity.
+    pub fn open_with_identity(
+        pool_path: impl AsRef<std::path::Path>,
+        capacity: u64,
+        registry_dir: impl AsRef<std::path::Path>,
+        quarantine_path: impl AsRef<std::path::Path>,
+        developer_identity: [u8; 32],
+    ) -> Result<Self, BrokerError> {
+        let engine = RelayEngine::open_with_identity(
+            pool_path,
+            capacity,
+            registry_dir,
+            quarantine_path,
+            developer_identity,
+        )?;
         Self::start(engine)
     }
 

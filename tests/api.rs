@@ -1,6 +1,5 @@
 use ed25519_dalek::SigningKey;
 use toloo::api::*;
-use toloo::config::DEVELOPER_IDENTITY;
 use toloo::protocol::envelope::{EventHeader, build_depth1_envelope};
 use toloo::protocol::registry::{
     REGISTRY_FORMAT, RegistryPayload, TypeDefinition, TypeStatus, sign_registry, verify_registry,
@@ -13,7 +12,7 @@ fn test_key() -> SigningKey {
 }
 
 fn baseline() -> toloo::protocol::registry::VerifiedRegistry {
-    toloo::protocol::registry::verify_baseline_registry(&DEVELOPER_IDENTITY).unwrap()
+    toloo::protocol::registry::verify_baseline_registry(&TEST_IDENTITY).unwrap()
 }
 
 fn local() -> Hello {
@@ -43,7 +42,7 @@ fn big_registry_document() -> (Vec<u8>, [u8; 32]) {
         }],
     };
     let bytes = sign_registry(&payload, &test_key()).unwrap();
-    let verified = verify_registry(&bytes, &DEVELOPER_IDENTITY).unwrap();
+    let verified = verify_registry(&bytes, &TEST_IDENTITY).unwrap();
     assert!(bytes.len() > MAX_API_CHUNK_BYTES);
     (bytes, verified.digest)
 }
@@ -275,7 +274,7 @@ fn registry_transfer_assembles_chunks_and_verifies_document() {
     assert!(assembly.is_complete());
     let rebuilt = assembly.finish().unwrap();
     assert_eq!(rebuilt, document);
-    let verified = verify_registry(&rebuilt, &DEVELOPER_IDENTITY).unwrap();
+    let verified = verify_registry(&rebuilt, &TEST_IDENTITY).unwrap();
     assert_eq!(encode_hex(&verified.digest), hash);
     assert_eq!(verified.payload.epoch, 2);
 
@@ -738,3 +737,8 @@ fn messages_reject_unknown_fields_and_trailing_json() {
         Err(ApiError::Json(_)) | Err(ApiError::NonCanonical)
     ));
 }
+
+const TEST_IDENTITY: [u8; 32] = [
+    0xea, 0x4a, 0x6c, 0x63, 0xe2, 0x9c, 0x52, 0x0a, 0xbe, 0xf5, 0x50, 0x7b, 0x13, 0x2e, 0xc5, 0xf9,
+    0x95, 0x47, 0x76, 0xae, 0xbe, 0xbe, 0x7b, 0x92, 0x42, 0x1e, 0xea, 0x69, 0x14, 0x46, 0xd2, 0x2c,
+];

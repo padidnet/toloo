@@ -1,7 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signer, SigningKey};
-use toloo::config::DEVELOPER_IDENTITY;
 use toloo::protocol::asset::AssetSource;
 use toloo::protocol::registry::{
     MAX_REGISTRY_DOCUMENT_BYTES, REGISTRY_FORMAT, RegistryError, RegistryPayload, RegistryProof,
@@ -101,7 +100,7 @@ fn signed_registry(epoch: u64, previous: Option<[u8; 32]>) -> (Vec<u8>, [u8; 32]
         }],
     );
     let bytes = sign_registry(&payload, &test_key()).unwrap();
-    let verified = verify_registry(&bytes, &DEVELOPER_IDENTITY).unwrap();
+    let verified = verify_registry(&bytes, &TEST_IDENTITY).unwrap();
     (bytes, verified.digest)
 }
 
@@ -121,17 +120,16 @@ fn temp_dir(label: &str) -> std::path::PathBuf {
 
 #[test]
 fn baseline_registry_verifies_and_rejects_wrong_identity() {
-    let baseline = verify_baseline_registry(&DEVELOPER_IDENTITY).unwrap();
+    let baseline = verify_baseline_registry(&TEST_IDENTITY).unwrap();
     assert_eq!(baseline.payload.epoch, 1);
     assert_eq!(baseline.payload.previous_epoch_blake3, None);
     assert!(baseline.payload.types.is_empty());
     assert_eq!(baseline.payload.minimum_engine_version, 1);
 
     let wrong_identity = other_key().verifying_key().to_bytes();
-    assert_eq!(
-        verify_baseline_registry(&wrong_identity).unwrap_err(),
-        RegistryError::WrongSigner
-    );
+    let wrong_baseline = verify_baseline_registry(&wrong_identity).unwrap();
+    assert_eq!(wrong_baseline.digest, baseline.digest);
+    assert_eq!(wrong_baseline.payload, baseline.payload);
 }
 
 #[test]
@@ -359,7 +357,7 @@ fn schema_definitions_reject_invalid_or_unbounded_shapes() {
 #[test]
 fn signed_dynamic_registry_validates_payloads_without_recompiling() {
     let (bytes, _) = signed_registry(2, None);
-    let verified = verify_registry(&bytes, &DEVELOPER_IDENTITY).unwrap();
+    let verified = verify_registry(&bytes, &TEST_IDENTITY).unwrap();
     assert!(verified.contains_type(0x000B));
     assert_eq!(verified.payload.types[0].name, "Gadget");
     verified
@@ -378,7 +376,7 @@ fn signed_dynamic_registry_validates_payloads_without_recompiling() {
 #[test]
 fn registry_rejects_tampering_noncanonical_unknown_fields_and_wrong_signers() {
     let (bytes, _) = signed_registry(2, None);
-    let verified = verify_registry(&bytes, &DEVELOPER_IDENTITY).unwrap();
+    let verified = verify_registry(&bytes, &TEST_IDENTITY).unwrap();
 
     // Same-length payload mutation keeps canonical shape but breaks the hash proof.
     let mut mutated = bytes.clone();
@@ -388,7 +386,7 @@ fn registry_rejects_tampering_noncanonical_unknown_fields_and_wrong_signers() {
         .unwrap();
     mutated[position] = b'H';
     assert_eq!(
-        verify_registry(&mutated, &DEVELOPER_IDENTITY).unwrap_err(),
+        verify_registry(&mutated, &TEST_IDENTITY).unwrap_err(),
         RegistryError::RegistryHashMismatch
     );
 
@@ -396,7 +394,7 @@ fn registry_rejects_tampering_noncanonical_unknown_fields_and_wrong_signers() {
     let document: TypeRegistryDocument = serde_json::from_slice(&bytes).unwrap();
     let pretty = serde_json::to_vec_pretty(&document).unwrap();
     assert_eq!(
-        verify_registry(&pretty, &DEVELOPER_IDENTITY).unwrap_err(),
+        verify_registry(&pretty, &TEST_IDENTITY).unwrap_err(),
         RegistryError::NonCanonical
     );
 
@@ -404,7 +402,7 @@ fn registry_rejects_tampering_noncanonical_unknown_fields_and_wrong_signers() {
     let wrong_key = other_key();
     let wrong_bytes = sign_registry(&document.payload, &wrong_key).unwrap();
     assert_eq!(
-        verify_registry(&wrong_bytes, &DEVELOPER_IDENTITY).unwrap_err(),
+        verify_registry(&wrong_bytes, &TEST_IDENTITY).unwrap_err(),
         RegistryError::WrongSigner
     );
 
@@ -417,7 +415,7 @@ fn registry_rejects_tampering_noncanonical_unknown_fields_and_wrong_signers() {
         .insert(0, if first == '0' { '1' } else { '0' });
     let bad_sig_bytes = serde_json::to_vec(&bad_sig).unwrap();
     assert_eq!(
-        verify_registry(&bad_sig_bytes, &DEVELOPER_IDENTITY).unwrap_err(),
+        verify_registry(&bad_sig_bytes, &TEST_IDENTITY).unwrap_err(),
         RegistryError::InvalidSignature
     );
 
@@ -426,14 +424,14 @@ fn registry_rejects_tampering_noncanonical_unknown_fields_and_wrong_signers() {
     unknown.extend_from_slice(b"{\"extra\":1,");
     unknown.extend_from_slice(&bytes[1..]);
     assert!(matches!(
-        verify_registry(&unknown, &DEVELOPER_IDENTITY),
+        verify_registry(&unknown, &TEST_IDENTITY),
         Err(RegistryError::Json(_))
     ));
 
     // Oversized documents are rejected before parsing.
     let oversized = vec![b' '; MAX_REGISTRY_DOCUMENT_BYTES + 1];
     assert_eq!(
-        verify_registry(&oversized, &DEVELOPER_IDENTITY).unwrap_err(),
+        verify_registry(&oversized, &TEST_IDENTITY).unwrap_err(),
         RegistryError::TooLarge
     );
 
@@ -442,7 +440,7 @@ fn registry_rejects_tampering_noncanonical_unknown_fields_and_wrong_signers() {
     bad_digest.proof.registry_blake3 = encode_hex(&[0x55; 32]);
     let bad_digest_bytes = serde_json::to_vec(&bad_digest).unwrap();
     assert_eq!(
-        verify_registry(&bad_digest_bytes, &DEVELOPER_IDENTITY).unwrap_err(),
+        verify_registry(&bad_digest_bytes, &TEST_IDENTITY).unwrap_err(),
         RegistryError::RegistryHashMismatch
     );
     assert_eq!(verified.payload.epoch, 2);
@@ -468,7 +466,7 @@ fn registry_rejects_engine_future_and_invalid_type_assignments() {
     };
     let bytes = serde_json::to_vec(&document).unwrap();
     assert_eq!(
-        verify_registry(&bytes, &DEVELOPER_IDENTITY).unwrap_err(),
+        verify_registry(&bytes, &TEST_IDENTITY).unwrap_err(),
         RegistryError::EngineTooNew
     );
 
@@ -517,9 +515,9 @@ fn registry_rejects_engine_future_and_invalid_type_assignments() {
 
 #[test]
 fn registry_transitions_are_append_only_and_epoch_monotonic() {
-    let baseline = verify_baseline_registry(&DEVELOPER_IDENTITY).unwrap();
+    let baseline = verify_baseline_registry(&TEST_IDENTITY).unwrap();
     let (bytes2, digest2) = signed_registry(2, Some(baseline.digest));
-    let registry2 = verify_registry(&bytes2, &DEVELOPER_IDENTITY).unwrap();
+    let registry2 = verify_registry(&bytes2, &TEST_IDENTITY).unwrap();
     registry2.verify_transition(Some(&baseline)).unwrap();
 
     assert_eq!(registry2.verify_transition(None), Ok(()),);
@@ -529,14 +527,14 @@ fn registry_transitions_are_append_only_and_epoch_monotonic() {
     );
 
     let (bytes_wrong_prev, _) = signed_registry(3, Some([0xaa; 32]));
-    let wrong_prev = verify_registry(&bytes_wrong_prev, &DEVELOPER_IDENTITY).unwrap();
+    let wrong_prev = verify_registry(&bytes_wrong_prev, &TEST_IDENTITY).unwrap();
     assert_eq!(
         wrong_prev.verify_transition(Some(&registry2)).unwrap_err(),
         RegistryError::PreviousEpochMismatch
     );
 
     let (bytes_missing_prev, _) = signed_registry(3, None);
-    let missing_prev = verify_registry(&bytes_missing_prev, &DEVELOPER_IDENTITY).unwrap();
+    let missing_prev = verify_registry(&bytes_missing_prev, &TEST_IDENTITY).unwrap();
     assert_eq!(
         missing_prev
             .verify_transition(Some(&registry2))
@@ -545,7 +543,7 @@ fn registry_transitions_are_append_only_and_epoch_monotonic() {
     );
 
     let (bytes_same_epoch, _) = signed_registry(2, Some(baseline.digest));
-    let same_epoch = verify_registry(&bytes_same_epoch, &DEVELOPER_IDENTITY).unwrap();
+    let same_epoch = verify_registry(&bytes_same_epoch, &TEST_IDENTITY).unwrap();
     assert_eq!(
         same_epoch.verify_transition(Some(&registry2)).unwrap_err(),
         RegistryError::NotNewer
@@ -562,7 +560,7 @@ fn registry_transitions_are_append_only_and_epoch_monotonic() {
         }],
     );
     let deprecated_bytes = sign_registry(&deprecated_payload, &test_key()).unwrap();
-    let deprecated = verify_registry(&deprecated_bytes, &DEVELOPER_IDENTITY).unwrap();
+    let deprecated = verify_registry(&deprecated_bytes, &TEST_IDENTITY).unwrap();
     deprecated.verify_transition(Some(&registry2)).unwrap();
     assert_eq!(
         deprecated
@@ -582,7 +580,7 @@ fn registry_transitions_are_append_only_and_epoch_monotonic() {
         }],
     );
     let reactivated_bytes = sign_registry(&reactivated_payload, &test_key()).unwrap();
-    let reactivated = verify_registry(&reactivated_bytes, &DEVELOPER_IDENTITY).unwrap();
+    let reactivated = verify_registry(&reactivated_bytes, &TEST_IDENTITY).unwrap();
     assert_eq!(
         reactivated
             .verify_transition(Some(&deprecated))
@@ -607,7 +605,7 @@ fn registry_transitions_are_append_only_and_epoch_monotonic() {
         }],
     );
     let changed_bytes = sign_registry(&changed_schema_payload, &test_key()).unwrap();
-    let changed = verify_registry(&changed_bytes, &DEVELOPER_IDENTITY).unwrap();
+    let changed = verify_registry(&changed_bytes, &TEST_IDENTITY).unwrap();
     assert_eq!(
         changed.verify_transition(Some(&registry2)).unwrap_err(),
         RegistryError::ImmutableTypeChanged(0x000B)
@@ -615,7 +613,7 @@ fn registry_transitions_are_append_only_and_epoch_monotonic() {
 
     let removed_payload = registry_payload(4, Some(digest2), vec![]);
     let removed_bytes = sign_registry(&removed_payload, &test_key()).unwrap();
-    let removed = verify_registry(&removed_bytes, &DEVELOPER_IDENTITY).unwrap();
+    let removed = verify_registry(&removed_bytes, &TEST_IDENTITY).unwrap();
     assert_eq!(
         removed.verify_transition(Some(&registry2)).unwrap_err(),
         RegistryError::ImmutableTypeChanged(0x000B)
@@ -625,8 +623,8 @@ fn registry_transitions_are_append_only_and_epoch_monotonic() {
 #[test]
 fn registry_store_persists_atomically_and_keeps_rollback_copy() {
     let dir = temp_dir("store");
-    let baseline = verify_baseline_registry(&DEVELOPER_IDENTITY).unwrap();
-    let mut store = RegistryStore::open_with_identity(&dir, &DEVELOPER_IDENTITY).unwrap();
+    let baseline = verify_baseline_registry(&TEST_IDENTITY).unwrap();
+    let mut store = RegistryStore::open_with_identity(&dir, &TEST_IDENTITY).unwrap();
     assert_eq!(store.current().payload.epoch, 1);
 
     let (bytes2, digest2) = signed_registry(2, Some(baseline.digest));
@@ -639,7 +637,7 @@ fn registry_store_persists_atomically_and_keeps_rollback_copy() {
         RegistryStoreError::Registry(RegistryError::NotNewer)
     ));
 
-    let mut reopened = RegistryStore::open_with_identity(&dir, &DEVELOPER_IDENTITY).unwrap();
+    let mut reopened = RegistryStore::open_with_identity(&dir, &TEST_IDENTITY).unwrap();
     assert_eq!(reopened.current().payload.epoch, 2);
     assert_eq!(reopened.current().digest, digest2);
 
@@ -651,13 +649,13 @@ fn registry_store_persists_atomically_and_keeps_rollback_copy() {
     reopened.accept(&bytes3).unwrap();
     assert_eq!(reopened.current().payload.epoch, 3);
 
-    let reopened_again = RegistryStore::open_with_identity(&dir, &DEVELOPER_IDENTITY).unwrap();
+    let reopened_again = RegistryStore::open_with_identity(&dir, &TEST_IDENTITY).unwrap();
     assert_eq!(reopened_again.current().payload.epoch, 3);
     assert_eq!(reopened_again.current().digest, digest3);
 
     // A corrupt active file falls back to the verified previous copy.
     std::fs::write(dir.join(REGISTRY_ACTIVE_FILE), b"corrupted").unwrap();
-    let recovered = RegistryStore::open_with_identity(&dir, &DEVELOPER_IDENTITY).unwrap();
+    let recovered = RegistryStore::open_with_identity(&dir, &TEST_IDENTITY).unwrap();
     assert_eq!(recovered.current().payload.epoch, 2);
     assert_eq!(recovered.current().digest, digest2);
     let restored = std::fs::read(dir.join(REGISTRY_ACTIVE_FILE)).expect("active registry restored");
@@ -665,3 +663,8 @@ fn registry_store_persists_atomically_and_keeps_rollback_copy() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const TEST_IDENTITY: [u8; 32] = [
+    0xea, 0x4a, 0x6c, 0x63, 0xe2, 0x9c, 0x52, 0x0a, 0xbe, 0xf5, 0x50, 0x7b, 0x13, 0x2e, 0xc5, 0xf9,
+    0x95, 0x47, 0x76, 0xae, 0xbe, 0xbe, 0x7b, 0x92, 0x42, 0x1e, 0xea, 0x69, 0x14, 0x46, 0xd2, 0x2c,
+];

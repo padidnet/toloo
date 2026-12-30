@@ -193,7 +193,6 @@ mod quarantine {
     use std::path::PathBuf;
 
     use ed25519_dalek::SigningKey;
-    use toloo::config::DEVELOPER_IDENTITY;
     use toloo::protocol::envelope::{
         EnvelopeError, EventHeader, FLAG_EPHEMERAL_NO_STORE, MAX_FUTURE_SKEW_MS,
         build_depth1_envelope, parse_event_envelope_any,
@@ -269,12 +268,12 @@ mod quarantine {
             types,
         };
         let bytes = sign_registry(&payload, &key).unwrap();
-        let verified = verify_registry(&bytes, &DEVELOPER_IDENTITY).unwrap();
+        let verified = verify_registry(&bytes, &crate::TEST_IDENTITY).unwrap();
         (bytes, verified)
     }
 
     fn registry_epoch2() -> (Vec<u8>, toloo::protocol::registry::VerifiedRegistry) {
-        let baseline = verify_baseline_registry(&DEVELOPER_IDENTITY).unwrap();
+        let baseline = verify_baseline_registry(&crate::TEST_IDENTITY).unwrap();
         signed_registry(
             2,
             Some(baseline.digest),
@@ -604,7 +603,6 @@ mod engine {
         OpaqueSyncRequest, RegistryGetRequest, RegistryTransfer, ValidationStatus, decode_hash32,
         decode_hex, decode_message, encode_hex, encode_message, negotiate,
     };
-    use toloo::config::DEVELOPER_IDENTITY;
     use toloo::protocol::envelope::{
         EventHeader, build_depth1_envelope, parse_envelope, parse_event_envelope_any,
     };
@@ -633,7 +631,14 @@ mod engine {
         let pool_path = base.with_extension("dat");
         let registry_dir = base.with_extension("registry");
         let quarantine_path = base.with_extension("quarantine");
-        RelayEngine::open(&pool_path, 1024 * 1024, &registry_dir, &quarantine_path).unwrap()
+        RelayEngine::open_with_identity(
+            &pool_path,
+            1024 * 1024,
+            &registry_dir,
+            &quarantine_path,
+            crate::TEST_IDENTITY,
+        )
+        .unwrap()
     }
 
     fn cleanup_engine(base: &PathBuf) {
@@ -670,7 +675,7 @@ mod engine {
             types,
         };
         let bytes = sign_registry(&payload, &key).unwrap();
-        let verified = verify_registry(&bytes, &DEVELOPER_IDENTITY).unwrap();
+        let verified = verify_registry(&bytes, &crate::TEST_IDENTITY).unwrap();
         (bytes, verified.digest)
     }
 
@@ -736,7 +741,7 @@ mod engine {
     fn hello_registry_fetch_and_signed_apply_work_offline() {
         let base = temp_base("registry");
         let mut engine = open_engine(&base);
-        let baseline = verify_baseline_registry(&DEVELOPER_IDENTITY).unwrap();
+        let baseline = verify_baseline_registry(&crate::TEST_IDENTITY).unwrap();
 
         let hello = engine.local_hello().unwrap();
         assert_eq!(hello.type_registry_epoch, 1);
@@ -857,7 +862,7 @@ mod engine {
         let base2 = temp_base("relay2");
         let mut relay1 = open_engine(&base1);
         let mut relay2 = open_engine(&base2);
-        let baseline = verify_baseline_registry(&DEVELOPER_IDENTITY).unwrap();
+        let baseline = verify_baseline_registry(&crate::TEST_IDENTITY).unwrap();
         let key_b = SigningKey::from_bytes(&[41u8; 32]);
         let key_c = SigningKey::from_bytes(&[42u8; 32]);
 
@@ -1026,7 +1031,6 @@ mod m5 {
 
     use ed25519_dalek::SigningKey;
     use toloo::api::{ApiMessage, RegistryTransfer, encode_hex};
-    use toloo::config::DEVELOPER_IDENTITY;
     use toloo::protocol::envelope::{
         EventHeader, build_depth1_envelope, parse_envelope, parse_event_envelope_any,
     };
@@ -1183,7 +1187,7 @@ mod m5 {
 
     fn registry_document() -> (Vec<u8>, String) {
         let key = SigningKey::from_bytes(&[7u8; 32]);
-        let baseline = verify_baseline_registry(&DEVELOPER_IDENTITY).unwrap();
+        let baseline = verify_baseline_registry(&crate::TEST_IDENTITY).unwrap();
         let payload = RegistryPayload {
             format: REGISTRY_FORMAT,
             protocol_version: 1,
@@ -1198,7 +1202,7 @@ mod m5 {
             }],
         };
         let bytes = sign_registry(&payload, &key).unwrap();
-        let verified = verify_registry(&bytes, &DEVELOPER_IDENTITY).unwrap();
+        let verified = verify_registry(&bytes, &crate::TEST_IDENTITY).unwrap();
         (bytes, encode_hex(&verified.digest))
     }
 
@@ -1208,9 +1212,14 @@ mod m5 {
         let pool_path = base.with_extension("dat");
         let registry_dir = base.with_extension("registry");
         let quarantine_path = base.with_extension("quarantine");
-        let broker =
-            StorageBrokerHandle::open(&pool_path, 4 * 1024 * 1024, &registry_dir, &quarantine_path)
-                .unwrap();
+        let broker = StorageBrokerHandle::open_with_identity(
+            &pool_path,
+            4 * 1024 * 1024,
+            &registry_dir,
+            &quarantine_path,
+            crate::TEST_IDENTITY,
+        )
+        .unwrap();
         assert_eq!(broker.stats().unwrap().registry_epoch, 1);
 
         let mut dynamic_ids = Vec::new();
@@ -1348,9 +1357,14 @@ mod m5 {
         let before_reopen = broker.stats().unwrap();
         broker.shutdown().unwrap();
 
-        let reopened =
-            StorageBrokerHandle::open(&pool_path, 4 * 1024 * 1024, &registry_dir, &quarantine_path)
-                .unwrap();
+        let reopened = StorageBrokerHandle::open_with_identity(
+            &pool_path,
+            4 * 1024 * 1024,
+            &registry_dir,
+            &quarantine_path,
+            crate::TEST_IDENTITY,
+        )
+        .unwrap();
         let after_reopen = reopened.stats().unwrap();
         assert_eq!(after_reopen.pool.envelope_count, 100);
         assert_eq!(after_reopen.registry_epoch, 2);
@@ -1368,7 +1382,6 @@ mod m6_peers {
         ApiMessage, ArtifactChunk, ArtifactOffer, ArtifactRequest, ChunkAssembly, HeadOffer,
         HeadPart, HeadRequest, MAX_API_CHUNK_BYTES, encode_hex,
     };
-    use toloo::config::DEVELOPER_IDENTITY;
     use toloo::server::RelayEngine;
     use toloo::update::{
         RELEASE_HEAD_FORMAT, ReleaseAsset, ReleaseHead, sign_release_head, verify_asset,
@@ -1392,8 +1405,14 @@ mod m6_peers {
         let pool_path = base.with_extension("dat");
         let registry_dir = base.with_extension("registry");
         let quarantine_path = base.with_extension("quarantine");
-        let mut relay =
-            RelayEngine::open(&pool_path, 1024 * 1024, &registry_dir, &quarantine_path).unwrap();
+        let mut relay = RelayEngine::open_with_identity(
+            &pool_path,
+            1024 * 1024,
+            &registry_dir,
+            &quarantine_path,
+            crate::TEST_IDENTITY,
+        )
+        .unwrap();
 
         let artifact_bytes: Vec<u8> = (0..2500u32).map(|value| (value % 251) as u8).collect();
         let asset = ReleaseAsset {
@@ -1420,7 +1439,8 @@ mod m6_peers {
         };
         let (head_bytes, proof_bytes) =
             sign_release_head(&head, &ed25519_dalek::SigningKey::from_bytes(&[7u8; 32])).unwrap();
-        let verified = verify_release_head(&head_bytes, &proof_bytes, &DEVELOPER_IDENTITY).unwrap();
+        let verified =
+            verify_release_head(&head_bytes, &proof_bytes, &crate::TEST_IDENTITY).unwrap();
 
         let push_head_part =
             |relay: &mut RelayEngine, request_id: u32, part: HeadPart, bytes: &[u8]| {
@@ -1496,7 +1516,7 @@ mod m6_peers {
         }
         let received_proof = proof_assembly.finish().unwrap();
         let received_verify =
-            verify_release_head(&head_bytes, &received_proof, &DEVELOPER_IDENTITY).unwrap();
+            verify_release_head(&head_bytes, &received_proof, &crate::TEST_IDENTITY).unwrap();
         assert_eq!(received_verify.digest, verified.digest);
 
         // Unknown epoch returns no chunks.
@@ -1647,7 +1667,6 @@ mod m6_coordinator {
     use std::sync::{Arc, Mutex};
 
     use ed25519_dalek::SigningKey;
-    use toloo::config::DEVELOPER_IDENTITY;
     use toloo::server::{ServerUpdateCoordinator, Supervisor, WorkerState};
     use toloo::update::fetch::{FetchError, FetchResponse, Fetcher};
     use toloo::update::{
@@ -1699,7 +1718,7 @@ mod m6_coordinator {
         };
         let (head_bytes, proof_bytes) =
             sign_release_head(&head, &SigningKey::from_bytes(&[7u8; 32])).unwrap();
-        let digest = verify_release_head(&head_bytes, &proof_bytes, &DEVELOPER_IDENTITY)
+        let digest = verify_release_head(&head_bytes, &proof_bytes, &crate::TEST_IDENTITY)
             .unwrap()
             .digest;
         (head_bytes, proof_bytes, digest)
@@ -1772,6 +1791,7 @@ mod m6_coordinator {
         );
         config.upstream_url = base_url.to_owned();
         config.mirror_urls.clear();
+        config.developer_identity = crate::TEST_IDENTITY;
         let fetcher = SharedFetcher {
             routes: routes.clone(),
         };
@@ -1886,3 +1906,8 @@ mod m6_coordinator {
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+const TEST_IDENTITY: [u8; 32] = [
+    0xea, 0x4a, 0x6c, 0x63, 0xe2, 0x9c, 0x52, 0x0a, 0xbe, 0xf5, 0x50, 0x7b, 0x13, 0x2e, 0xc5, 0xf9,
+    0x95, 0x47, 0x76, 0xae, 0xbe, 0xbe, 0x7b, 0x92, 0x42, 0x1e, 0xea, 0x69, 0x14, 0x46, 0xd2, 0x2c,
+];

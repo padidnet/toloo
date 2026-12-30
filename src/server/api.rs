@@ -12,7 +12,6 @@ use crate::api::{
     RegistryApplyResult, RegistryGetRequest, RegistryTransfer, ValidationStatus, decode_hash32,
     decode_hex, encode_hex, local_hello,
 };
-use crate::config::DEVELOPER_IDENTITY;
 use crate::protocol::envelope::{Envelope, EnvelopeError, FLAG_EPHEMERAL_NO_STORE};
 use crate::protocol::registry::verify_registry;
 use crate::protocol::types::{EnvelopeClass, TypeId};
@@ -132,17 +131,35 @@ pub struct RelayEngine {
     artifact_assemblies: HashMap<String, ChunkAssembly>,
     cached_artifacts: BTreeMap<String, Vec<u8>>,
     software_version: String,
+    developer_identity: [u8; 32],
 }
 
 impl RelayEngine {
-    /// Open a relay engine over persistent directories and storage files.
+    /// Open a relay engine using the compiled developer identity.
     pub fn open(
         pool_path: impl AsRef<Path>,
         capacity: u64,
         registry_dir: impl AsRef<Path>,
         quarantine_path: impl AsRef<Path>,
     ) -> Result<Self, RelayEngineError> {
-        let registry = RegistryStore::open(registry_dir)?;
+        Self::open_with_identity(
+            pool_path,
+            capacity,
+            registry_dir,
+            quarantine_path,
+            crate::config::DEVELOPER_IDENTITY,
+        )
+    }
+
+    /// Open a relay engine verifying documents with an explicit identity.
+    pub fn open_with_identity(
+        pool_path: impl AsRef<Path>,
+        capacity: u64,
+        registry_dir: impl AsRef<Path>,
+        quarantine_path: impl AsRef<Path>,
+        developer_identity: [u8; 32],
+    ) -> Result<Self, RelayEngineError> {
+        let registry = RegistryStore::open_with_identity(registry_dir, &developer_identity)?;
         let pool_path = pool_path.as_ref();
         let snapshot_path = pool_path.with_extension("snap");
         let pool = StoragePool::open_with_registry(
@@ -164,6 +181,7 @@ impl RelayEngine {
             artifact_assemblies: HashMap::new(),
             cached_artifacts: BTreeMap::new(),
             software_version: env!("CARGO_PKG_VERSION").to_owned(),
+            developer_identity,
         })
     }
 
@@ -386,7 +404,7 @@ impl RelayEngine {
             Ok(document) => document,
             Err(error) => return Ok(Some(rejected_result(&transfer, error.to_string()))),
         };
-        match verify_registry(&document, &DEVELOPER_IDENTITY) {
+        match verify_registry(&document, &self.developer_identity) {
             Ok(verified) => {
                 if verified.payload.epoch != transfer.epoch
                     || encode_hex(&verified.digest) != transfer.hash
@@ -491,7 +509,7 @@ impl RelayEngine {
             HeadPart::Proof => parts.proof = Some(bytes),
         }
         if let Some((head, proof)) = parts.head.clone().zip(parts.proof.clone()) {
-            match verify_release_head(&head, &proof, &DEVELOPER_IDENTITY) {
+            match verify_release_head(&head, &proof, &self.developer_identity) {
                 Ok(verified) if verified.head.epoch == offer.epoch => {
                     self.cached_heads.insert(
                         offer.epoch,

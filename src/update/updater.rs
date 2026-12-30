@@ -61,6 +61,8 @@ pub struct UpdateConfig {
     pub poll_interval_ms: u64,
     pub jitter_ms: u64,
     pub request_timeout_ms: u64,
+    /// Ed25519 identity used to verify signed heads (compiled developer by default).
+    pub developer_identity: [u8; 32],
     /// Package-managed deployments set this false: heads are still verified
     /// and staged for notification, but in-place replacement is disabled.
     pub self_replace_enabled: bool,
@@ -87,6 +89,7 @@ impl UpdateConfig {
             poll_interval_ms: DEFAULT_POLL_INTERVAL_MS,
             jitter_ms: DEFAULT_POLL_JITTER_MS,
             request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
+            developer_identity: DEVELOPER_IDENTITY,
             self_replace_enabled: true,
         }
     }
@@ -557,7 +560,7 @@ impl UpdatePoller {
             let head_bytes = decode_hex_bytes(&entry.head_hex)?;
             let proof_bytes = decode_hex_bytes(&entry.proof_hex)?;
             if let Ok(verified) =
-                verify_release_head(&head_bytes, &proof_bytes, &DEVELOPER_IDENTITY)
+                verify_release_head(&head_bytes, &proof_bytes, &self.config.developer_identity)
             {
                 return Ok(verified);
             }
@@ -582,7 +585,11 @@ impl UpdatePoller {
         } else {
             return Err(FetchError::Status(proof_response.status).into());
         };
-        let verified = verify_release_head(&head_response.body, &proof_bytes, &DEVELOPER_IDENTITY)?;
+        let verified = verify_release_head(
+            &head_response.body,
+            &proof_bytes,
+            &self.config.developer_identity,
+        )?;
         self.cache.insert(
             source.to_owned(),
             SourceCacheEntry {
