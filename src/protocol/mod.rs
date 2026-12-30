@@ -7,6 +7,7 @@
 pub mod asset;
 pub mod budget;
 pub mod envelope;
+pub mod payload;
 pub mod private;
 pub mod registry;
 pub mod schema;
@@ -34,6 +35,7 @@ pub use envelope::{
     parse_statement_envelope, pow_leading_zero_bits, seal_report_body, sign_depth1, sign_depth2,
     sign_depth3, verify_depth1_batch,
 };
+pub use payload::{PayloadError, validate_event_payload, validate_statement_payload};
 pub use private::{
     DM_TAG_EPOCH_MS, DecryptedPrivate, MAX_PRIVATE_INNER_BYTES, MAX_PRIVATE_PLAINTEXT_BYTES,
     MIN_PRIVATE_PAYLOAD_BYTES, PRIVATE_HINT_LEN, PRIVATE_INNER_HEADER_LEN, PRIVATE_OVERHEAD,

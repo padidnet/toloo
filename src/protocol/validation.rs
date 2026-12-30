@@ -6,6 +6,7 @@ use crate::protocol::envelope::{
     Envelope, EnvelopeError, parse_event_envelope_any, parse_report_envelope,
     parse_statement_envelope,
 };
+use crate::protocol::payload::{PayloadError, validate_event_payload, validate_statement_payload};
 use crate::protocol::registry::{RegistryError, VerifiedRegistry};
 use crate::protocol::types::{EnvelopeClass, TypeId};
 
@@ -13,6 +14,7 @@ use crate::protocol::types::{EnvelopeClass, TypeId};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ValidationError {
     Envelope(EnvelopeError),
+    Payload(PayloadError),
     Registry(RegistryError),
 }
 
@@ -20,6 +22,7 @@ impl fmt::Display for ValidationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Envelope(error) => write!(f, "envelope validation failed: {error}"),
+            Self::Payload(error) => write!(f, "core payload validation failed: {error}"),
             Self::Registry(error) => write!(f, "dynamic payload validation failed: {error}"),
         }
     }
@@ -30,6 +33,12 @@ impl std::error::Error for ValidationError {}
 impl From<EnvelopeError> for ValidationError {
     fn from(error: EnvelopeError) -> Self {
         Self::Envelope(error)
+    }
+}
+
+impl From<PayloadError> for ValidationError {
+    fn from(error: PayloadError) -> Self {
+        Self::Payload(error)
     }
 }
 
@@ -61,6 +70,8 @@ pub fn parse_validated_envelope<'a>(
             if TypeId::from_u16(type_id).is_none() {
                 let registry = registry.ok_or(EnvelopeError::InvalidEventType)?;
                 registry.validate_payload(type_id, envelope.payload)?;
+            } else {
+                validate_event_payload(type_id, envelope.header.flags, envelope.payload)?;
             }
             Ok(Envelope::Event(envelope))
         }
@@ -75,6 +86,7 @@ pub fn parse_validated_envelope<'a>(
         | EnvelopeClass::Directory => {
             let envelope = parse_statement_envelope(bytes)?;
             envelope.validate_static()?;
+            validate_statement_payload(type_id, envelope.payload)?;
             Ok(Envelope::Statement(envelope))
         }
     }

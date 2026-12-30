@@ -91,6 +91,10 @@ name = "updater"
 path = "tests/updater.rs"
 
 [[test]]
+name = "payload"
+path = "tests/payload.rs"
+
+[[test]]
 name = "server"
 path = "tests/server.rs"
 required-features = ["server"]

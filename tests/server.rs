@@ -25,7 +25,12 @@ mod pool {
             room_or_tag: [0x55; 32],
             ..Default::default()
         };
-        build_depth1_envelope(&mut header, text, key, 0).unwrap()
+        let mut payload = Vec::with_capacity(text.len() + 4);
+        payload.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        payload.extend_from_slice(text);
+        payload.push(0);
+        payload.push(0);
+        build_depth1_envelope(&mut header, &payload, key, 0).unwrap()
     }
 
     #[test]
@@ -106,10 +111,9 @@ mod pool {
         let path = temp_path("full");
         let mut pool = StoragePool::open_with_capacity(&path, 4096).unwrap();
         let key = SigningKey::from_bytes(&[11u8; 32]);
-        let envelope = make_envelope(&key, &[b'x'; 3800]);
+        let envelope = make_envelope(&key, &[b'x'; 3796]);
         assert!(pool.append_envelope(&envelope).is_ok());
-        let mut other_header = EventHeader::default();
-        let other = build_depth1_envelope(&mut other_header, b"x", &key, 0).unwrap();
+        let other = make_envelope(&key, b"");
         assert!(matches!(pool.append_envelope(&other), Err(PoolError::Full)));
         drop(pool);
         let _ = std::fs::remove_file(&path);
@@ -680,6 +684,15 @@ mod engine {
         build_depth1_envelope(&mut header, payload, key, 0).unwrap()
     }
 
+    fn message_payload(text: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(text.len() + 4);
+        payload.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        payload.extend_from_slice(text);
+        payload.push(0);
+        payload.push(0);
+        payload
+    }
+
     fn apply_chunks(
         engine: &mut RelayEngine,
         request_id: u32,
@@ -852,7 +865,12 @@ mod engine {
         let valid_b = envelope(&key_b, 0x000B, &valid_b_payload, 1_800_000_000_000);
         let invalid_b = envelope(&key_b, 0x000B, b"bad", 1_800_000_000_001);
         let later_c = envelope(&key_c, 0x000C, &[9u8], 1_800_000_000_002);
-        let core = envelope(&key_c, TYPE_MESSAGE, b"hello", 1_800_000_000_003);
+        let core = envelope(
+            &key_c,
+            TYPE_MESSAGE,
+            &message_payload(b"hello"),
+            1_800_000_000_003,
+        );
         let valid_b_id = parse_event_envelope_any(&valid_b).unwrap().eid();
         let invalid_b_id = parse_event_envelope_any(&invalid_b).unwrap().eid();
         let later_c_id = parse_event_envelope_any(&later_c).unwrap().eid();
@@ -1144,6 +1162,15 @@ mod m5 {
         assert_eq!(stats.active_sessions, 2);
     }
 
+    fn message_payload(text: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(text.len() + 4);
+        payload.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        payload.extend_from_slice(text);
+        payload.push(0);
+        payload.push(0);
+        payload
+    }
+
     fn schema_u32() -> Schema {
         Schema {
             fields: vec![FieldSchema {
@@ -1234,7 +1261,7 @@ mod m5 {
                             room_or_tag: [0x99; 32],
                             ..Default::default()
                         };
-                        let payload = index.to_le_bytes();
+                        let payload = message_payload(&index.to_le_bytes());
                         let bytes =
                             build_depth1_envelope(&mut header, &payload, &worker_key, 0).unwrap();
                         core_ids.push(parse_envelope(&bytes).unwrap().id());
