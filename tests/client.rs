@@ -502,3 +502,221 @@ mod store {
         let _ = std::fs::remove_file(path);
     }
 }
+
+mod quarantine {
+    use ed25519_dalek::SigningKey;
+    use toloo::client::quarantine::*;
+    use toloo::client::store::LocalStore;
+    use toloo::config::DEVELOPER_IDENTITY;
+    use toloo::protocol::envelope::{
+        EventHeader, FLAG_EPHEMERAL_NO_STORE, build_depth1_envelope, parse_event_envelope_any,
+    };
+    use toloo::protocol::registry::{
+        REGISTRY_FORMAT, RegistryPayload, TypeDefinition, TypeStatus, encode_hex, sign_registry,
+        verify_baseline_registry, verify_registry,
+    };
+    use toloo::protocol::schema::{FieldKind, FieldSchema, Schema};
+    use toloo::protocol::types::TYPE_MESSAGE;
+
+    const NOW: u64 = 1_800_000_100_000;
+
+    fn temp_db(suffix: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "toloo-client-quarantine-{}-{}-{}.redb",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            suffix
+        ))
+    }
+
+    fn envelope(key: &SigningKey, type_id: u16, payload: &[u8]) -> Vec<u8> {
+        let mut header = EventHeader {
+            event_type: type_id,
+            timestamp_ms: 1_800_000_000_000,
+            room_or_tag: [0x66; 32],
+            ..Default::default()
+        };
+        build_depth1_envelope(&mut header, payload, key, 0).unwrap()
+    }
+
+    fn schema_one(field: FieldKind) -> Schema {
+        Schema {
+            fields: vec![FieldSchema {
+                name: "value".to_owned(),
+                optional: false,
+                kind: field,
+            }],
+        }
+    }
+
+    fn signed_registry(
+        epoch: u64,
+        previous: Option<[u8; 32]>,
+        types: Vec<TypeDefinition>,
+    ) -> toloo::protocol::registry::VerifiedRegistry {
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let payload = RegistryPayload {
+            format: REGISTRY_FORMAT,
+            protocol_version: 1,
+            minimum_engine_version: 1,
+            epoch,
+            previous_epoch_blake3: previous.map(|digest| encode_hex(&digest)),
+            types,
+        };
+        let bytes = sign_registry(&payload, &key).unwrap();
+        verify_registry(&bytes, &DEVELOPER_IDENTITY).unwrap()
+    }
+
+    #[test]
+    fn client_quarantine_persists_bounds_and_promotes_after_registry_update() {
+        let path = temp_db("main");
+        let key = SigningKey::from_bytes(&[31u8; 32]);
+        let valid_payload = 7u32.to_le_bytes();
+        let valid = envelope(&key, 0x000B, &valid_payload);
+        let invalid = envelope(&key, 0x000B, b"bad");
+        let later = envelope(&key, 0x000C, &[3u8]);
+        let valid_id = parse_event_envelope_any(&valid).unwrap().eid();
+        let later_id = parse_event_envelope_any(&later).unwrap().eid();
+
+        let config = ClientQuarantineConfig::default();
+        {
+            let store = LocalStore::open(&path).unwrap();
+            let quarantine = ClientQuarantine::new(&store, config);
+
+            let core = envelope(&key, TYPE_MESSAGE, b"core");
+            assert!(matches!(
+                quarantine.offer(&core, NOW),
+                Err(ClientQuarantineError::NotUnknownType)
+            ));
+            assert!(matches!(
+                quarantine.offer(b"short", NOW),
+                Err(ClientQuarantineError::Envelope(_))
+            ));
+            let mut ephemeral = EventHeader {
+                event_type: 0x000C,
+                flags: FLAG_EPHEMERAL_NO_STORE,
+                timestamp_ms: 1_800_000_000_000,
+                room_or_tag: [0x66; 32],
+                ..Default::default()
+            };
+            let ephemeral = build_depth1_envelope(&mut ephemeral, b"ephemeral", &key, 0).unwrap();
+            assert!(matches!(
+                quarantine.offer(&ephemeral, NOW),
+                Err(ClientQuarantineError::Ephemeral)
+            ));
+
+            for bytes in [&valid, &invalid, &later] {
+                assert!(matches!(
+                    quarantine.offer(bytes, NOW).unwrap(),
+                    ClientQuarantineOutcome::Stored(_)
+                ));
+            }
+            assert_eq!(
+                quarantine.offer(&valid, NOW).unwrap(),
+                ClientQuarantineOutcome::Duplicate(valid_id)
+            );
+            assert_eq!(quarantine.stats().unwrap().records, 3);
+        }
+
+        let store = LocalStore::open(&path).unwrap();
+        let quarantine = ClientQuarantine::new(&store, config);
+        assert_eq!(quarantine.stats().unwrap().records, 3);
+        let baseline = verify_baseline_registry(&DEVELOPER_IDENTITY).unwrap();
+        let registry2 = signed_registry(
+            2,
+            Some(baseline.digest),
+            vec![TypeDefinition {
+                id: 0x000B,
+                name: "Counter".to_owned(),
+                schema: schema_one(FieldKind::U32),
+                status: TypeStatus::Active,
+            }],
+        );
+        let report = quarantine.promote(NOW, &registry2).unwrap();
+        assert_eq!(report.promoted.len(), 1);
+        assert_eq!(report.promoted[0].id, valid_id);
+        assert_eq!(report.promoted[0].bytes, valid);
+        assert_eq!(report.discarded, 1);
+        assert_eq!(report.retained, 1);
+        assert_eq!(quarantine.stats().unwrap().records, 1);
+
+        let repeat = quarantine.promote(NOW, &registry2).unwrap();
+        assert!(repeat.promoted.is_empty());
+        assert_eq!(repeat.retained, 1);
+
+        let registry3 = signed_registry(
+            3,
+            Some(registry2.digest),
+            vec![
+                TypeDefinition {
+                    id: 0x000B,
+                    name: "Counter".to_owned(),
+                    schema: schema_one(FieldKind::U32),
+                    status: TypeStatus::Active,
+                },
+                TypeDefinition {
+                    id: 0x000C,
+                    name: "Marker".to_owned(),
+                    schema: schema_one(FieldKind::U8),
+                    status: TypeStatus::Active,
+                },
+            ],
+        );
+        registry3.verify_transition(Some(&registry2)).unwrap();
+        let final_report = quarantine.promote(NOW, &registry3).unwrap();
+        assert_eq!(final_report.promoted.len(), 1);
+        assert_eq!(final_report.promoted[0].id, later_id);
+        assert_eq!(final_report.discarded, 0);
+        assert_eq!(final_report.retained, 0);
+        assert_eq!(quarantine.stats().unwrap().records, 0);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn client_quarantine_bounds_spam_and_expires_ttl() {
+        let path = temp_db("bounds");
+        let store = LocalStore::open(&path).unwrap();
+        let config = ClientQuarantineConfig {
+            max_bytes: 5_000,
+            max_records: 15,
+            max_per_sender_records: 3,
+            max_per_sender_bytes: 1_500,
+            ttl_ms: 1_000,
+        };
+        let quarantine = ClientQuarantine::new(&store, config);
+        let keys: Vec<SigningKey> = (1u8..=4)
+            .map(|seed| SigningKey::from_bytes(&[seed; 32]))
+            .collect();
+        for round in 0..120u32 {
+            let key = &keys[round as usize % keys.len()];
+            let bytes = envelope(key, 0x000C, &round.to_le_bytes());
+            quarantine.offer(&bytes, NOW + u64::from(round)).unwrap();
+            let stats = quarantine.stats().unwrap();
+            assert!(stats.records <= config.max_records);
+            assert!(stats.bytes <= config.max_bytes);
+            let records = store.quarantine_records().unwrap();
+            for key in &keys {
+                let sender = key.verifying_key().to_bytes();
+                let matching: Vec<_> = records
+                    .iter()
+                    .filter(|(_, _, bytes)| {
+                        parse_event_envelope_any(bytes).unwrap().header.sender_pk == sender
+                    })
+                    .collect();
+                assert!(matching.len() <= config.max_per_sender_records);
+                let sender_bytes: usize = matching.iter().map(|(_, _, bytes)| bytes.len()).sum();
+                assert!(sender_bytes <= config.max_per_sender_bytes);
+            }
+        }
+        assert!(quarantine.stats().unwrap().records > 0);
+        let removed = quarantine.purge_expired(NOW + 100_000).unwrap();
+        assert!(removed > 0);
+        assert_eq!(quarantine.stats().unwrap().records, 0);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+}

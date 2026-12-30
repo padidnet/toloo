@@ -13,7 +13,10 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use getrandom::getrandom;
 
-use crate::protocol::types::{EnvelopeClass, FlagError, TYPE_MESSAGE, TypeId, validate_flags};
+use crate::protocol::types::{
+    EnvelopeClass, FlagError, TYPE_MESSAGE, TYPE_PRIVATE, TypeId, validate_flags,
+    validate_unknown_event_flags,
+};
 
 /// Toloo Protocol 1.0 wire version.
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -251,16 +254,16 @@ impl<'a> EventEnvelope<'a> {
     }
 
     pub fn validate_static(&self) -> Result<(), EnvelopeError> {
-        let ty = TypeId::from_u16(self.header.event_type).ok_or(EnvelopeError::InvalidEventType)?;
-        if ty.class() != EnvelopeClass::Event {
-            return Err(EnvelopeError::InvalidClass);
+        if EnvelopeClass::from_type_id(self.header.event_type) != Some(EnvelopeClass::Event) {
+            return Err(EnvelopeError::InvalidEventType);
         }
         if self.payload.len() > EVENT_MAX_PAYLOAD_BYTES {
             return Err(EnvelopeError::PayloadTooLarge);
         }
         let sig2_zero = self.header.sig_depth2 == [0; 64];
         let sig3_zero = self.header.sig_depth3 == [0; 64];
-        if ty.is_private() {
+        let is_private = self.header.event_type == TYPE_PRIVATE;
+        if is_private {
             if self.header.channel_id != 0 {
                 return Err(EnvelopeError::InvalidChannel);
             }
@@ -281,8 +284,13 @@ impl<'a> EventEnvelope<'a> {
                 return Err(EnvelopeError::InvalidCommitTimestamp);
             }
         }
-        validate_flags(self.header.event_type, self.header.flags, !sig2_zero, false)
-            .map_err(EnvelopeError::InvalidFlagCombination)?;
+        if TypeId::from_u16(self.header.event_type).is_some() {
+            validate_flags(self.header.event_type, self.header.flags, !sig2_zero, false)
+                .map_err(EnvelopeError::InvalidFlagCombination)?;
+        } else {
+            validate_unknown_event_flags(self.header.flags)
+                .map_err(EnvelopeError::InvalidFlagCombination)?;
+        }
         Ok(())
     }
 
@@ -312,7 +320,7 @@ impl<'a> EventEnvelope<'a> {
         if self.header.sig_depth2 == [0; 64] {
             return Err(EnvelopeError::MissingDepth2Signature);
         }
-        if self.header.event_type == crate::protocol::types::TYPE_PRIVATE {
+        if self.header.event_type == TYPE_PRIVATE {
             return Err(EnvelopeError::InvalidDepth);
         }
         let verifying_key = VerifyingKey::from_bytes(&self.header.room_or_tag)
@@ -599,6 +607,27 @@ pub fn parse_event_envelope(bytes: &[u8]) -> Result<EventEnvelope<'_>, EnvelopeE
     let ty = TypeId::from_u16(header.event_type).ok_or(EnvelopeError::InvalidEventType)?;
     if ty.class() != EnvelopeClass::Event {
         return Err(EnvelopeError::InvalidClass);
+    }
+    let payload = &bytes[EVENT_HEADER_BYTES..];
+    if payload.len() > EVENT_MAX_PAYLOAD_BYTES {
+        return Err(EnvelopeError::PayloadTooLarge);
+    }
+    Ok(EventEnvelope { header, payload })
+}
+
+/// Parse an EVENT-class envelope whose type ID may be dynamically registered
+/// or still unknown. The caller must validate payload semantics with the
+/// accepted registry or quarantine the envelope.
+pub fn parse_event_envelope_any(bytes: &[u8]) -> Result<EventEnvelope<'_>, EnvelopeError> {
+    if bytes.len() < EVENT_HEADER_BYTES {
+        return Err(EnvelopeError::TooShort);
+    }
+    if bytes.len() > MAX_ENVELOPE_BYTES {
+        return Err(EnvelopeError::TooLong);
+    }
+    let header = EventHeader::decode(bytes)?;
+    if EnvelopeClass::from_type_id(header.event_type) != Some(EnvelopeClass::Event) {
+        return Err(EnvelopeError::InvalidEventType);
     }
     let payload = &bytes[EVENT_HEADER_BYTES..];
     if payload.len() > EVENT_MAX_PAYLOAD_BYTES {

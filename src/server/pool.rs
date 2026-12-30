@@ -15,8 +15,11 @@ use std::sync::atomic::{Ordering, fence};
 use memmap2::{MmapMut, MmapOptions};
 
 use crate::protocol::envelope::{
-    EVENT_HEADER_BYTES, Envelope, MAX_ENVELOPE_BYTES, MAX_REPORT_ENVELOPE_BYTES, parse_envelope,
+    EVENT_HEADER_BYTES, MAX_ENVELOPE_BYTES, MAX_REPORT_ENVELOPE_BYTES,
 };
+use crate::protocol::registry::VerifiedRegistry;
+use crate::protocol::types::EnvelopeClass;
+use crate::protocol::validation::parse_validated_envelope;
 
 const DEFAULT_CAPACITY: u64 = 64 * 1024 * 1024;
 const DEFAULT_CHECKPOINT_EVERY: u64 = 1024;
@@ -166,6 +169,7 @@ pub struct StoragePool {
     snapshot_path: PathBuf,
     checkpoint_every: u64,
     appended_since_checkpoint: u64,
+    registry: Option<VerifiedRegistry>,
 }
 
 impl StoragePool {
@@ -188,6 +192,17 @@ impl StoragePool {
         path: impl AsRef<Path>,
         snapshot_path: impl AsRef<Path>,
         capacity: u64,
+    ) -> Result<Self, PoolError> {
+        Self::open_with_registry(path, snapshot_path, capacity, None)
+    }
+
+    /// Open or create a pool with an accepted dynamic type registry used to
+    /// validate dynamic EVENT records during index rebuild and appends.
+    pub fn open_with_registry(
+        path: impl AsRef<Path>,
+        snapshot_path: impl AsRef<Path>,
+        capacity: u64,
+        registry: Option<VerifiedRegistry>,
     ) -> Result<Self, PoolError> {
         let path = path.as_ref();
         let snapshot_path = snapshot_path.as_ref().to_path_buf();
@@ -218,6 +233,7 @@ impl StoragePool {
             snapshot_path,
             checkpoint_every: DEFAULT_CHECKPOINT_EVERY,
             appended_since_checkpoint: 0,
+            registry,
         };
         if !pool.load_snapshot() {
             pool.rebuild_index_from_pool()?;
@@ -228,6 +244,11 @@ impl StoragePool {
     /// Set how many successful appends trigger an automatic index snapshot.
     pub fn set_checkpoint_every(&mut self, every: u64) {
         self.checkpoint_every = every.max(1);
+    }
+
+    /// Replace the accepted dynamic registry used for validation.
+    pub fn set_registry(&mut self, registry: Option<VerifiedRegistry>) {
+        self.registry = registry;
     }
 
     pub fn stats(&self) -> PoolStats {
@@ -241,14 +262,32 @@ impl StoragePool {
 
     /// Append an envelope record unless its content-addressed ID already exists.
     pub fn append_envelope(&mut self, bytes: &[u8]) -> Result<u64, PoolError> {
+        self.append_envelope_validated(bytes, None)
+    }
+
+    /// Append an envelope record validating dynamic EVENT payloads against an
+    /// explicit accepted registry.
+    pub fn append_envelope_with_registry(
+        &mut self,
+        bytes: &[u8],
+        registry: &VerifiedRegistry,
+    ) -> Result<u64, PoolError> {
+        self.append_envelope_validated(bytes, Some(registry))
+    }
+
+    fn append_envelope_validated(
+        &mut self,
+        bytes: &[u8],
+        registry: Option<&VerifiedRegistry>,
+    ) -> Result<u64, PoolError> {
         if bytes.is_empty() || bytes.len() > MAX_REPORT_ENVELOPE_BYTES {
             return Err(PoolError::InvalidEnvelope);
         }
-        let envelope = parse_envelope(bytes).map_err(|_| PoolError::InvalidEnvelope)?;
-        envelope
-            .validate_static()
-            .map_err(|_| PoolError::InvalidEnvelope)?;
-        let id = envelope.id();
+        let id = {
+            let envelope = parse_validated_envelope(bytes, registry.or(self.registry.as_ref()))
+                .map_err(|_| PoolError::InvalidEnvelope)?;
+            envelope.id()
+        };
         let fingerprint = FlatIndex::fingerprint(&id);
         if let Some(offset) = self.index.find(fingerprint) {
             return Ok(offset);
@@ -317,10 +356,9 @@ impl StoragePool {
         sig_depth3: &[u8; 64],
     ) -> Result<(), PoolError> {
         let envelope = self.envelope_at(offset)?;
-        if !matches!(
-            parse_envelope(envelope).map_err(|_| PoolError::InvalidEnvelope)?,
-            Envelope::Event(_)
-        ) || envelope.len() < EVENT_HEADER_BYTES
+        if envelope.len() < EVENT_HEADER_BYTES
+            || EnvelopeClass::from_type_id(u16::from_le_bytes([envelope[0], envelope[1]]))
+                != Some(EnvelopeClass::Event)
         {
             return Err(PoolError::InvalidEnvelope);
         }
@@ -419,12 +457,9 @@ impl StoragePool {
                 break;
             }
             let bytes = &self.mmap[data_start as usize..end as usize];
-            let Ok(envelope) = parse_envelope(bytes) else {
+            let Ok(envelope) = parse_validated_envelope(bytes, self.registry.as_ref()) else {
                 break;
             };
-            if envelope.validate_static().is_err() {
-                break;
-            }
             let id = envelope.id();
             index.insert(FlatIndex::fingerprint(&id), offset);
             offset = end;

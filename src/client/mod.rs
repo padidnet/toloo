@@ -6,6 +6,7 @@
 
 pub mod bidi;
 pub mod data;
+pub mod quarantine;
 pub mod store;
 pub mod theme;
 pub mod ui;

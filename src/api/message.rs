@@ -321,6 +321,7 @@ impl ArtifactChunk {
 pub enum ApiMessage {
     Hello { hello: Hello },
     RegistryGet { request: RegistryGetRequest },
+    RegistryUnavailable { request_id: u32 },
     RegistryChunk { transfer: RegistryTransfer },
     RegistryApply { transfer: RegistryTransfer },
     RegistryApplied { result: RegistryApplyResult },
@@ -340,6 +341,7 @@ impl ApiMessage {
         match self {
             Self::Hello { hello } => hello.validate(),
             Self::RegistryGet { request } => request.validate(),
+            Self::RegistryUnavailable { request_id: _ } => Ok(()),
             Self::RegistryChunk { transfer } | Self::RegistryApply { transfer } => {
                 transfer.validate()
             }

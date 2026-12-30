@@ -11,6 +11,7 @@ pub mod private;
 pub mod registry;
 pub mod schema;
 pub mod types;
+pub mod validation;
 
 pub use asset::{
     AssetError, AssetSource, EntityKind, MAX_ASSET_MIRRORS, MAX_TABLE_COLS, MAX_TABLE_ROWS,
@@ -29,9 +30,9 @@ pub use envelope::{
     REPORT_FLAG_SIGNED, REPORT_PREFIX_BYTES, STATEMENT_MAX_PAYLOAD_BYTES, STATEMENT_PREFIX_BYTES,
     StatementEnvelope, StatementHeader, build_depth1_envelope, build_statement_envelope,
     compute_eid, depth1_digest, depth2_digest, depth3_digest, mine_pow, open_report_body,
-    parse_envelope, parse_event_envelope, parse_report_envelope, parse_statement_envelope,
-    pow_leading_zero_bits, seal_report_body, sign_depth1, sign_depth2, sign_depth3,
-    verify_depth1_batch,
+    parse_envelope, parse_event_envelope, parse_event_envelope_any, parse_report_envelope,
+    parse_statement_envelope, pow_leading_zero_bits, seal_report_body, sign_depth1, sign_depth2,
+    sign_depth3, verify_depth1_batch,
 };
 pub use private::{
     DM_TAG_EPOCH_MS, DecryptedPrivate, MAX_PRIVATE_INNER_BYTES, MAX_PRIVATE_PLAINTEXT_BYTES,
@@ -59,8 +60,9 @@ pub use types::{
     TYPE_REPORT_MANUAL, TYPE_REPORT_TELEMETRY, TYPE_ROOM_ANNOUNCE, TYPE_ROOM_FORK,
     TYPE_ROOM_MEMBER, TYPE_ROOM_META, TYPE_ROOM_PIN, TYPE_ROOM_ROTATE, TYPE_ROOM_RULES,
     TYPE_ROOM_STATE_CHECKPOINT, TYPE_STICKER, TYPE_TOMBSTONE, TYPE_TRUST_FLAG, TYPE_TRUST_VOUCH,
-    TYPE_USER_META, TYPE_USER_STATUS, TypeId, UNCOMMITTED_TTL_MS,
+    TYPE_USER_META, TYPE_USER_STATUS, TypeId, UNCOMMITTED_TTL_MS, validate_unknown_event_flags,
 };
+pub use validation::{ValidationError, parse_validated_envelope};
 
 /// Pre-shared 4 KiB static zstd dictionary compiled into the protocol crate.
 pub const ZSTD_DICTIONARY_SIZE: usize = 4096;

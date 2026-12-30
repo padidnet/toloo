@@ -404,6 +404,23 @@ impl fmt::Display for FlagError {
 
 impl std::error::Error for FlagError {}
 
+/// Validate flags for an EVENT type that is not yet known to this node.
+///
+/// Unknown dynamic types may declare `HAS_REPLY` in their future schema, so it
+/// is preserved; universally invalid outer combinations are rejected.
+pub fn validate_unknown_event_flags(flags: u16) -> Result<(), FlagError> {
+    if flags & FLAG_RESERVED_MASK != 0 {
+        return Err(FlagError::ReservedBits);
+    }
+    if flags & FLAG_BURN_AFTER_READ != 0 {
+        return Err(FlagError::BurnAfterReadOnOuterHeader);
+    }
+    if flags & FLAG_SPONSORED != 0 {
+        return Err(FlagError::SponsoredRequiresRoomAuthority);
+    }
+    Ok(())
+}
+
 /// Validate frozen flag semantics for an EVENT header or private inner header.
 pub fn validate_flags(
     type_id: u16,

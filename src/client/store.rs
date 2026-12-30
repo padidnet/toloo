@@ -175,6 +175,8 @@ const PAIR_KEY_TABLE: TableDefinition<&[u8; 32], &[u8; 32]> =
 const TOFU_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("tofu_pins");
 const ROOM_MESSAGE_TABLE: TableDefinition<[u8; 40], &[u8]> = TableDefinition::new("room_messages");
 const SYNC_CURSOR_TABLE: TableDefinition<&[u8; 32], u64> = TableDefinition::new("sync_cursors");
+const QUARANTINE_TABLE: TableDefinition<&[u8; 32], &[u8]> =
+    TableDefinition::new("quarantine_records");
 
 /// Local redb persistence backend.
 ///
@@ -204,6 +206,7 @@ impl LocalStore {
             write.open_table(TOFU_TABLE)?;
             write.open_table(ROOM_MESSAGE_TABLE)?;
             write.open_table(SYNC_CURSOR_TABLE)?;
+            write.open_table(QUARANTINE_TABLE)?;
         }
         write.commit()?;
         Ok(())
@@ -327,6 +330,88 @@ impl LocalStore {
         let read = self.db.begin_read()?;
         let table = read.open_table(SYNC_CURSOR_TABLE)?;
         Ok(table.get(room_or_tag)?.map(|value| value.value()))
+    }
+
+    /// Persist one bounded quarantine record keyed by envelope ID.
+    pub fn quarantine_put(
+        &self,
+        id: &[u8; 32],
+        received_at_ms: u64,
+        bytes: &[u8],
+    ) -> Result<(), redb::Error> {
+        let mut value = Vec::with_capacity(8 + bytes.len());
+        value.extend_from_slice(&received_at_ms.to_le_bytes());
+        value.extend_from_slice(bytes);
+        let write = self.db.begin_write()?;
+        {
+            let mut table = write.open_table(QUARANTINE_TABLE)?;
+            table.insert(id, value.as_slice())?;
+        }
+        write.commit()?;
+        Ok(())
+    }
+
+    /// Load one quarantine record as `(received_at_ms, envelope_bytes)`.
+    pub fn quarantine_get(&self, id: &[u8; 32]) -> Result<Option<(u64, Vec<u8>)>, redb::Error> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(QUARANTINE_TABLE)?;
+        Ok(table.get(id)?.and_then(|value| {
+            let bytes = value.value();
+            if bytes.len() < 8 {
+                return None;
+            }
+            let received_at_ms = u64::from_le_bytes(bytes[..8].try_into().ok()?);
+            Some((received_at_ms, bytes[8..].to_vec()))
+        }))
+    }
+
+    /// Remove one quarantine record, returning whether it existed.
+    pub fn quarantine_remove(&self, id: &[u8; 32]) -> Result<bool, redb::Error> {
+        let write = self.db.begin_write()?;
+        let removed = {
+            let mut table = write.open_table(QUARANTINE_TABLE)?;
+            table.remove(id)?.is_some()
+        };
+        write.commit()?;
+        Ok(removed)
+    }
+
+    /// Remove a batch of quarantine records in one transaction.
+    pub fn quarantine_remove_many(&self, ids: &[[u8; 32]]) -> Result<usize, redb::Error> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let write = self.db.begin_write()?;
+        let mut removed = 0usize;
+        {
+            let mut table = write.open_table(QUARANTINE_TABLE)?;
+            for id in ids {
+                if table.remove(id)?.is_some() {
+                    removed += 1;
+                }
+            }
+        }
+        write.commit()?;
+        Ok(removed)
+    }
+
+    /// List all persisted quarantine records. Malformed local rows are skipped.
+    pub fn quarantine_records(&self) -> Result<Vec<([u8; 32], u64, Vec<u8>)>, redb::Error> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(QUARANTINE_TABLE)?;
+        let mut records = Vec::new();
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            let id = *key.value();
+            let bytes = value.value();
+            if bytes.len() < 8 {
+                continue;
+            }
+            let received_at_ms = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+            records.push((id, received_at_ms, bytes[8..].to_vec()));
+        }
+        records.sort_by_key(|(id, received_at_ms, _)| (*received_at_ms, *id));
+        Ok(records)
     }
 }
 
