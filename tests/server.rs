@@ -1614,3 +1614,248 @@ mod m6_peers {
         let _ = std::fs::remove_dir_all(&registry_dir);
     }
 }
+
+mod m6_coordinator {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use ed25519_dalek::SigningKey;
+    use toloo::config::DEVELOPER_IDENTITY;
+    use toloo::server::{ServerUpdateCoordinator, Supervisor, WorkerState};
+    use toloo::update::fetch::{FetchError, FetchResponse, Fetcher};
+    use toloo::update::{
+        RELEASE_HEAD_FORMAT, ReleaseAsset, ReleaseHead, ReleaseVersion, UpdateConfig, encode_hex,
+        sign_release_head, verify_release_head,
+    };
+
+    const NOW: u64 = 1_800_000_100_000;
+    const PLATFORM: &str = "test-platform";
+
+    fn temp_base() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "toloo-coordinator-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn build_head(
+        epoch: u64,
+        previous: Option<[u8; 32]>,
+        version: &str,
+        artifact: &[u8],
+    ) -> (Vec<u8>, Vec<u8>, [u8; 32]) {
+        let asset = ReleaseAsset {
+            name: "artifact.bin".to_owned(),
+            platform: PLATFORM.to_owned(),
+            size: artifact.len() as u64,
+            blake3: encode_hex(blake3::hash(artifact).as_bytes()),
+            url: format!("releases/download/v{version}/artifact.bin"),
+        };
+        let head = ReleaseHead {
+            format: RELEASE_HEAD_FORMAT,
+            kind: "toloo".to_owned(),
+            channel: "stable".to_owned(),
+            epoch,
+            version: version.to_owned(),
+            protocol_version: 1,
+            registry_epoch: 1,
+            transport_version: 1,
+            api_version: 1,
+            minimum_from_version: Some("0.1.0".to_owned()),
+            previous_head_blake3: previous.map(|digest| encode_hex(&digest)),
+            created_at_ms: 1_800_000_000_000 + epoch,
+            assets: vec![asset],
+        };
+        let (head_bytes, proof_bytes) =
+            sign_release_head(&head, &SigningKey::from_bytes(&[7u8; 32])).unwrap();
+        let digest = verify_release_head(&head_bytes, &proof_bytes, &DEVELOPER_IDENTITY)
+            .unwrap()
+            .digest;
+        (head_bytes, proof_bytes, digest)
+    }
+
+    struct SharedFetcher {
+        routes: Arc<Mutex<HashMap<String, FetchResponse>>>,
+    }
+
+    impl Fetcher for SharedFetcher {
+        fn fetch(
+            &self,
+            url: &str,
+            _etag: Option<&str>,
+            _max_bytes: usize,
+        ) -> Result<FetchResponse, FetchError> {
+            self.routes
+                .lock()
+                .unwrap()
+                .get(url)
+                .cloned()
+                .ok_or(FetchError::Status(404))
+        }
+    }
+
+    #[test]
+    fn coordinator_activates_only_after_verified_install_and_retries_after_failure() {
+        let artifact1 = b"server-version-one";
+
+        let (head1, proof1, digest1) = build_head(1, None, "1.0.0", artifact1);
+        let artifact2 = b"server-version-two";
+        let (head2, proof2, _digest2) = build_head(2, Some(digest1), "1.1.0", artifact2);
+        let base_url = "https://updates.example.test/base";
+        let routes: Arc<Mutex<HashMap<String, FetchResponse>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut map = routes.lock().unwrap();
+            map.insert(
+                format!("{base_url}/release-head.json"),
+                FetchResponse {
+                    status: 200,
+                    etag: None,
+                    body: head1,
+                },
+            );
+            map.insert(
+                format!("{base_url}/release-head.sig"),
+                FetchResponse {
+                    status: 200,
+                    etag: None,
+                    body: proof1,
+                },
+            );
+            map.insert(
+                format!("{base_url}/artifact.bin"),
+                FetchResponse {
+                    status: 200,
+                    etag: None,
+                    body: artifact1.to_vec(),
+                },
+            );
+        }
+
+        let base = temp_base();
+        let mut config = UpdateConfig::new(
+            PLATFORM,
+            base.join("state"),
+            base.join("versions"),
+            ReleaseVersion::parse("0.9.0").unwrap(),
+        );
+        config.upstream_url = base_url.to_owned();
+        config.mirror_urls.clear();
+        let fetcher = SharedFetcher {
+            routes: routes.clone(),
+        };
+        let mut coordinator = ServerUpdateCoordinator::new(config, Box::new(fetcher)).unwrap();
+        let mut supervisor = Supervisor::new(5_000);
+        let old_worker = supervisor.register_worker("0.9.0", 1, 1, 1, 0);
+        supervisor.activate_worker(old_worker, 0).unwrap();
+        let old_session = supervisor.assign_session(10).unwrap();
+        assert_eq!(old_session.worker_id, old_worker);
+
+        let activated = coordinator
+            .check_and_activate(&mut supervisor, NOW)
+            .unwrap()
+            .expect("new version activates");
+        assert_eq!(activated.installed.version, "1.0.0");
+        assert_eq!(activated.head_epoch, 1);
+        let new_worker = activated.worker_id;
+        assert_ne!(new_worker, old_worker);
+        assert_eq!(supervisor.current_worker_id(), Some(new_worker));
+        assert_eq!(supervisor.worker(old_worker).unwrap().active_sessions, 1);
+        assert!(matches!(
+            supervisor.worker(old_worker).unwrap().state,
+            WorkerState::Draining { .. }
+        ));
+        let fresh_session = supervisor.assign_session(NOW + 1).unwrap();
+        assert_eq!(fresh_session.worker_id, new_worker);
+        assert_eq!(supervisor.worker(new_worker).unwrap().version, "1.0.0");
+
+        // Existing session remains pinned to old worker until it closes.
+        assert_eq!(
+            supervisor
+                .release_session(old_session.worker_id, NOW + 2)
+                .unwrap(),
+            Some(old_worker)
+        );
+        assert_eq!(
+            supervisor.worker(old_worker).unwrap().state,
+            WorkerState::Stopped
+        );
+        assert_eq!(supervisor.worker(new_worker).unwrap().active_sessions, 1);
+
+        // Repeated poll of same installed epoch is a no-op.
+        assert!(
+            coordinator
+                .check_and_activate(&mut supervisor, NOW + 3)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(supervisor.stats().workers, 2);
+
+        // Next release head is accepted by poller, but missing artifact fails
+        // staging and leaves the current worker active.
+        {
+            let mut map = routes.lock().unwrap();
+            map.insert(
+                format!("{base_url}/release-head.json"),
+                FetchResponse {
+                    status: 200,
+                    etag: None,
+                    body: head2,
+                },
+            );
+            map.insert(
+                format!("{base_url}/release-head.sig"),
+                FetchResponse {
+                    status: 200,
+                    etag: None,
+                    body: proof2,
+                },
+            );
+            map.remove(&format!("{base_url}/artifact.bin"));
+        }
+        assert!(
+            coordinator
+                .check_and_activate(&mut supervisor, NOW + 4)
+                .is_err()
+        );
+        assert_eq!(supervisor.current_worker_id(), Some(new_worker));
+        assert_eq!(
+            supervisor.worker(new_worker).unwrap().state,
+            WorkerState::Active
+        );
+        assert_eq!(supervisor.stats().workers, 2);
+
+        // Once the artifact appears, the same signed head retries and activates.
+        routes.lock().unwrap().insert(
+            format!("{base_url}/artifact.bin"),
+            FetchResponse {
+                status: 200,
+                etag: None,
+                body: artifact2.to_vec(),
+            },
+        );
+        let activated2 = coordinator
+            .check_and_activate(&mut supervisor, NOW + 5)
+            .unwrap()
+            .expect("retry activates version 1.1.0");
+        assert_eq!(activated2.installed.version, "1.1.0");
+        assert_eq!(activated2.head_epoch, 2);
+        assert_eq!(supervisor.current_worker_id(), Some(activated2.worker_id));
+        assert_eq!(
+            supervisor.assign_session(NOW + 6).unwrap().worker_id,
+            activated2.worker_id
+        );
+        assert_eq!(
+            supervisor.worker(new_worker).unwrap().state,
+            WorkerState::Draining {
+                deadline_ms: NOW + 5 + 5_000
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

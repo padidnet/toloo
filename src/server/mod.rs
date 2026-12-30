@@ -7,6 +7,7 @@ pub mod quarantine;
 pub mod router;
 pub mod supervisor;
 pub mod tui;
+pub mod update;
 
 pub use api::{EnvelopeDisposition, RelayEngine, RelayEngineError};
 pub use broker::{BrokerError, BrokerStats, StorageBrokerHandle};
@@ -24,3 +25,4 @@ pub use supervisor::{
     WorkerState,
 };
 pub use tui::{DashboardStats, run_dashboard};
+pub use update::{ActivatedUpdate, ServerUpdateCoordinator, ServerUpdateError};

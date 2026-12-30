@@ -199,9 +199,16 @@ fn invalid_release_heads_fail_structure_checks() {
     bad.version = "1.0".to_owned();
     assert_eq!(bad.validate(), Err(UpdateError::InvalidVersion));
 
-    let mut bad = head;
+    let mut bad = head.clone();
     bad.previous_head_blake3 = Some("ABCDEF".to_owned());
     assert!(matches!(bad.validate(), Err(UpdateError::InvalidHex(_))));
+
+    let mut bad_asset = head;
+    bad_asset.assets[0].name = "../evil".to_owned();
+    assert_eq!(
+        bad_asset.validate(),
+        Err(UpdateError::InvalidField("asset"))
+    );
 
     let a = ReleaseVersion::parse("1.2.3").unwrap();
     let b = ReleaseVersion::parse("1.2.4").unwrap();
@@ -209,6 +216,22 @@ fn invalid_release_heads_fail_structure_checks() {
     assert!(ReleaseVersion::parse("1.2").is_err());
     assert!(ReleaseVersion::parse("v1.2.3").is_err());
     assert!(ReleaseVersion::parse("1.2.3.4").is_err());
+}
+
+#[test]
+fn third_party_identity_validates_its_own_signed_release_head() {
+    let alt_key = SigningKey::from_bytes(&[9u8; 32]);
+    let alt_identity = alt_key.verifying_key().to_bytes();
+    assert_ne!(alt_identity, DEVELOPER_IDENTITY);
+
+    let head = release_head(1, None);
+    let (head_bytes, proof_bytes) = sign_release_head(&head, &alt_key).unwrap();
+    let verified = verify_release_head(&head_bytes, &proof_bytes, &alt_identity).unwrap();
+    assert_eq!(verified.head, head);
+    assert_eq!(
+        verify_release_head(&head_bytes, &proof_bytes, &DEVELOPER_IDENTITY),
+        Err(UpdateError::WrongSigner)
+    );
 }
 
 #[test]
