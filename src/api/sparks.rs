@@ -137,6 +137,7 @@ pub struct SparksSessionChallenge {
 pub struct SparksSessionRequest {
     pub subject_pubkey: [u8; 32],
     pub server_nonce: [u8; 32],
+    #[serde(with = "signature_bytes")]
     pub signature: [u8; 64],
     pub pow_nonce: u64,
 }
@@ -274,7 +275,31 @@ pub struct SparksWriteRequest {
     pub idempotency_key: [u8; 32],
     pub seq: u64,
     pub step_up_pow_nonce: Option<u64>,
+    #[serde(with = "signature_bytes")]
     pub signature: [u8; 64],
+}
+
+mod signature_bytes {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_bytes(value)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| D::Error::custom("expected 64-byte signature"))
+    }
 }
 
 /// Domain-separated digest for per-write signing.
