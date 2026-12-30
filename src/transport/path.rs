@@ -231,7 +231,7 @@ impl PathScoreTable {
         let mut candidates: Vec<(PathKey, PathScoreEntry)> = self
             .entries
             .iter()
-            .filter(|(_, entry)| entry.is_hot(now_unix))
+            .filter(|(_, entry)| entry.is_hot(now_unix) && entry.is_available(now_unix))
             .map(|(key, entry)| (*key, *entry))
             .collect();
         candidates.sort_by_key(|(key, entry)| (entry.rank_score(now_unix), *key));
@@ -247,7 +247,9 @@ impl PathScoreTable {
         let mut candidates: Vec<(PathKey, PathScoreEntry)> = self
             .entries
             .iter()
-            .filter(|(_, entry)| entry.is_historically_alive(now_unix))
+            .filter(|(_, entry)| {
+                entry.is_historically_alive(now_unix) && entry.is_available(now_unix)
+            })
             .map(|(key, entry)| (*key, *entry))
             .collect();
         candidates.sort_by_key(|(key, entry)| (entry.rank_score(now_unix), *key));
