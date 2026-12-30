@@ -31,6 +31,8 @@ pub use transfer::{
 pub const TOLOO_API_NAME: &str = "Toloo Relay API";
 /// Independent API version for request/response and capability negotiation.
 pub const TOLOO_API_VERSION: u16 = 1;
+/// Transport frame `stream_id` reserved for control API messages.
+pub const API_STREAM_ID: u16 = 0;
 
 /// Errors from parsing, validating, and negotiating API messages.
 #[derive(Clone, Debug, PartialEq, Eq)]

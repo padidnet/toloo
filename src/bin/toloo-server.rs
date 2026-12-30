@@ -10,11 +10,14 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use snow::TransportState;
-use toloo::server::{DashboardStats, Router, RouterProfile, StoragePool, run_dashboard};
+use toloo::api::{API_STREAM_ID, decode_message, encode_message};
+use toloo::server::{
+    DashboardStats, Router, RouterProfile, StorageBrokerHandle, Supervisor, run_dashboard,
+};
 use toloo::transport::{
-    FRAME_TYPE_DATA, RelayConfig, ResumeBody, build_responder, handshake_ephemeral_key,
-    has_known_magic, read_data_packet, read_init_packet, read_tcp_packet, tcp_length_mask,
-    write_response_packet, write_tcp_packet,
+    FRAME_TYPE_DATA, FrameHeader, RelayConfig, ResumeBody, build_responder,
+    handshake_ephemeral_key, has_known_magic, read_data_packet, read_init_packet, read_tcp_packet,
+    tcp_length_mask, write_data_packet, write_response_packet, write_tcp_packet,
 };
 
 const HELP: &str = "\
@@ -80,26 +83,25 @@ enum Command {
 
 struct Shared {
     config: RelayConfig,
-    state: Mutex<DaemonState>,
+    router: Mutex<Router>,
+    broker: StorageBrokerHandle,
+    supervisor: Mutex<Supervisor>,
     tui: Arc<RwLock<DashboardStats>>,
     session_counter: AtomicU64,
     tcp_mask: u16,
 }
 
-struct DaemonState {
-    pool: StoragePool,
-    router: Router,
-}
-
 struct UdpSession {
     transport: TransportState,
     session_id: u64,
+    worker_id: u64,
 }
 
 struct TcpSession {
     transport: TransportState,
     sender_pk: [u8; 32],
     device_id: u64,
+    worker_id: u64,
 }
 
 fn main() {
@@ -237,17 +239,33 @@ fn run_daemon(options: Options) -> Result<(), String> {
         config
     };
 
-    let pool = StoragePool::open_with_snapshot(
+    let registry_dir = options.pool.with_extension("registry");
+    let quarantine_path = options.pool.with_extension("quarantine");
+    let broker = StorageBrokerHandle::open(
         &options.pool,
-        options.pool.with_file_name("index.snap"),
         options.capacity,
+        &registry_dir,
+        &quarantine_path,
     )
     .map_err(|error| error.to_string())?;
+    let broker_stats = broker.stats().map_err(|error| error.to_string())?;
     let router = Router::for_profile(options.profile, options.max_devices);
+    let mut supervisor = Supervisor::new(30_000);
+    let started_at_ms = now_ms();
+    let worker = supervisor.register_worker(
+        env!("CARGO_PKG_VERSION"),
+        toloo::protocol::PROTOCOL_VERSION,
+        toloo::api::TOLOO_API_VERSION,
+        toloo::transport::TOLOO_TRANSPORT_VERSION,
+        started_at_ms,
+    );
+    supervisor
+        .activate_worker(worker, started_at_ms)
+        .map_err(|error| error.to_string())?;
     let stats = DashboardStats {
-        pool_capacity_bytes: pool.stats().capacity_bytes,
-        pool_data_end: pool.stats().data_end,
-        envelope_count: pool.stats().envelope_count,
+        pool_capacity_bytes: broker_stats.pool.capacity_bytes,
+        pool_data_end: broker_stats.pool.data_end,
+        envelope_count: broker_stats.pool.envelope_count,
         identity_count: 0,
         active_sessions: 0,
         total_connects: 0,
@@ -267,7 +285,9 @@ fn run_daemon(options: Options) -> Result<(), String> {
     let tcp_mask = tcp_length_mask(&config.stealth);
     let shared = Arc::new(Shared {
         config,
-        state: Mutex::new(DaemonState { pool, router }),
+        router: Mutex::new(router),
+        broker,
+        supervisor: Mutex::new(supervisor),
         tui: tui_stats.clone(),
         session_counter: AtomicU64::new(1),
         tcp_mask,
@@ -277,9 +297,29 @@ fn run_daemon(options: Options) -> Result<(), String> {
     thread::spawn(move || run_udp_loop(udp_shared, udp));
     let tcp_shared = shared.clone();
     thread::spawn(move || run_tcp_loop(tcp_shared, tcp));
+    let maintenance_shared = shared.clone();
+    thread::spawn(move || {
+        loop {
+            thread::sleep(Duration::from_secs(1));
+            maintenance_shared
+                .supervisor
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .expire_drains(now_ms());
+        }
+    });
 
     eprintln!("toloo-server listening on {bind} (UDP + TCP)");
     eprintln!("invite URI: {}", shared.config.invite_uri());
+    eprintln!(
+        "storage broker active; worker {} generation 1; drain timeout {}ms",
+        worker,
+        shared
+            .supervisor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .drain_timeout_ms()
+    );
 
     if options.tui {
         run_dashboard(tui_stats).map_err(|error| error.to_string())?;
@@ -313,28 +353,29 @@ fn next_session_id(shared: &Shared) -> u64 {
 }
 
 fn publish_stats(shared: &Shared) {
-    let (pool_stats, identities, sessions, evictions, connects, room_aliases, peer_aliases) = {
-        let state = shared
-            .state
+    let (identities, sessions, evictions, connects, room_aliases, peer_aliases) = {
+        let router = shared
+            .router
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         (
-            state.pool.stats(),
-            state.router.identity_count(),
-            state.router.active_sessions(),
-            state.router.total_evictions(),
-            state.router.total_connects(),
-            state.router.aliases.room_count(),
-            state.router.aliases.peer_count(),
+            router.identity_count(),
+            router.active_sessions(),
+            router.total_evictions(),
+            router.total_connects(),
+            router.aliases.room_count(),
+            router.aliases.peer_count(),
         )
     };
     let mut stats = shared
         .tui
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    stats.pool_capacity_bytes = pool_stats.capacity_bytes;
-    stats.pool_data_end = pool_stats.data_end;
-    stats.envelope_count = pool_stats.envelope_count;
+    if let Ok(broker_stats) = shared.broker.stats() {
+        stats.pool_capacity_bytes = broker_stats.pool.capacity_bytes;
+        stats.pool_data_end = broker_stats.pool.data_end;
+        stats.envelope_count = broker_stats.pool.envelope_count;
+    }
     stats.identity_count = identities;
     stats.active_sessions = sessions;
     stats.total_connects = connects;
@@ -342,6 +383,27 @@ fn publish_stats(shared: &Shared) {
     stats.room_aliases = room_aliases;
     stats.peer_aliases = peer_aliases;
     stats.last_relay_timestamp = now_secs();
+}
+
+fn handle_api_payload(shared: &Shared, payload: &[u8]) -> Vec<Vec<u8>> {
+    let Ok(message) = decode_message(payload) else {
+        return Vec::new();
+    };
+    let Ok(responses) = shared.broker.handle_api(message, now_ms()) else {
+        return Vec::new();
+    };
+    responses
+        .iter()
+        .filter_map(|response| encode_message(response).ok())
+        .collect()
+}
+
+fn release_worker(shared: &Shared, worker_id: u64) {
+    let mut supervisor = shared
+        .supervisor
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _ = supervisor.release_session(worker_id, now_ms());
 }
 
 fn run_udp_loop(shared: Arc<Shared>, socket: UdpSocket) {
@@ -366,12 +428,23 @@ fn run_udp_loop(shared: Arc<Shared>, socket: UdpSocket) {
         let magic = shared.config.stealth.magic;
         if packet.len() >= 4 && packet[..4] == magic[0].to_le_bytes() {
             if let Some(accepted) = accept_handshake(&shared, packet, Some(addr)) {
+                let mut released_workers = Vec::new();
                 for old in [accepted.session.replaced_id, accepted.session.evicted_id]
                     .into_iter()
                     .flatten()
                 {
+                    released_workers.extend(
+                        sessions
+                            .iter()
+                            .filter(|(_, existing)| existing.session_id == old)
+                            .map(|(_, existing)| existing.worker_id),
+                    );
                     sessions.retain(|_, existing| existing.session_id != old);
                 }
+                for worker_id in released_workers {
+                    release_worker(&shared, worker_id);
+                }
+                let worker_id = accepted.session.worker_id;
                 let response_ok = socket.send_to(&accepted.response, addr).is_ok();
                 if response_ok {
                     sessions.insert(
@@ -379,8 +452,11 @@ fn run_udp_loop(shared: Arc<Shared>, socket: UdpSocket) {
                         UdpSession {
                             transport: accepted.session.transport,
                             session_id: accepted.session.session_id,
+                            worker_id,
                         },
                     );
+                } else {
+                    release_worker(&shared, worker_id);
                 }
             } else {
                 increment_dropped(&shared);
@@ -389,17 +465,35 @@ fn run_udp_loop(shared: Arc<Shared>, socket: UdpSocket) {
             let Some(session) = sessions.get_mut(&addr) else {
                 continue;
             };
-            if let Ok((header, payload)) =
+            let Ok((header, payload)) =
                 read_data_packet(&shared.config.stealth, &mut session.transport, packet)
-                && header.frame_type == FRAME_TYPE_DATA
-                && shared
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .pool
-                    .append_envelope(&payload)
-                    .is_ok()
-            {
+            else {
+                continue;
+            };
+            if header.frame_type != FRAME_TYPE_DATA {
+                continue;
+            }
+            if header.stream_id == API_STREAM_ID {
+                let responses = handle_api_payload(&shared, &payload);
+                for response in responses {
+                    let frame = FrameHeader {
+                        frame_type: FRAME_TYPE_DATA,
+                        stream_id: API_STREAM_ID,
+                        payload_len: response.len() as u16,
+                        flags: 0,
+                        reserved: 0,
+                    };
+                    if let Ok(response_packet) = write_data_packet(
+                        &shared.config.stealth,
+                        &mut session.transport,
+                        &frame,
+                        &response,
+                    ) {
+                        let _ = socket.send_to(&response_packet, addr);
+                    }
+                }
+            } else {
+                let _ = shared.broker.accept_batch(vec![payload], now_ms());
                 publish_stats(&shared);
             }
         } else if packet.len() >= 4 && packet[..4] == magic[2].to_le_bytes() {
@@ -437,25 +531,47 @@ fn handle_tcp_connection(shared: Arc<Shared>, mut stream: TcpStream) {
                 break;
             };
             if write_tcp_packet(&mut stream, &accepted.response, shared.tcp_mask).is_err() {
+                release_worker(&shared, accepted.session.worker_id);
                 break;
             }
             session = Some(TcpSession {
                 transport: accepted.session.transport,
                 sender_pk: accepted.session.sender_pk,
                 device_id: accepted.session.device_id,
+                worker_id: accepted.session.worker_id,
             });
         } else if let Some(active) = session.as_mut() {
             if packet.len() >= 4 && packet[..4] == magic[3].to_le_bytes() {
-                if let Ok((header, payload)) =
+                let Ok((header, payload)) =
                     read_data_packet(&shared.config.stealth, &mut active.transport, &packet)
-                    && header.frame_type == FRAME_TYPE_DATA
-                {
-                    let _ = shared
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .pool
-                        .append_envelope(&payload);
+                else {
+                    continue;
+                };
+                if header.frame_type != FRAME_TYPE_DATA {
+                    continue;
+                }
+                if header.stream_id == API_STREAM_ID {
+                    let responses = handle_api_payload(&shared, &payload);
+                    for response in responses {
+                        let frame = FrameHeader {
+                            frame_type: FRAME_TYPE_DATA,
+                            stream_id: API_STREAM_ID,
+                            payload_len: response.len() as u16,
+                            flags: 0,
+                            reserved: 0,
+                        };
+                        if let Ok(response_packet) = write_data_packet(
+                            &shared.config.stealth,
+                            &mut active.transport,
+                            &frame,
+                            &response,
+                        ) {
+                            let _ =
+                                write_tcp_packet(&mut stream, &response_packet, shared.tcp_mask);
+                        }
+                    }
+                } else {
+                    let _ = shared.broker.accept_batch(vec![payload], now_ms());
                     publish_stats(&shared);
                 }
             } else if packet.len() >= 4 && packet[..4] == magic[2].to_le_bytes() {
@@ -464,13 +580,14 @@ fn handle_tcp_connection(shared: Arc<Shared>, mut stream: TcpStream) {
         }
     }
     if let Some(active) = session {
-        let mut state = shared
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state
-            .router
-            .remove_device(&active.sender_pk, active.device_id);
+        {
+            let mut router = shared
+                .router
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            router.remove_device(&active.sender_pk, active.device_id);
+        }
+        release_worker(&shared, active.worker_id);
     }
     publish_stats(&shared);
 }
@@ -485,6 +602,7 @@ struct AcceptedSession {
     sender_pk: [u8; 32],
     device_id: u64,
     session_id: u64,
+    worker_id: u64,
     replaced_id: Option<u64>,
     evicted_id: Option<u64>,
 }
@@ -498,11 +616,11 @@ fn accept_handshake(
     let ephemeral = handshake_ephemeral_key(packet, config.stealth.s1 as usize)?;
     let now_seconds = now_secs();
     {
-        let mut state = shared
-            .state
+        let mut router = shared
+            .router
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !state.router.accept_ephemeral_key(&ephemeral, now_seconds) {
+        if !router.accept_ephemeral_key(&ephemeral, now_seconds) {
             return None;
         }
     }
@@ -512,14 +630,19 @@ fn accept_handshake(
     let response = write_response_packet(&config.stealth, &mut handshake, now_seconds).ok()?;
     let transport = handshake.into_transport_mode().ok()?;
     let session_id = next_session_id(shared);
-    let outcome = {
-        let mut state = shared
-            .state
+    let worker_id = {
+        let mut supervisor = shared
+            .supervisor
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state
+        supervisor.assign_session(now_ms()).ok()?.worker_id
+    };
+    let outcome = {
+        let mut router = shared
             .router
-            .register_device(sender_pk, device_id, session_id, peer, now_ms())
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        router.register_device(sender_pk, device_id, session_id, peer, now_ms())
     };
     let response = AcceptedHandshake {
         response,
@@ -528,6 +651,7 @@ fn accept_handshake(
             sender_pk,
             device_id,
             session_id,
+            worker_id,
             replaced_id: outcome.replaced.map(|old| old.session_id),
             evicted_id: outcome.evicted.map(|old| old.session_id),
         },

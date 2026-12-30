@@ -2,13 +2,15 @@
 //! ingress connected to authoritative storage and bounded quarantine.
 
 use core::fmt;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::api::{
-    ApiError, ApiMessage, ChunkAssembly, Hello, MAX_API_CHUNK_BYTES, MAX_REGISTRY_TRANSFER_BYTES,
-    OpaqueSyncRecord, OpaqueSyncRequest, OpaqueSyncStatus, RegistryApplyResult, RegistryGetRequest,
-    RegistryTransfer, ValidationStatus, decode_hash32, decode_hex, encode_hex, local_hello,
+    ApiError, ApiMessage, ArtifactChunk, ArtifactOffer, ArtifactRequest, ChunkAssembly, HeadOffer,
+    HeadPart, HeadRequest, Hello, MAX_API_CHUNK_BYTES, MAX_ARTIFACT_BYTES,
+    MAX_REGISTRY_TRANSFER_BYTES, OpaqueSyncRecord, OpaqueSyncRequest, OpaqueSyncStatus,
+    RegistryApplyResult, RegistryGetRequest, RegistryTransfer, ValidationStatus, decode_hash32,
+    decode_hex, encode_hex, local_hello,
 };
 use crate::config::DEVELOPER_IDENTITY;
 use crate::protocol::envelope::{Envelope, EnvelopeError, FLAG_EPHEMERAL_NO_STORE};
@@ -17,6 +19,7 @@ use crate::protocol::types::{EnvelopeClass, TypeId};
 use crate::protocol::validation::{ValidationError, parse_validated_envelope};
 use crate::server::pool::{PoolError, StoragePool};
 use crate::server::quarantine::{QuarantineError, QuarantineOutcome, QuarantineStore};
+use crate::update::head::verify_release_head;
 use crate::update::registry_store::{RegistryStore, RegistryStoreError};
 
 /// Result of accepting one incoming envelope.
@@ -92,11 +95,28 @@ impl From<RegistryStoreError> for RelayEngineError {
     }
 }
 
+const MAX_CACHED_HEADS: usize = 16;
+const MAX_CACHED_ARTIFACTS: usize = 16;
+const MAX_PENDING_ASSEMBLIES: usize = 64;
+
 struct RegistryAssembly {
     epoch: u64,
     hash: String,
     total_size: u32,
     assembly: ChunkAssembly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedHead {
+    head: Vec<u8>,
+    proof: Vec<u8>,
+    digest: [u8; 32],
+}
+
+#[derive(Default)]
+struct CachedHeadParts {
+    head: Option<Vec<u8>>,
+    proof: Option<Vec<u8>>,
 }
 
 /// Relay server state owning the registry, authoritative pool, and quarantine.
@@ -105,6 +125,12 @@ pub struct RelayEngine {
     pool: StoragePool,
     quarantine: QuarantineStore,
     assemblies: HashMap<u32, RegistryAssembly>,
+    head_parts: HashMap<(u32, u64, HeadPart), ChunkAssembly>,
+    partial_heads: HashMap<u64, CachedHeadParts>,
+    cached_heads: BTreeMap<u64, CachedHead>,
+    artifact_offers: HashMap<String, ArtifactOffer>,
+    artifact_assemblies: HashMap<String, ChunkAssembly>,
+    cached_artifacts: BTreeMap<String, Vec<u8>>,
     software_version: String,
 }
 
@@ -131,6 +157,12 @@ impl RelayEngine {
             pool,
             quarantine,
             assemblies: HashMap::new(),
+            head_parts: HashMap::new(),
+            partial_heads: HashMap::new(),
+            cached_heads: BTreeMap::new(),
+            artifact_offers: HashMap::new(),
+            artifact_assemblies: HashMap::new(),
+            cached_artifacts: BTreeMap::new(),
             software_version: env!("CARGO_PKG_VERSION").to_owned(),
         })
     }
@@ -153,6 +185,11 @@ impl RelayEngine {
     /// Quarantine store.
     pub fn quarantine(&self) -> &QuarantineStore {
         &self.quarantine
+    }
+
+    /// Mutable quarantine store for broker flush/maintenance.
+    pub fn quarantine_mut(&mut self) -> &mut QuarantineStore {
+        &mut self.quarantine
     }
 
     /// Build this relay's `Hello` message for the current registry state.
@@ -243,11 +280,20 @@ impl RelayEngine {
             ApiMessage::OpaqueSyncRecord { .. } | ApiMessage::OpaqueSyncStatus { .. } => {
                 Ok(Vec::new())
             }
-            ApiMessage::HeadRequest { .. }
-            | ApiMessage::HeadOffer { .. }
-            | ApiMessage::ArtifactOffer { .. }
-            | ApiMessage::ArtifactRequest { .. }
-            | ApiMessage::ArtifactChunk { .. } => Ok(Vec::new()),
+            ApiMessage::HeadRequest { request } => self.handle_head_request(request),
+            ApiMessage::HeadOffer { offer } => {
+                self.handle_head_offer(offer)?;
+                Ok(Vec::new())
+            }
+            ApiMessage::ArtifactOffer { offer } => {
+                self.handle_artifact_offer(offer);
+                Ok(Vec::new())
+            }
+            ApiMessage::ArtifactChunk { chunk } => {
+                self.handle_artifact_chunk(chunk)?;
+                Ok(Vec::new())
+            }
+            ApiMessage::ArtifactRequest { request } => self.handle_artifact_request(request),
         }
     }
 
@@ -371,6 +417,205 @@ impl RelayEngine {
             }
             Err(error) => Ok(Some(rejected_result(&transfer, error.to_string()))),
         }
+    }
+
+    fn handle_head_request(
+        &self,
+        request: HeadRequest,
+    ) -> Result<Vec<ApiMessage>, RelayEngineError> {
+        request.validate()?;
+        let Some(cached) = self.cached_heads.get(&request.epoch) else {
+            return Ok(Vec::new());
+        };
+        let bytes = match request.part {
+            HeadPart::Head => &cached.head,
+            HeadPart::Proof => &cached.proof,
+        };
+        let total_size = bytes.len() as u32;
+        let mut responses = Vec::new();
+        for (index, chunk) in bytes.chunks(MAX_API_CHUNK_BYTES).enumerate() {
+            let offset = (index * MAX_API_CHUNK_BYTES) as u32;
+            let end = offset as usize + chunk.len();
+            responses.push(ApiMessage::HeadOffer {
+                offer: HeadOffer {
+                    request_id: request.request_id,
+                    epoch: request.epoch,
+                    part: request.part,
+                    total_size,
+                    offset,
+                    data: encode_hex(chunk),
+                    last: end == bytes.len(),
+                },
+            });
+        }
+        Ok(responses)
+    }
+
+    fn handle_head_offer(&mut self, offer: HeadOffer) -> Result<(), RelayEngineError> {
+        let key = (offer.request_id, offer.epoch, offer.part);
+        if offer.offset == 0 {
+            if self.head_parts.len() >= MAX_PENDING_ASSEMBLIES {
+                self.head_parts.clear();
+            }
+            let max_size = match offer.part {
+                HeadPart::Head => crate::api::MAX_RELEASE_HEAD_BYTES,
+                HeadPart::Proof => crate::api::MAX_RELEASE_PROOF_BYTES,
+            };
+            let assembly = ChunkAssembly::new(offer.total_size, max_size)?;
+            self.head_parts.insert(key, assembly);
+        }
+        let Some(entry) = self.head_parts.get_mut(&key) else {
+            return Ok(());
+        };
+        let Ok(data) = decode_hex(&offer.data, "data") else {
+            return Ok(());
+        };
+        let push_result = entry.push(offer.offset, &data, offer.last);
+        let complete = push_result.is_ok() && entry.is_complete();
+        if push_result.is_err() {
+            self.head_parts.remove(&key);
+            return Ok(());
+        }
+        if !complete {
+            return Ok(());
+        }
+        let Some(assembly) = self.head_parts.remove(&key) else {
+            return Ok(());
+        };
+        let Ok(bytes) = assembly.finish() else {
+            return Ok(());
+        };
+        let parts = self.partial_heads.entry(offer.epoch).or_default();
+        match offer.part {
+            HeadPart::Head => parts.head = Some(bytes),
+            HeadPart::Proof => parts.proof = Some(bytes),
+        }
+        if let Some((head, proof)) = parts.head.clone().zip(parts.proof.clone()) {
+            match verify_release_head(&head, &proof, &DEVELOPER_IDENTITY) {
+                Ok(verified) if verified.head.epoch == offer.epoch => {
+                    self.cached_heads.insert(
+                        offer.epoch,
+                        CachedHead {
+                            head,
+                            proof,
+                            digest: verified.digest,
+                        },
+                    );
+                    self.partial_heads.remove(&offer.epoch);
+                    while self.cached_heads.len() > MAX_CACHED_HEADS {
+                        let Some(first) = self.cached_heads.keys().next().copied() else {
+                            break;
+                        };
+                        self.cached_heads.remove(&first);
+                    }
+                }
+                _ => {
+                    self.partial_heads.remove(&offer.epoch);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_artifact_offer(&mut self, offer: ArtifactOffer) {
+        if self.artifact_offers.len() >= MAX_CACHED_ARTIFACTS
+            && !self.artifact_offers.contains_key(&offer.name)
+            && let Some(first) = self.artifact_offers.keys().next().cloned()
+        {
+            self.artifact_offers.remove(&first);
+            self.cached_artifacts.remove(&first);
+            self.artifact_assemblies.remove(&first);
+        }
+        self.artifact_offers.insert(offer.name.clone(), offer);
+    }
+
+    fn handle_artifact_chunk(&mut self, chunk: ArtifactChunk) -> Result<(), RelayEngineError> {
+        let Some(offer) = self.artifact_offers.get(&chunk.name).cloned() else {
+            return Ok(());
+        };
+        if chunk.epoch != offer.epoch || chunk.total_size != offer.size {
+            return Ok(());
+        }
+        if chunk.offset == 0 {
+            if self.artifact_assemblies.len() >= MAX_PENDING_ASSEMBLIES {
+                self.artifact_assemblies.clear();
+            }
+            let Ok(total_u32) = u32::try_from(offer.size) else {
+                return Ok(());
+            };
+            let Ok(max_usize) = usize::try_from(MAX_ARTIFACT_BYTES) else {
+                return Ok(());
+            };
+            let assembly = ChunkAssembly::new(total_u32, max_usize)?;
+            self.artifact_assemblies
+                .insert(chunk.name.clone(), assembly);
+        }
+        let Ok(offset_u32) = u32::try_from(chunk.offset) else {
+            return Ok(());
+        };
+        let Some(entry) = self.artifact_assemblies.get_mut(&chunk.name) else {
+            return Ok(());
+        };
+        let Ok(data) = decode_hex(&chunk.data, "data") else {
+            return Ok(());
+        };
+        let push_result = entry.push(offset_u32, &data, chunk.last);
+        let complete = push_result.is_ok() && entry.is_complete();
+        if push_result.is_err() {
+            self.artifact_assemblies.remove(&chunk.name);
+            return Ok(());
+        }
+        if !complete {
+            return Ok(());
+        }
+        let Some(assembly) = self.artifact_assemblies.remove(&chunk.name) else {
+            return Ok(());
+        };
+        let Ok(bytes) = assembly.finish() else {
+            return Ok(());
+        };
+        if bytes.len() as u64 == offer.size
+            && encode_hex(blake3::hash(&bytes).as_bytes()) == offer.blake3
+        {
+            self.cached_artifacts.insert(chunk.name, bytes);
+            while self.cached_artifacts.len() > MAX_CACHED_ARTIFACTS {
+                let Some(first) = self.cached_artifacts.keys().next().cloned() else {
+                    break;
+                };
+                self.cached_artifacts.remove(&first);
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_artifact_request(
+        &self,
+        request: ArtifactRequest,
+    ) -> Result<Vec<ApiMessage>, RelayEngineError> {
+        request.validate()?;
+        let Some(bytes) = self.cached_artifacts.get(&request.name) else {
+            return Ok(Vec::new());
+        };
+        let Some(offer) = self.artifact_offers.get(&request.name) else {
+            return Ok(Vec::new());
+        };
+        let total_size = bytes.len() as u64;
+        if request.offset >= total_size {
+            return Ok(Vec::new());
+        }
+        let start = request.offset as usize;
+        let max_len = (request.max_bytes as usize).min(MAX_API_CHUNK_BYTES);
+        let end = (start + max_len).min(bytes.len());
+        let chunk = ArtifactChunk {
+            request_id: request.request_id,
+            name: request.name.clone(),
+            epoch: offer.epoch,
+            total_size,
+            offset: request.offset,
+            data: encode_hex(&bytes[start..end]),
+            last: end == bytes.len(),
+        };
+        Ok(vec![ApiMessage::ArtifactChunk { chunk }])
     }
 
     fn handle_opaque_sync(

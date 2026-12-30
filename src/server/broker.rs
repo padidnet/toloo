@@ -1,0 +1,300 @@
+//! Single-writer storage broker.
+//!
+//! The broker owns the only [`RelayEngine`] / [`StoragePool`] instance on a
+//! dedicated thread. Workers and session handlers never map or mutate the pool
+//! directly; they send bounded batched append and API requests over channels.
+
+use core::fmt;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use crate::api::ApiMessage;
+use crate::server::api::{EnvelopeDisposition, RelayEngine, RelayEngineError};
+use crate::server::pool::PoolStats;
+use crate::server::quarantine::QuarantineStats;
+
+const BROKER_QUEUE_DEPTH: usize = 1024;
+
+/// Errors returned by the storage broker handle.
+#[derive(Debug)]
+pub enum BrokerError {
+    Engine(Box<RelayEngineError>),
+    Spawn(String),
+    Join(String),
+    Stopped,
+}
+
+impl fmt::Display for BrokerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Engine(error) => write!(f, "storage broker engine error: {error}"),
+            Self::Spawn(message) => write!(f, "cannot spawn storage broker: {message}"),
+            Self::Join(message) => write!(f, "storage broker thread failed: {message}"),
+            Self::Stopped => f.write_str("storage broker is stopped"),
+        }
+    }
+}
+
+impl std::error::Error for BrokerError {}
+
+impl From<RelayEngineError> for BrokerError {
+    fn from(error: RelayEngineError) -> Self {
+        Self::Engine(Box::new(error))
+    }
+}
+
+/// Snapshot of broker-owned storage state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BrokerStats {
+    pub pool: PoolStats,
+    pub quarantine: QuarantineStats,
+    pub registry_epoch: u64,
+    pub registry_hash: [u8; 32],
+}
+
+enum StorageCommand {
+    AcceptBatch {
+        envelopes: Vec<Vec<u8>>,
+        now_ms: u64,
+        reply: SyncSender<Vec<Result<EnvelopeDisposition, String>>>,
+    },
+    HandleApi {
+        message: ApiMessage,
+        now_ms: u64,
+        reply: SyncSender<Result<Vec<ApiMessage>, BrokerError>>,
+    },
+    Lookup {
+        id: [u8; 32],
+        reply: SyncSender<Result<Option<u64>, BrokerError>>,
+    },
+    ReadEnvelope {
+        offset: u64,
+        reply: SyncSender<Result<Vec<u8>, BrokerError>>,
+    },
+    Stats {
+        reply: SyncSender<BrokerStats>,
+    },
+    Flush {
+        reply: SyncSender<Result<(), BrokerError>>,
+    },
+    Shutdown {
+        reply: SyncSender<()>,
+    },
+}
+
+/// Cloneable handle to the single-writer storage broker thread.
+pub struct StorageBrokerHandle {
+    tx: SyncSender<StorageCommand>,
+    join: Arc<Mutex<Option<JoinHandle<()>>>>,
+}
+
+impl Clone for StorageBrokerHandle {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            join: self.join.clone(),
+        }
+    }
+}
+
+impl StorageBrokerHandle {
+    /// Start a broker thread owning `engine`.
+    pub fn start(engine: RelayEngine) -> Result<Self, BrokerError> {
+        let (tx, rx) = mpsc::sync_channel(BROKER_QUEUE_DEPTH);
+        let join = thread::Builder::new()
+            .name("toloo-storage-broker".to_owned())
+            .spawn(move || broker_loop(engine, rx))
+            .map_err(|error| BrokerError::Spawn(error.to_string()))?;
+        Ok(Self {
+            tx,
+            join: Arc::new(Mutex::new(Some(join))),
+        })
+    }
+
+    /// Open persistent storage paths and start the broker thread.
+    pub fn open(
+        pool_path: impl AsRef<std::path::Path>,
+        capacity: u64,
+        registry_dir: impl AsRef<std::path::Path>,
+        quarantine_path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, BrokerError> {
+        let engine = RelayEngine::open(pool_path, capacity, registry_dir, quarantine_path)?;
+        Self::start(engine)
+    }
+
+    /// Process a batch of raw envelopes through one broker IPC round-trip.
+    pub fn accept_batch(
+        &self,
+        envelopes: Vec<Vec<u8>>,
+        now_ms: u64,
+    ) -> Result<Vec<Result<EnvelopeDisposition, String>>, BrokerError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(StorageCommand::AcceptBatch {
+                envelopes,
+                now_ms,
+                reply: reply_tx,
+            })
+            .map_err(|_| BrokerError::Stopped)?;
+        reply_rx.recv().map_err(|_| BrokerError::Stopped)
+    }
+
+    /// Process one API message through the broker-owned relay engine.
+    pub fn handle_api(
+        &self,
+        message: ApiMessage,
+        now_ms: u64,
+    ) -> Result<Vec<ApiMessage>, BrokerError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(StorageCommand::HandleApi {
+                message,
+                now_ms,
+                reply: reply_tx,
+            })
+            .map_err(|_| BrokerError::Stopped)?;
+        reply_rx.recv().map_err(|_| BrokerError::Stopped)?
+    }
+
+    /// Look up a stored envelope offset by full EVENT/content ID.
+    pub fn lookup(&self, id: [u8; 32]) -> Result<Option<u64>, BrokerError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(StorageCommand::Lookup {
+                id,
+                reply: reply_tx,
+            })
+            .map_err(|_| BrokerError::Stopped)?;
+        reply_rx.recv().map_err(|_| BrokerError::Stopped)?
+    }
+
+    /// Read a stored envelope copy through the broker.
+    pub fn read_envelope(&self, offset: u64) -> Result<Vec<u8>, BrokerError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(StorageCommand::ReadEnvelope {
+                offset,
+                reply: reply_tx,
+            })
+            .map_err(|_| BrokerError::Stopped)?;
+        reply_rx.recv().map_err(|_| BrokerError::Stopped)?
+    }
+
+    /// Current pool/quarantine/registry counters.
+    pub fn stats(&self) -> Result<BrokerStats, BrokerError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(StorageCommand::Stats { reply: reply_tx })
+            .map_err(|_| BrokerError::Stopped)?;
+        reply_rx.recv().map_err(|_| BrokerError::Stopped)
+    }
+
+    /// Flush pool and quarantine state to disk.
+    pub fn flush(&self) -> Result<(), BrokerError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(StorageCommand::Flush { reply: reply_tx })
+            .map_err(|_| BrokerError::Stopped)?;
+        reply_rx.recv().map_err(|_| BrokerError::Stopped)?
+    }
+
+    /// Flush, stop the broker thread, and join it.
+    pub fn shutdown(&self) -> Result<(), BrokerError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(StorageCommand::Shutdown { reply: reply_tx })
+            .is_ok()
+        {
+            let _ = reply_rx.recv();
+        }
+        let handle = self
+            .join
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            handle
+                .join()
+                .map_err(|_| BrokerError::Join("broker thread panicked".to_owned()))?;
+            return Ok(());
+        }
+        Err(BrokerError::Stopped)
+    }
+}
+
+fn broker_loop(mut engine: RelayEngine, rx: Receiver<StorageCommand>) {
+    while let Ok(command) = rx.recv() {
+        match command {
+            StorageCommand::AcceptBatch {
+                envelopes,
+                now_ms,
+                reply,
+            } => {
+                let outcomes = envelopes
+                    .iter()
+                    .map(|bytes| {
+                        engine
+                            .accept_envelope(bytes, now_ms)
+                            .map_err(|error| error.to_string())
+                    })
+                    .collect();
+                let _ = reply.send(outcomes);
+            }
+            StorageCommand::HandleApi {
+                message,
+                now_ms,
+                reply,
+            } => {
+                let result = engine
+                    .handle_api(message, now_ms)
+                    .map_err(BrokerError::from);
+                let _ = reply.send(result);
+            }
+            StorageCommand::Lookup { id, reply } => {
+                let result = Ok(engine.pool().lookup_eid(&id));
+                let _ = reply.send(result);
+            }
+            StorageCommand::ReadEnvelope { offset, reply } => {
+                let result = engine
+                    .pool()
+                    .envelope_at(offset)
+                    .map(|bytes| bytes.to_vec())
+                    .map_err(RelayEngineError::from)
+                    .map_err(BrokerError::from);
+                let _ = reply.send(result);
+            }
+            StorageCommand::Stats { reply } => {
+                let registry = engine.registry().current();
+                let _ = reply.send(BrokerStats {
+                    pool: engine.pool().stats(),
+                    quarantine: engine.quarantine().stats(),
+                    registry_epoch: registry.payload.epoch,
+                    registry_hash: registry.digest,
+                });
+            }
+            StorageCommand::Flush { reply } => {
+                let result = engine
+                    .pool_mut()
+                    .flush()
+                    .map_err(RelayEngineError::from)
+                    .map_err(BrokerError::from)
+                    .and_then(|()| {
+                        engine
+                            .quarantine_mut()
+                            .flush()
+                            .map_err(RelayEngineError::from)
+                            .map_err(BrokerError::from)
+                    });
+                let _ = reply.send(result);
+            }
+            StorageCommand::Shutdown { reply } => {
+                let _ = engine.pool_mut().flush();
+                let _ = engine.quarantine_mut().flush();
+                let _ = reply.send(());
+                break;
+            }
+        }
+    }
+}

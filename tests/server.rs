@@ -50,22 +50,20 @@ mod pool {
             assert_eq!(pool.lookup_eid(&eid_first), Some(first_offset));
             assert_eq!(pool.envelope_at(first_offset).unwrap(), first.as_slice());
 
-            let mut sig2 = [0x22u8; 64];
-            let mut sig3 = [0x33u8; 64];
+            let sig2 = [0x22u8; 64];
+            let sig3 = [0x33u8; 64];
             pool.upgrade_lifecycle(first_offset, 42, &sig2, &sig3)
                 .unwrap();
             let stored = pool.envelope_at(first_offset).unwrap();
             assert_eq!(&stored[0x96..0x9e], &42u64.to_le_bytes());
             assert_eq!(&stored[0x9e..0xde], &sig2);
             assert_eq!(&stored[0xde..0x11e], &sig3);
-            sig2[0] = 0;
-            sig3[0] = 0;
             pool.flush().unwrap();
             (first_offset, second_offset)
         };
 
         // Reopen from the snapshot and verify both records and the upgrade.
-        let mut pool = StoragePool::open_with_capacity(&path, 64 * 1024).unwrap();
+        let pool = StoragePool::open_with_capacity(&path, 64 * 1024).unwrap();
         assert_eq!(pool.stats().envelope_count, 2);
         assert_eq!(pool.envelope_at(offset_first).unwrap(), {
             let mut expected = first.clone();
@@ -310,12 +308,12 @@ mod quarantine {
         assert!(1_800_000_500_000 > NOW + MAX_FUTURE_SKEW_MS);
 
         let reserved = envelope_with_flags(&key, 0x000C, b"flags", 0x0020);
-        assert_eq!(
+        assert!(matches!(
             store.offer(&reserved, NOW),
             Err(QuarantineError::Envelope(
                 EnvelopeError::InvalidFlagCombination(FlagError::ReservedBits)
             ))
-        );
+        ));
 
         let ephemeral = envelope_with_flags(&key, 0x000C, b"gone", FLAG_EPHEMERAL_NO_STORE);
         assert!(matches!(
@@ -1002,5 +1000,617 @@ mod engine {
         drop(relay2);
         cleanup_engine(&base1);
         cleanup_engine(&base2);
+    }
+}
+
+mod m5 {
+    use std::path::PathBuf;
+
+    use ed25519_dalek::SigningKey;
+    use toloo::api::{ApiMessage, RegistryTransfer, encode_hex};
+    use toloo::config::DEVELOPER_IDENTITY;
+    use toloo::protocol::envelope::{
+        EventHeader, build_depth1_envelope, parse_envelope, parse_event_envelope_any,
+    };
+    use toloo::protocol::registry::{
+        REGISTRY_FORMAT, RegistryPayload, TypeDefinition, TypeStatus, sign_registry,
+        verify_baseline_registry, verify_registry,
+    };
+    use toloo::protocol::schema::{FieldKind, FieldSchema, Schema};
+    use toloo::protocol::types::TYPE_MESSAGE;
+    use toloo::server::{
+        EnvelopeDisposition, StorageBrokerHandle, Supervisor, SupervisorError, WorkerState,
+    };
+
+    const NOW: u64 = 1_800_000_100_000;
+
+    fn temp_base(suffix: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "toloo-m5-{}-{}-{suffix}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn cleanup(base: &PathBuf) {
+        let pool = base.with_extension("dat");
+        let _ = std::fs::remove_file(&pool);
+        let _ = std::fs::remove_file(pool.with_extension("snap"));
+        let _ = std::fs::remove_file(base.with_extension("quarantine"));
+        let _ = std::fs::remove_file(base.with_extension("quarantine.tmp"));
+        let _ = std::fs::remove_dir_all(base.with_extension("registry"));
+    }
+
+    #[test]
+    fn supervisor_handoff_drain_timeout_rollback_and_gc() {
+        let mut supervisor = Supervisor::new(100);
+        assert_eq!(
+            supervisor.assign_session(0).unwrap_err(),
+            SupervisorError::NoHealthyWorker
+        );
+
+        let w1 = supervisor.register_worker("1.0.0", 1, 1, 1, 0);
+        supervisor.activate_worker(w1, 0).unwrap();
+        let w1_assignments: Vec<u64> = (0..8)
+            .map(|_| supervisor.assign_session(10).unwrap().worker_id)
+            .collect();
+        assert!(w1_assignments.iter().all(|id| *id == w1));
+        assert_eq!(supervisor.worker(w1).unwrap().active_sessions, 8);
+        assert_eq!(supervisor.worker(w1).unwrap().total_sessions, 8);
+
+        let w2 = supervisor.register_worker("1.1.0", 1, 1, 1, 50);
+        supervisor.activate_worker(w2, 50).unwrap();
+        assert_eq!(
+            supervisor.worker(w1).unwrap().state,
+            WorkerState::Draining { deadline_ms: 150 }
+        );
+        assert_eq!(supervisor.worker(w2).unwrap().state, WorkerState::Active);
+        let assignment = supervisor.assign_session(60).unwrap();
+        assert_eq!(assignment.worker_id, w2);
+        assert_eq!(assignment.generation, 2);
+        assert_eq!(assignment.version, "1.1.0");
+
+        for _ in 0..7 {
+            assert_eq!(supervisor.release_session(w1, 70).unwrap(), None);
+        }
+        assert_eq!(
+            supervisor.worker(w1).unwrap().state,
+            WorkerState::Draining { deadline_ms: 150 }
+        );
+        assert_eq!(supervisor.release_session(w1, 80).unwrap(), Some(w1));
+        assert_eq!(supervisor.worker(w1).unwrap().state, WorkerState::Stopped);
+        assert_eq!(supervisor.worker(w2).unwrap().active_sessions, 1);
+
+        // Failed new worker rolls back to previous known-good worker.
+        let w3 = supervisor.register_worker("1.2.0", 1, 1, 1, 100);
+        supervisor.activate_worker(w3, 100).unwrap();
+        assert_eq!(supervisor.current_worker_id(), Some(w3));
+        let rolled_back = supervisor.rollback_worker(w3, 110).unwrap();
+        assert_eq!(rolled_back, w2);
+        assert_eq!(supervisor.current_worker_id(), Some(w2));
+        assert_eq!(supervisor.worker(w3).unwrap().state, WorkerState::Failed);
+        assert_eq!(supervisor.worker(w2).unwrap().state, WorkerState::Active);
+        assert_eq!(supervisor.assign_session(120).unwrap().worker_id, w2);
+
+        // Drain timeout stops remaining old sessions even if not released.
+        let mut timeout_supervisor = Supervisor::new(50);
+        let old = timeout_supervisor.register_worker("1.0.0", 1, 1, 1, 0);
+        timeout_supervisor.activate_worker(old, 0).unwrap();
+        timeout_supervisor.assign_session(0).unwrap();
+        let new = timeout_supervisor.register_worker("1.1.0", 1, 1, 1, 10);
+        timeout_supervisor.activate_worker(new, 10).unwrap();
+        assert_eq!(
+            timeout_supervisor.worker(old).unwrap().state,
+            WorkerState::Draining { deadline_ms: 60 }
+        );
+        assert!(timeout_supervisor.expire_drains(59).is_empty());
+        assert_eq!(timeout_supervisor.expire_drains(60), vec![old]);
+        assert_eq!(
+            timeout_supervisor.worker(old).unwrap().state,
+            WorkerState::Stopped
+        );
+        assert_eq!(
+            timeout_supervisor.assign_session(61).unwrap().worker_id,
+            new
+        );
+
+        // Retention GC keeps current and previous known-good workers only.
+        let mut gc_supervisor = Supervisor::new(1000);
+        let g1 = gc_supervisor.register_worker("1", 1, 1, 1, 0);
+        gc_supervisor.activate_worker(g1, 0).unwrap();
+        gc_supervisor.assign_session(0).unwrap();
+        let g2 = gc_supervisor.register_worker("2", 1, 1, 1, 10);
+        gc_supervisor.activate_worker(g2, 10).unwrap();
+        gc_supervisor.assign_session(10).unwrap();
+        gc_supervisor.release_session(g1, 20).unwrap();
+        let g3 = gc_supervisor.register_worker("3", 1, 1, 1, 30);
+        gc_supervisor.activate_worker(g3, 30).unwrap();
+        gc_supervisor.assign_session(30).unwrap();
+        gc_supervisor.release_session(g2, 40).unwrap();
+        let removed = gc_supervisor.gc_workers(200, 100);
+        assert_eq!(removed, vec![g1]);
+        assert!(
+            gc_supervisor.worker(g2).is_some(),
+            "previous known-good kept"
+        );
+        assert!(gc_supervisor.worker(g3).is_some(), "current kept");
+
+        let stats = supervisor.stats();
+        assert_eq!(stats.workers, 3);
+        assert_eq!(stats.active_workers, 1);
+        assert_eq!(stats.active_sessions, 2);
+    }
+
+    fn schema_u32() -> Schema {
+        Schema {
+            fields: vec![FieldSchema {
+                name: "value".to_owned(),
+                optional: false,
+                kind: FieldKind::U32,
+            }],
+        }
+    }
+
+    fn registry_document() -> (Vec<u8>, String) {
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let baseline = verify_baseline_registry(&DEVELOPER_IDENTITY).unwrap();
+        let payload = RegistryPayload {
+            format: REGISTRY_FORMAT,
+            protocol_version: 1,
+            minimum_engine_version: 1,
+            epoch: 2,
+            previous_epoch_blake3: Some(encode_hex(&baseline.digest)),
+            types: vec![TypeDefinition {
+                id: 0x000B,
+                name: "Counter".to_owned(),
+                schema: schema_u32(),
+                status: TypeStatus::Active,
+            }],
+        };
+        let bytes = sign_registry(&payload, &key).unwrap();
+        let verified = verify_registry(&bytes, &DEVELOPER_IDENTITY).unwrap();
+        (bytes, encode_hex(&verified.digest))
+    }
+
+    #[test]
+    fn broker_serializes_concurrent_workers_and_registry_handoff_without_loss() {
+        let base = temp_base("broker");
+        let pool_path = base.with_extension("dat");
+        let registry_dir = base.with_extension("registry");
+        let quarantine_path = base.with_extension("quarantine");
+        let broker =
+            StorageBrokerHandle::open(&pool_path, 4 * 1024 * 1024, &registry_dir, &quarantine_path)
+                .unwrap();
+        assert_eq!(broker.stats().unwrap().registry_epoch, 1);
+
+        let mut dynamic_ids = Vec::new();
+        let mut core_ids = Vec::new();
+        let mut pre_dynamic = Vec::new();
+        let key = SigningKey::from_bytes(&[51u8; 32]);
+        for index in 0..20u32 {
+            let payload = (index + 1).to_le_bytes();
+            let bytes = {
+                let mut header = EventHeader {
+                    event_type: 0x000B,
+                    timestamp_ms: 1_800_000_000_000 + u64::from(index),
+                    room_or_tag: [0x88; 32],
+                    ..Default::default()
+                };
+                build_depth1_envelope(&mut header, &payload, &key, 0).unwrap()
+            };
+            let id = parse_event_envelope_any(&bytes).unwrap().eid();
+            dynamic_ids.push(id);
+            pre_dynamic.push(bytes);
+        }
+        let pre_results = broker.accept_batch(pre_dynamic, NOW).unwrap();
+        assert_eq!(pre_results.len(), 20);
+        for result in pre_results {
+            assert!(matches!(
+                result.unwrap(),
+                EnvelopeDisposition::Quarantined { .. }
+            ));
+        }
+        let pre_stats = broker.stats().unwrap();
+        assert_eq!(pre_stats.pool.envelope_count, 0);
+        assert_eq!(pre_stats.quarantine.records, 20);
+
+        let (document, hash) = registry_document();
+        let total_size = document.len() as u32;
+
+        let mut batches: Vec<Vec<Vec<u8>>> = Vec::new();
+        for worker in 0..4u32 {
+            let worker_key = SigningKey::from_bytes(&[60 + worker as u8; 32]);
+            for batch_index in 0..4u32 {
+                let mut batch = Vec::new();
+                for item in 0..5u32 {
+                    let index = worker * 100 + batch_index * 10 + item;
+                    if item % 2 == 0 {
+                        let mut header = EventHeader {
+                            event_type: TYPE_MESSAGE,
+                            timestamp_ms: 1_800_000_000_500 + u64::from(index),
+                            room_or_tag: [0x99; 32],
+                            ..Default::default()
+                        };
+                        let payload = index.to_le_bytes();
+                        let bytes =
+                            build_depth1_envelope(&mut header, &payload, &worker_key, 0).unwrap();
+                        core_ids.push(parse_envelope(&bytes).unwrap().id());
+                        batch.push(bytes);
+                    } else {
+                        let mut header = EventHeader {
+                            event_type: 0x000B,
+                            timestamp_ms: 1_800_000_000_500 + u64::from(index),
+                            room_or_tag: [0x99; 32],
+                            ..Default::default()
+                        };
+                        let payload = (index + 1000).to_le_bytes();
+                        let bytes =
+                            build_depth1_envelope(&mut header, &payload, &worker_key, 0).unwrap();
+                        dynamic_ids.push(parse_event_envelope_any(&bytes).unwrap().eid());
+                        batch.push(bytes);
+                    }
+                }
+                batches.push(batch);
+            }
+        }
+        assert_eq!(core_ids.len(), 40);
+        assert_eq!(dynamic_ids.len(), 60);
+
+        let mut threads = Vec::new();
+        for batch_sequence in batches.chunks(4) {
+            let sequences: Vec<Vec<Vec<u8>>> = batch_sequence.to_vec();
+            let handle = broker.clone();
+            threads.push(std::thread::spawn(move || {
+                for batch in sequences {
+                    let results = handle.accept_batch(batch, NOW).unwrap();
+                    for result in results {
+                        assert!(matches!(
+                            result.unwrap(),
+                            EnvelopeDisposition::Authoritative { .. }
+                                | EnvelopeDisposition::Quarantined { .. }
+                        ));
+                    }
+                }
+            }));
+        }
+
+        let apply_handle = broker.clone();
+        let apply_thread = std::thread::spawn(move || {
+            for (index, chunk) in document.chunks(toloo::api::MAX_API_CHUNK_BYTES).enumerate() {
+                let offset = (index * toloo::api::MAX_API_CHUNK_BYTES) as u32;
+                let end = offset as usize + chunk.len();
+                let message = ApiMessage::RegistryApply {
+                    transfer: RegistryTransfer {
+                        request_id: 77,
+                        epoch: 2,
+                        hash: hash.clone(),
+                        total_size,
+                        offset,
+                        data: encode_hex(chunk),
+                        last: end == document.len(),
+                    },
+                };
+                let responses = apply_handle.handle_api(message, NOW).unwrap();
+                if end == document.len() {
+                    assert_eq!(responses.len(), 1);
+                }
+            }
+        });
+        apply_thread.join().unwrap();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        let final_stats = broker.stats().unwrap();
+        assert_eq!(final_stats.registry_epoch, 2);
+        assert_eq!(final_stats.pool.envelope_count, 100);
+        assert_eq!(final_stats.quarantine.records, 0);
+        for id in core_ids.iter().chain(dynamic_ids.iter()) {
+            assert!(broker.lookup(*id).unwrap().is_some(), "envelope persisted");
+        }
+        let first_core_id = core_ids[0];
+        let offset = broker.lookup(first_core_id).unwrap().unwrap();
+        let stored = broker.read_envelope(offset).unwrap();
+        assert_eq!(parse_envelope(&stored).unwrap().id(), first_core_id);
+
+        broker.flush().unwrap();
+        let before_reopen = broker.stats().unwrap();
+        broker.shutdown().unwrap();
+
+        let reopened =
+            StorageBrokerHandle::open(&pool_path, 4 * 1024 * 1024, &registry_dir, &quarantine_path)
+                .unwrap();
+        let after_reopen = reopened.stats().unwrap();
+        assert_eq!(after_reopen.pool.envelope_count, 100);
+        assert_eq!(after_reopen.registry_epoch, 2);
+        assert_eq!(after_reopen.registry_hash, final_stats.registry_hash);
+        assert_eq!(before_reopen.pool.data_end, after_reopen.pool.data_end);
+        reopened.shutdown().unwrap();
+        cleanup(&base);
+    }
+}
+
+mod m6_peers {
+    use std::path::PathBuf;
+
+    use toloo::api::{
+        ApiMessage, ArtifactChunk, ArtifactOffer, ArtifactRequest, ChunkAssembly, HeadOffer,
+        HeadPart, HeadRequest, MAX_API_CHUNK_BYTES, encode_hex,
+    };
+    use toloo::config::DEVELOPER_IDENTITY;
+    use toloo::server::RelayEngine;
+    use toloo::update::{
+        RELEASE_HEAD_FORMAT, ReleaseAsset, ReleaseHead, sign_release_head, verify_asset,
+        verify_release_head,
+    };
+
+    fn temp_base() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "toloo-m6-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn relay_caches_and_serves_signed_heads_and_artifact_chunks_for_blackout_peers() {
+        let base = temp_base();
+        let pool_path = base.with_extension("dat");
+        let registry_dir = base.with_extension("registry");
+        let quarantine_path = base.with_extension("quarantine");
+        let mut relay =
+            RelayEngine::open(&pool_path, 1024 * 1024, &registry_dir, &quarantine_path).unwrap();
+
+        let artifact_bytes: Vec<u8> = (0..2500u32).map(|value| (value % 251) as u8).collect();
+        let asset = ReleaseAsset {
+            name: "artifact.bin".to_owned(),
+            platform: "test-platform".to_owned(),
+            size: artifact_bytes.len() as u64,
+            blake3: encode_hex(blake3::hash(&artifact_bytes).as_bytes()),
+            url: "releases/download/v1.0.0/artifact.bin".to_owned(),
+        };
+        let head = ReleaseHead {
+            format: RELEASE_HEAD_FORMAT,
+            kind: "toloo".to_owned(),
+            channel: "stable".to_owned(),
+            epoch: 1,
+            version: "1.0.0".to_owned(),
+            protocol_version: 1,
+            registry_epoch: 1,
+            transport_version: 1,
+            api_version: 1,
+            minimum_from_version: Some("0.1.0".to_owned()),
+            previous_head_blake3: None,
+            created_at_ms: 1_800_000_000_000,
+            assets: vec![asset.clone()],
+        };
+        let (head_bytes, proof_bytes) =
+            sign_release_head(&head, &ed25519_dalek::SigningKey::from_bytes(&[7u8; 32])).unwrap();
+        let verified = verify_release_head(&head_bytes, &proof_bytes, &DEVELOPER_IDENTITY).unwrap();
+
+        let push_head_part =
+            |relay: &mut RelayEngine, request_id: u32, part: HeadPart, bytes: &[u8]| {
+                for (index, chunk) in bytes.chunks(MAX_API_CHUNK_BYTES).enumerate() {
+                    let offset = (index * MAX_API_CHUNK_BYTES) as u32;
+                    let end = offset as usize + chunk.len();
+                    let responses = relay
+                        .handle_api(
+                            ApiMessage::HeadOffer {
+                                offer: HeadOffer {
+                                    request_id,
+                                    epoch: 1,
+                                    part,
+                                    total_size: bytes.len() as u32,
+                                    offset,
+                                    data: encode_hex(chunk),
+                                    last: end == bytes.len(),
+                                },
+                            },
+                            1_800_000_100_000,
+                        )
+                        .unwrap();
+                    assert!(responses.is_empty());
+                }
+            };
+        push_head_part(&mut relay, 21, HeadPart::Head, &head_bytes);
+        push_head_part(&mut relay, 22, HeadPart::Proof, &proof_bytes);
+
+        let mut head_assembly = ChunkAssembly::new(head_bytes.len() as u32, 64 * 1024).unwrap();
+        let responses = relay
+            .handle_api(
+                ApiMessage::HeadRequest {
+                    request: HeadRequest {
+                        request_id: 31,
+                        epoch: 1,
+                        part: HeadPart::Head,
+                    },
+                },
+                1_800_000_100_000,
+            )
+            .unwrap();
+        assert!(!responses.is_empty());
+        for message in responses {
+            let ApiMessage::HeadOffer { offer } = message else {
+                panic!("expected head offer");
+            };
+            let data = toloo::api::decode_hex(&offer.data, "data").unwrap();
+            head_assembly.push(offer.offset, &data, offer.last).unwrap();
+        }
+        assert_eq!(head_assembly.finish().unwrap(), head_bytes);
+
+        let mut proof_assembly = ChunkAssembly::new(proof_bytes.len() as u32, 8 * 1024).unwrap();
+        let responses = relay
+            .handle_api(
+                ApiMessage::HeadRequest {
+                    request: HeadRequest {
+                        request_id: 32,
+                        epoch: 1,
+                        part: HeadPart::Proof,
+                    },
+                },
+                1_800_000_100_000,
+            )
+            .unwrap();
+        for message in responses {
+            let ApiMessage::HeadOffer { offer } = message else {
+                panic!("expected proof offer");
+            };
+            let data = toloo::api::decode_hex(&offer.data, "data").unwrap();
+            proof_assembly
+                .push(offer.offset, &data, offer.last)
+                .unwrap();
+        }
+        let received_proof = proof_assembly.finish().unwrap();
+        let received_verify =
+            verify_release_head(&head_bytes, &received_proof, &DEVELOPER_IDENTITY).unwrap();
+        assert_eq!(received_verify.digest, verified.digest);
+
+        // Unknown epoch returns no chunks.
+        assert!(
+            relay
+                .handle_api(
+                    ApiMessage::HeadRequest {
+                        request: HeadRequest {
+                            request_id: 33,
+                            epoch: 9,
+                            part: HeadPart::Head,
+                        },
+                    },
+                    1_800_000_100_000,
+                )
+                .unwrap()
+                .is_empty()
+        );
+
+        // Peer A offers an artifact; relay verifies and serves chunks to peer B.
+        let offer = ArtifactOffer {
+            request_id: 41,
+            epoch: 1,
+            name: asset.name.clone(),
+            platform: asset.platform.clone(),
+            size: asset.size,
+            blake3: asset.blake3.clone(),
+        };
+        let responses = relay
+            .handle_api(
+                ApiMessage::ArtifactOffer {
+                    offer: offer.clone(),
+                },
+                1_800_000_100_000,
+            )
+            .unwrap();
+        assert!(responses.is_empty());
+        for (index, chunk) in artifact_bytes.chunks(MAX_API_CHUNK_BYTES).enumerate() {
+            let offset = index * MAX_API_CHUNK_BYTES;
+            let end = offset + chunk.len();
+            relay
+                .handle_api(
+                    ApiMessage::ArtifactChunk {
+                        chunk: ArtifactChunk {
+                            request_id: 42,
+                            name: asset.name.clone(),
+                            epoch: 1,
+                            total_size: artifact_bytes.len() as u64,
+                            offset: offset as u64,
+                            data: encode_hex(chunk),
+                            last: end == artifact_bytes.len(),
+                        },
+                    },
+                    1_800_000_100_000,
+                )
+                .unwrap();
+        }
+
+        let mut received = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let responses = relay
+                .handle_api(
+                    ApiMessage::ArtifactRequest {
+                        request: ArtifactRequest {
+                            request_id: 51,
+                            name: asset.name.clone(),
+                            offset,
+                            max_bytes: MAX_API_CHUNK_BYTES as u16,
+                        },
+                    },
+                    1_800_000_100_000,
+                )
+                .unwrap();
+            assert_eq!(responses.len(), 1);
+            let ApiMessage::ArtifactChunk { chunk } = &responses[0] else {
+                panic!("expected artifact chunk");
+            };
+            let data = toloo::api::decode_hex(&chunk.data, "data").unwrap();
+            received.extend_from_slice(&data);
+            offset += data.len() as u64;
+            if chunk.last {
+                break;
+            }
+        }
+        assert_eq!(received, artifact_bytes);
+        verify_asset(&asset, &received).unwrap();
+
+        // Tampered artifact chunks are discarded and never served.
+        let bad_offer = ArtifactOffer {
+            request_id: 60,
+            epoch: 1,
+            name: "bad.bin".to_owned(),
+            platform: asset.platform.clone(),
+            size: 4,
+            blake3: encode_hex(&[0xaa; 32]),
+        };
+        relay
+            .handle_api(
+                ApiMessage::ArtifactOffer { offer: bad_offer },
+                1_800_000_100_000,
+            )
+            .unwrap();
+        relay
+            .handle_api(
+                ApiMessage::ArtifactChunk {
+                    chunk: ArtifactChunk {
+                        request_id: 61,
+                        name: "bad.bin".to_owned(),
+                        epoch: 1,
+                        total_size: 4,
+                        offset: 0,
+                        data: encode_hex(b"evil"),
+                        last: true,
+                    },
+                },
+                1_800_000_100_000,
+            )
+            .unwrap();
+        assert!(
+            relay
+                .handle_api(
+                    ApiMessage::ArtifactRequest {
+                        request: ArtifactRequest {
+                            request_id: 62,
+                            name: "bad.bin".to_owned(),
+                            offset: 0,
+                            max_bytes: 1024,
+                        },
+                    },
+                    1_800_000_100_000,
+                )
+                .unwrap()
+                .is_empty()
+        );
+
+        relay.pool_mut().flush().unwrap();
+        relay.quarantine_mut().flush().unwrap();
+        drop(relay);
+        let _ = std::fs::remove_file(&pool_path);
+        let _ = std::fs::remove_file(pool_path.with_extension("snap"));
+        let _ = std::fs::remove_file(&quarantine_path);
+        let _ = std::fs::remove_dir_all(&registry_dir);
     }
 }
