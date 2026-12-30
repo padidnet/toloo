@@ -275,18 +275,14 @@ fn broker_loop(mut engine: RelayEngine, rx: Receiver<StorageCommand>) {
                 });
             }
             StorageCommand::Flush { reply } => {
-                let result = engine
-                    .pool_mut()
-                    .flush()
-                    .map_err(RelayEngineError::from)
-                    .map_err(BrokerError::from)
-                    .and_then(|()| {
-                        engine
-                            .quarantine_mut()
-                            .flush()
-                            .map_err(RelayEngineError::from)
-                            .map_err(BrokerError::from)
-                    });
+                let result = match engine.pool_mut().flush() {
+                    Ok(()) => engine
+                        .quarantine_mut()
+                        .flush()
+                        .map_err(RelayEngineError::from)
+                        .map_err(BrokerError::from),
+                    Err(error) => Err(BrokerError::from(RelayEngineError::from(error))),
+                };
                 let _ = reply.send(result);
             }
             StorageCommand::Shutdown { reply } => {
