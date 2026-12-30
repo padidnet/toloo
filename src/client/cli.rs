@@ -1,0 +1,179 @@
+//! Command-line parsing for the `toloo` client binary.
+
+use core::fmt;
+use std::path::PathBuf;
+
+/// User-facing help text.
+pub const HELP_TEXT: &str = "\
+toloo — blazing-fast, text-first chat client
+
+Usage:
+  toloo [OPTIONS]
+  toloo keygen [--force] [--print-seed] [OPTIONS]
+  toloo identity [OPTIONS]
+  toloo paths [OPTIONS]
+  toloo --help
+  toloo --version
+
+Options:
+  --mock                 Launch with the deterministic offline mock corpus
+  --data-dir <path>      Override the data directory (default: XDG data dir/toloo)
+  -v, --verbose          Increase diagnostic logging (repeatable: -vv, -vvv)
+  -V, --version          Print version and exit
+  -h, --help             Show this help message and exit
+
+Commands:
+  keygen                 Generate and store an Ed25519 identity in the data directory
+    --force              Replace an existing stored identity
+    --print-seed         Also print the private seed (use only for secure backup)
+  identity               Show stored identity public keys and database path
+  paths                  Show resolved platform/XDG paths
+  help                   Show this help message
+
+Standard directories:
+  Linux/BSD:  $XDG_DATA_HOME/toloo or ~/.local/share/toloo
+              $XDG_CONFIG_HOME/toloo or ~/.config/toloo
+              $XDG_CACHE_HOME/toloo or ~/.cache/toloo
+              $XDG_STATE_HOME/toloo or ~/.local/state/toloo
+  macOS:      ~/Library/Application Support/toloo and ~/Library/Caches/toloo
+  Windows:    %LOCALAPPDATA%\\toloo and %APPDATA%\\toloo
+";
+
+/// Error parsing client command-line arguments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CliError {
+    UnknownArgument(String),
+    UnexpectedArgument(String),
+    MissingValue(&'static str),
+    InvalidValue(&'static str),
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownArgument(argument) => write!(f, "unknown option `{argument}`"),
+            Self::UnexpectedArgument(argument) => write!(f, "unexpected argument `{argument}`"),
+            Self::MissingValue(flag) => write!(f, "{flag} requires a value"),
+            Self::InvalidValue(flag) => write!(f, "invalid value for {flag}"),
+        }
+    }
+}
+
+impl std::error::Error for CliError {}
+
+/// Selected client subcommand.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ClientCommand {
+    #[default]
+    Run,
+    Help,
+    Version,
+    Keygen {
+        force: bool,
+        print_seed: bool,
+    },
+    Identity,
+    Paths,
+}
+
+/// Fully parsed client invocation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientCli {
+    pub command: ClientCommand,
+    pub mock: bool,
+    pub verbose: u8,
+    pub data_dir: Option<PathBuf>,
+}
+
+impl ClientCli {
+    /// Parse arguments (excluding argv[0]).
+    pub fn parse<I>(args: I) -> Result<Self, CliError>
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let args: Vec<String> = args.into_iter().collect();
+        let mut cli = Self::default();
+        let mut index = 0usize;
+        while index < args.len() {
+            let arg = &args[index];
+            if let Some(value) = arg.strip_prefix("--data-dir=") {
+                set_data_dir(&mut cli, value)?;
+                index += 1;
+                continue;
+            }
+            match arg.as_str() {
+                "-h" | "--help" | "help" => {
+                    return Ok(Self {
+                        command: ClientCommand::Help,
+                        ..cli
+                    });
+                }
+                "-V" | "--version" => {
+                    return Ok(Self {
+                        command: ClientCommand::Version,
+                        ..cli
+                    });
+                }
+                "--mock" => cli.mock = true,
+                "-v" | "--verbose" => cli.verbose = cli.verbose.saturating_add(1),
+                "--data-dir" => {
+                    index += 1;
+                    let Some(value) = args.get(index) else {
+                        return Err(CliError::MissingValue("--data-dir"));
+                    };
+                    set_data_dir(&mut cli, value)?;
+                }
+                other
+                    if other.starts_with('-')
+                        && other.len() > 1
+                        && other[1..].chars().all(|character| character == 'v') =>
+                {
+                    cli.verbose = cli.verbose.saturating_add((other.len() - 1) as u8);
+                }
+                "keygen" => {
+                    if cli.command != ClientCommand::Run {
+                        return Err(CliError::UnexpectedArgument(arg.clone()));
+                    }
+                    cli.command = ClientCommand::Keygen {
+                        force: false,
+                        print_seed: false,
+                    };
+                }
+                "identity" => {
+                    if cli.command != ClientCommand::Run {
+                        return Err(CliError::UnexpectedArgument(arg.clone()));
+                    }
+                    cli.command = ClientCommand::Identity;
+                }
+                "paths" => {
+                    if cli.command != ClientCommand::Run {
+                        return Err(CliError::UnexpectedArgument(arg.clone()));
+                    }
+                    cli.command = ClientCommand::Paths;
+                }
+                "--force" => match &mut cli.command {
+                    ClientCommand::Keygen { force, .. } => *force = true,
+                    _ => return Err(CliError::UnknownArgument(arg.clone())),
+                },
+                "--print-seed" => match &mut cli.command {
+                    ClientCommand::Keygen { print_seed, .. } => *print_seed = true,
+                    _ => return Err(CliError::UnknownArgument(arg.clone())),
+                },
+                other if other.starts_with('-') => {
+                    return Err(CliError::UnknownArgument(other.to_owned()));
+                }
+                other => return Err(CliError::UnexpectedArgument(other.to_owned())),
+            }
+            index += 1;
+        }
+        Ok(cli)
+    }
+}
+
+fn set_data_dir(cli: &mut ClientCli, value: &str) -> Result<(), CliError> {
+    if value.is_empty() {
+        return Err(CliError::InvalidValue("--data-dir"));
+    }
+    cli.data_dir = Some(PathBuf::from(value));
+    Ok(())
+}

@@ -720,3 +720,429 @@ mod quarantine {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+mod cli_and_paths {
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+
+    use ed25519_dalek::SigningKey;
+    use toloo::client::cli::{CliError, ClientCli, ClientCommand};
+    use toloo::client::identity::{IdentityError, create_identity, ensure_identity, load_identity};
+    use toloo::client::paths::{ClientPaths, DATABASE_FILE_NAME, PathError};
+    use toloo::client::store::LocalStore;
+
+    fn temp_path(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "toloo-client-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn cli_parser_supports_help_version_verbose_keygen_and_paths() {
+        let run = ClientCli::parse(Vec::<String>::new()).unwrap();
+        assert_eq!(run.command, ClientCommand::Run);
+        assert!(!run.mock);
+        assert_eq!(run.verbose, 0);
+        assert_eq!(run.data_dir, None);
+
+        let parsed = ClientCli::parse([
+            "--mock".to_owned(),
+            "-vv".to_owned(),
+            "--verbose".to_owned(),
+            "--data-dir".to_owned(),
+            "/tmp/toloo-data".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.command, ClientCommand::Run);
+        assert!(parsed.mock);
+        assert_eq!(parsed.verbose, 3);
+        assert_eq!(parsed.data_dir, Some(PathBuf::from("/tmp/toloo-data")));
+
+        let keygen = ClientCli::parse([
+            "keygen".to_owned(),
+            "--force".to_owned(),
+            "--print-seed".to_owned(),
+            "--data-dir=/tmp/key-profile".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(
+            keygen.command,
+            ClientCommand::Keygen {
+                force: true,
+                print_seed: true,
+            }
+        );
+        assert_eq!(keygen.data_dir, Some(PathBuf::from("/tmp/key-profile")));
+
+        assert_eq!(
+            ClientCli::parse(["identity".to_owned()]).unwrap().command,
+            ClientCommand::Identity
+        );
+        assert_eq!(
+            ClientCli::parse(["paths".to_owned()]).unwrap().command,
+            ClientCommand::Paths
+        );
+        assert_eq!(
+            ClientCli::parse(["--help".to_owned()]).unwrap().command,
+            ClientCommand::Help
+        );
+        assert_eq!(
+            ClientCli::parse(["keygen".to_owned(), "--help".to_owned()])
+                .unwrap()
+                .command,
+            ClientCommand::Help
+        );
+        assert_eq!(
+            ClientCli::parse(["-V".to_owned()]).unwrap().command,
+            ClientCommand::Version
+        );
+        assert_eq!(
+            ClientCli::parse(["--version".to_owned()]).unwrap().command,
+            ClientCommand::Version
+        );
+
+        assert_eq!(
+            ClientCli::parse(["--bogus".to_owned()]).unwrap_err(),
+            CliError::UnknownArgument("--bogus".to_owned())
+        );
+        assert_eq!(
+            ClientCli::parse(["extra".to_owned()]).unwrap_err(),
+            CliError::UnexpectedArgument("extra".to_owned())
+        );
+        assert_eq!(
+            ClientCli::parse(["--data-dir".to_owned()]).unwrap_err(),
+            CliError::MissingValue("--data-dir")
+        );
+        assert_eq!(
+            ClientCli::parse(["--data-dir=".to_owned()]).unwrap_err(),
+            CliError::InvalidValue("--data-dir")
+        );
+        assert_eq!(
+            ClientCli::parse(["--force".to_owned()]).unwrap_err(),
+            CliError::UnknownArgument("--force".to_owned())
+        );
+        assert_eq!(
+            ClientCli::parse(["keygen".to_owned(), "paths".to_owned()]).unwrap_err(),
+            CliError::UnexpectedArgument("paths".to_owned())
+        );
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn linux_paths_follow_xdg_and_ignore_relative_overrides() {
+        let env = |key: &str| -> Option<OsString> {
+            match key {
+                "HOME" => Some(OsString::from("/home/alice")),
+                _ => None,
+            }
+        };
+        let paths = ClientPaths::discover_with(env).unwrap();
+        assert_eq!(
+            paths.data_dir,
+            PathBuf::from("/home/alice/.local/share/toloo")
+        );
+        assert_eq!(paths.config_dir, PathBuf::from("/home/alice/.config/toloo"));
+        assert_eq!(paths.cache_dir, PathBuf::from("/home/alice/.cache/toloo"));
+        assert_eq!(
+            paths.state_dir,
+            PathBuf::from("/home/alice/.local/state/toloo")
+        );
+        assert_eq!(paths.runtime_dir, None);
+        assert_eq!(
+            paths.database_path(),
+            PathBuf::from("/home/alice/.local/share/toloo").join(DATABASE_FILE_NAME)
+        );
+
+        let env = |key: &str| -> Option<OsString> {
+            match key {
+                "HOME" => Some(OsString::from("/home/alice")),
+                "XDG_DATA_HOME" => Some(OsString::from("/tmp/xdg-data")),
+                "XDG_CONFIG_HOME" => Some(OsString::from("/tmp/xdg-config")),
+                "XDG_CACHE_HOME" => Some(OsString::from("/tmp/xdg-cache")),
+                "XDG_STATE_HOME" => Some(OsString::from("/tmp/xdg-state")),
+                "XDG_RUNTIME_DIR" => Some(OsString::from("/run/user/1000")),
+                _ => None,
+            }
+        };
+        let paths = ClientPaths::discover_with(env).unwrap();
+        assert_eq!(paths.data_dir, PathBuf::from("/tmp/xdg-data/toloo"));
+        assert_eq!(paths.config_dir, PathBuf::from("/tmp/xdg-config/toloo"));
+        assert_eq!(paths.cache_dir, PathBuf::from("/tmp/xdg-cache/toloo"));
+        assert_eq!(paths.state_dir, PathBuf::from("/tmp/xdg-state/toloo"));
+        assert_eq!(
+            paths.runtime_dir,
+            Some(PathBuf::from("/run/user/1000/toloo"))
+        );
+        assert_eq!(
+            paths.database_path(),
+            PathBuf::from("/tmp/xdg-data/toloo/toloo.redb")
+        );
+
+        // Relative XDG values are invalid per spec and fall back to defaults.
+        let env = |key: &str| -> Option<OsString> {
+            match key {
+                "HOME" => Some(OsString::from("/home/alice")),
+                "XDG_DATA_HOME" => Some(OsString::from("relative/data")),
+                _ => None,
+            }
+        };
+        let paths = ClientPaths::discover_with(env).unwrap();
+        assert_eq!(
+            paths.data_dir,
+            PathBuf::from("/home/alice/.local/share/toloo")
+        );
+
+        let no_home = |_key: &str| -> Option<OsString> { None };
+        assert!(matches!(
+            ClientPaths::discover_with(no_home),
+            Err(PathError::MissingHome)
+        ));
+
+        let overridden = paths.with_data_dir("/tmp/alt-profile");
+        assert_eq!(overridden.data_dir, PathBuf::from("/tmp/alt-profile"));
+        assert_eq!(
+            overridden.database_path(),
+            PathBuf::from("/tmp/alt-profile/toloo.redb")
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_paths_use_application_support_and_caches() {
+        let env = |key: &str| -> Option<OsString> {
+            match key {
+                "HOME" => Some(OsString::from("/Users/alice")),
+                _ => None,
+            }
+        };
+        let paths = ClientPaths::discover_with(env).unwrap();
+        assert_eq!(
+            paths.data_dir,
+            PathBuf::from("/Users/alice/Library/Application Support/toloo")
+        );
+        assert_eq!(
+            paths.cache_dir,
+            PathBuf::from("/Users/alice/Library/Caches/toloo")
+        );
+        assert_eq!(paths.config_dir, paths.data_dir.join("config"));
+        assert_eq!(paths.state_dir, paths.data_dir);
+        assert_eq!(paths.runtime_dir, None);
+    }
+
+    #[test]
+    fn ensure_directories_creates_private_directories() {
+        let base = temp_path("dirs");
+        let paths = ClientPaths {
+            data_dir: base.join("data").join("toloo"),
+            config_dir: base.join("config").join("toloo"),
+            cache_dir: base.join("cache").join("toloo"),
+            state_dir: base.join("state").join("toloo"),
+            runtime_dir: None,
+        };
+        paths.ensure_directories().unwrap();
+        for directory in [
+            &paths.data_dir,
+            &paths.config_dir,
+            &paths.cache_dir,
+            &paths.state_dir,
+        ] {
+            assert!(directory.is_dir());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(directory).unwrap().permissions().mode();
+                assert_eq!(mode & 0o077, 0, "directory should be private");
+            }
+        }
+        // A non-directory at the target path is rejected.
+        let blocked = base.join("blocked");
+        std::fs::write(&blocked, b"file").unwrap();
+        let bad_paths = ClientPaths {
+            data_dir: blocked,
+            config_dir: base.join("unused-config"),
+            cache_dir: base.join("unused-cache"),
+            state_dir: base.join("unused-state"),
+            runtime_dir: None,
+        };
+        assert!(matches!(
+            bad_paths.ensure_directories(),
+            Err(PathError::NotDirectory(_))
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn identity_generation_load_replace_and_invalid_storage() {
+        let db_path = temp_path("identity").with_extension("redb");
+        let store = LocalStore::open(&db_path).unwrap();
+        assert_eq!(load_identity(&store).unwrap(), None);
+        assert!(matches!(
+            create_identity(&store, false),
+            Err(IdentityError::AlreadyExists)
+        ));
+
+        let (identity, created) = ensure_identity(&store).unwrap();
+        assert!(created);
+        let signing = SigningKey::from_bytes(&identity.seed);
+        assert_eq!(identity.public_key, signing.verifying_key().to_bytes());
+        assert_eq!(
+            identity.encryption_key,
+            toloo::protocol::private::public_key_for(&identity.seed)
+        );
+        assert_eq!(identity.public_key_hex().len(), 64);
+        assert_eq!(identity.seed_hex().len(), 64);
+        assert_eq!(load_identity(&store).unwrap(), Some(identity));
+
+        let (loaded, created) = ensure_identity(&store).unwrap();
+        assert!(!created);
+        assert_eq!(loaded, identity);
+        assert!(matches!(
+            create_identity(&store, false),
+            Err(IdentityError::AlreadyExists)
+        ));
+        let (replacement, existed) = create_identity(&store, true).unwrap();
+        assert!(existed);
+        assert_eq!(load_identity(&store).unwrap(), Some(replacement));
+        drop(store);
+        let _ = std::fs::remove_file(&db_path);
+
+        let invalid_path = temp_path("invalid-identity").with_extension("redb");
+        let invalid_store = LocalStore::open(&invalid_path).unwrap();
+        invalid_store
+            .put_identity("ed25519", b"not-a-seed")
+            .unwrap();
+        assert!(matches!(
+            load_identity(&invalid_store),
+            Err(IdentityError::InvalidStoredIdentity)
+        ));
+        drop(invalid_store);
+        let _ = std::fs::remove_file(&invalid_path);
+    }
+
+    fn run_client(exe: &str, args: &[&str], home: &Path) -> Output {
+        let mut command = Command::new(exe);
+        command
+            .args(args)
+            .env("HOME", home)
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("XDG_RUNTIME_DIR");
+        command.output().unwrap()
+    }
+
+    fn value_after(output: &str, prefix: &str) -> String {
+        output
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .unwrap_or_else(|| panic!("missing line prefix {prefix:?} in:\n{output}"))
+            .trim()
+            .to_owned()
+    }
+
+    #[test]
+    fn client_binary_help_version_paths_keygen_and_identity_work_headlessly() {
+        let exe = env!("CARGO_BIN_EXE_toloo");
+        let base = temp_path("binary");
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        let help = run_client(exe, &["--help"], &home);
+        assert!(help.status.success());
+        let help_text = String::from_utf8_lossy(&help.stdout);
+        assert!(help_text.contains("Usage:"));
+        assert!(help_text.contains("--verbose"));
+        assert!(help_text.contains("keygen"));
+        assert!(help_text.contains("XDG_DATA_HOME"));
+
+        let version = run_client(exe, &["--version"], &home);
+        assert!(version.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&version.stdout).trim(),
+            format!("toloo {}", env!("CARGO_PKG_VERSION"))
+        );
+
+        let paths_output = run_client(exe, &["paths"], &home);
+        assert!(paths_output.status.success());
+        let paths_text = String::from_utf8_lossy(&paths_output.stdout);
+        assert!(paths_text.contains("data_dir:"));
+        assert!(paths_text.contains("database:"));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            assert!(paths_text.contains(&format!(
+                "data_dir: {}",
+                home.join(".local/share/toloo").display()
+            )));
+            assert!(paths_text.contains(&format!(
+                "database: {}",
+                home.join(".local/share/toloo/toloo.redb").display()
+            )));
+        }
+
+        let profile_dir = base.join("profile");
+        let profile = profile_dir.to_str().unwrap();
+        let override_paths = run_client(exe, &["--data-dir", profile, "paths"], &home);
+        assert!(override_paths.status.success());
+        let override_text = String::from_utf8_lossy(&override_paths.stdout);
+        assert!(override_text.contains(&format!("data_dir: {profile}")));
+        assert!(override_text.contains(&format!("database: {profile}/toloo.redb")));
+
+        let missing = run_client(exe, &["identity", "--data-dir", profile], &home);
+        assert!(!missing.status.success());
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("no stored identity"));
+
+        let keygen = run_client(
+            exe,
+            &["keygen", "--print-seed", "--data-dir", profile],
+            &home,
+        );
+        assert!(
+            keygen.status.success(),
+            "keygen stderr: {}",
+            String::from_utf8_lossy(&keygen.stderr)
+        );
+        let keygen_text = String::from_utf8_lossy(&keygen.stdout);
+        assert!(keygen_text.contains("identity created"));
+        let public_key = value_after(&keygen_text, "public_key:");
+        let encryption_key = value_after(&keygen_text, "encryption_key:");
+        let seed = value_after(&keygen_text, "seed:");
+        assert_eq!(public_key.len(), 64);
+        assert_eq!(encryption_key.len(), 64);
+        assert_eq!(seed.len(), 64);
+        assert!(profile_dir.join("toloo.redb").is_file());
+
+        let identity = run_client(exe, &["identity", "--data-dir", profile], &home);
+        assert!(identity.status.success());
+        let identity_text = String::from_utf8_lossy(&identity.stdout);
+        assert_eq!(value_after(&identity_text, "public_key:"), public_key);
+        assert_eq!(
+            value_after(&identity_text, "encryption_key:"),
+            encryption_key
+        );
+        assert!(!identity_text.contains("seed:"));
+
+        let duplicate = run_client(exe, &["keygen", "--data-dir", profile], &home);
+        assert!(!duplicate.status.success());
+        assert!(String::from_utf8_lossy(&duplicate.stderr).contains("already exists"));
+
+        let replaced = run_client(exe, &["keygen", "--force", "--data-dir", profile], &home);
+        assert!(replaced.status.success());
+        assert!(String::from_utf8_lossy(&replaced.stdout).contains("identity replaced"));
+
+        let verbose_help = run_client(exe, &["-vv", "--help"], &home);
+        assert!(verbose_help.status.success());
+
+        let unknown = run_client(exe, &["--definitely-unknown"], &home);
+        assert_eq!(unknown.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown option"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

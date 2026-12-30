@@ -35,8 +35,16 @@ Requirements: a recent stable Rust toolchain and the GPUI native dependencies fo
 # Offline mock corpus for UI/hardware testing
 cargo run --release -- --mock
 
-# Normal client launch (empty local store until protocol sync is wired)
+# Normal client launch (automatically creates/loads your identity under the XDG/platform data directory)
 cargo run --release
+
+# Client CLI commands and diagnostics (no GUI launched)
+./target/release/toloo --help
+./target/release/toloo --version
+./target/release/toloo --verbose --data-dir /tmp/toloo-profile
+./target/release/toloo paths
+./target/release/toloo keygen [--force] [--print-seed]
+./target/release/toloo identity
 
 # Server-only build (no GPUI/X11/Wayland/OpenGL dependency tree)
 cargo build --release --no-default-features --features server --bin toloo-server
@@ -49,6 +57,25 @@ cargo build --release --no-default-features --features server --bin toloo-server
 ./target/release/toloo-server --config relay.key --pool pool.dat --tui
 ./target/release/toloo-server --profile router --max-devices-per-identity 2
 ```
+
+## Client storage paths
+
+Toloo uses standard per-user application directories and never creates a legacy
+`~/.toloo` directory:
+
+- Linux/BSD (XDG Base Directory spec): `$XDG_DATA_HOME/toloo` (default
+  `~/.local/share/toloo`), `$XDG_CONFIG_HOME/toloo` (default `~/.config/toloo`),
+  `$XDG_CACHE_HOME/toloo` (default `~/.cache/toloo`), `$XDG_STATE_HOME/toloo`
+  (default `~/.local/state/toloo`), and `$XDG_RUNTIME_DIR/toloo` when set.
+- macOS: `~/Library/Application Support/toloo` and `~/Library/Caches/toloo`
+  (explicit `XDG_*` overrides are honored).
+- Windows: `%LOCALAPPDATA%\toloo` and `%APPDATA%\toloo`.
+
+The local redb database lives at `<data_dir>/toloo.redb` and stores the client
+identity in its `ed25519` identity slot. `toloo keygen` creates or replaces that
+identity, while `toloo identity` and `toloo paths` inspect it. `--data-dir`
+overrides the data directory for a run or command without touching the rest of
+the configured paths.
 
 ## Install on Arch Linux
 

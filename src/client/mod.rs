@@ -5,7 +5,10 @@
 //! windowing dependencies.
 
 pub mod bidi;
+pub mod cli;
 pub mod data;
+pub mod identity;
+pub mod paths;
 pub mod quarantine;
 pub mod store;
 pub mod theme;
