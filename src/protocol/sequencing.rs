@@ -111,6 +111,10 @@ impl SeqRange {
         self.to_seq.saturating_sub(self.from_seq).saturating_add(1)
     }
 
+    pub const fn is_empty(self) -> bool {
+        self.from_seq > self.to_seq
+    }
+
     pub const fn contains(self, seq: u64) -> bool {
         seq >= self.from_seq && seq <= self.to_seq
     }
@@ -165,7 +169,7 @@ impl RoomGenesis {
         if home_server_hints.len() > MAX_ROOM_GENESIS_HOME_SERVERS {
             return Err(SequenceError::InvalidField("home_server_hints"));
         }
-        if home_server_hints.iter().any(|hint| *hint == [0u8; 32]) {
+        if home_server_hints.contains(&[0u8; 32]) {
             return Err(SequenceError::InvalidField("home_server_hints"));
         }
         let mut genesis = Self {

@@ -496,7 +496,12 @@ impl ServerPoolManager {
         server.latency_ms = if server.latency_ms == 0 {
             rtt_ms.max(1)
         } else {
-            ((u32::from(server.latency_ms) * 7 + rtt_ms.max(1)) / 8).max(1)
+            ((server
+                .latency_ms
+                .saturating_mul(7)
+                .saturating_add(rtt_ms.max(1)))
+                / 8)
+            .max(1)
         };
         self.active_connected.insert(server_pubkey);
         self.warm_open.remove(&server_pubkey);

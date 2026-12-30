@@ -211,6 +211,8 @@ const SERVER_POOL_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::ne
 
 /// One persisted quarantine row: `(envelope_id, received_at_ms, raw_bytes)`.
 pub type QuarantineRow = ([u8; 32], u64, Vec<u8>);
+/// One persisted ServerPool row: `(server_pubkey, encoded_server)`.
+pub type ServerPoolRow = ([u8; 32], Vec<u8>);
 
 /// Local redb persistence backend.
 ///
@@ -533,7 +535,7 @@ impl LocalStore {
     }
 
     /// List all persisted ServerPool rows.
-    pub fn server_pool_rows(&self) -> Result<Vec<([u8; 32], Vec<u8>)>, redb::Error> {
+    pub fn server_pool_rows(&self) -> Result<Vec<ServerPoolRow>, redb::Error> {
         let read = self.db.begin_read()?;
         let table = read.open_table(SERVER_POOL_TABLE)?;
         let mut rows = Vec::new();
@@ -546,10 +548,7 @@ impl LocalStore {
     }
 
     /// Replace all persisted ServerPool rows in one transaction.
-    pub fn replace_server_pool_rows(
-        &self,
-        rows: &[([u8; 32], Vec<u8>)],
-    ) -> Result<(), redb::Error> {
+    pub fn replace_server_pool_rows(&self, rows: &[ServerPoolRow]) -> Result<(), redb::Error> {
         let write = self.db.begin_write()?;
         {
             let mut table = write.open_table(SERVER_POOL_TABLE)?;
