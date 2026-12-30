@@ -36,7 +36,7 @@ impl Default for ClientQuarantineConfig {
 /// Client quarantine errors.
 #[derive(Debug)]
 pub enum ClientQuarantineError {
-    Store(redb::Error),
+    Store(Box<redb::Error>),
     Envelope(EnvelopeError),
     NotUnknownType,
     Ephemeral,
@@ -46,7 +46,9 @@ pub enum ClientQuarantineError {
 impl fmt::Display for ClientQuarantineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Store(error) => write!(f, "client quarantine store error: {error}"),
+            Self::Store(error) => {
+                write!(f, "client quarantine store error: {}", error.as_ref())
+            }
             Self::Envelope(error) => write!(f, "quarantine candidate rejected: {error}"),
             Self::NotUnknownType => f.write_str("core EVENT type does not belong in quarantine"),
             Self::Ephemeral => f.write_str("ephemeral EVENT must never be persisted"),
@@ -59,7 +61,7 @@ impl std::error::Error for ClientQuarantineError {}
 
 impl From<redb::Error> for ClientQuarantineError {
     fn from(error: redb::Error) -> Self {
-        Self::Store(error)
+        Self::Store(Box::new(error))
     }
 }
 

@@ -178,6 +178,9 @@ const SYNC_CURSOR_TABLE: TableDefinition<&[u8; 32], u64> = TableDefinition::new(
 const QUARANTINE_TABLE: TableDefinition<&[u8; 32], &[u8]> =
     TableDefinition::new("quarantine_records");
 
+/// One persisted quarantine row: `(envelope_id, received_at_ms, raw_bytes)`.
+pub type QuarantineRow = ([u8; 32], u64, Vec<u8>);
+
 /// Local redb persistence backend.
 ///
 /// redb uses a 4 KiB page-aligned B-tree by default, matching the fixed 4 KiB
@@ -396,7 +399,7 @@ impl LocalStore {
     }
 
     /// List all persisted quarantine records. Malformed local rows are skipped.
-    pub fn quarantine_records(&self) -> Result<Vec<([u8; 32], u64, Vec<u8>)>, redb::Error> {
+    pub fn quarantine_records(&self) -> Result<Vec<QuarantineRow>, redb::Error> {
         let read = self.db.begin_read()?;
         let table = read.open_table(QUARANTINE_TABLE)?;
         let mut records = Vec::new();
