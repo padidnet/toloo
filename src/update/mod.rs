@@ -10,6 +10,7 @@ pub mod registry_store;
 pub mod updater;
 pub mod version;
 
+pub use crate::config::{RELEASE_HEAD_FILE, RELEASE_PROOF_FILE};
 pub use fetch::{FetchError, FetchResponse, Fetcher, HttpFetcher, resolve_source_url};
 pub use head::{
     AcceptedRelease, RELEASE_HEAD_FORMAT, RELEASE_HEAD_SIGNATURE_DOMAIN, ReleaseAsset, ReleaseHead,

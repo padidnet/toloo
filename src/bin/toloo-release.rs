@@ -246,7 +246,7 @@ fn command_build_head(args: Vec<String>) -> Result<(), String> {
     println!(
         "signed release head epoch={} version={} assets={} head={} proof={}",
         epoch,
-        version,
+        head.version,
         head.assets.len(),
         out.display(),
         proof_out.display()
