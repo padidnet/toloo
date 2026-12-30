@@ -64,6 +64,8 @@ pub struct TieredConfig {
     pub compress: bool,
     /// Bounded in-memory cache for decoded archive chunks.
     pub cache_bytes: usize,
+    /// Enable opt-in cost accounting counters (`toloo-server --metrics`).
+    pub metrics_enabled: bool,
 }
 
 impl Default for TieredConfig {

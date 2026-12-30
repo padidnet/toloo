@@ -401,6 +401,9 @@ fn broker_loop(mut engine: RelayEngine, rx: Receiver<StorageCommand>) {
                 engine.set_push_enabled(enabled);
                 let _ = reply.send(());
             }
+            StorageCommand::Metrics { reply } => {
+                let _ = reply.send(engine.metrics_snapshot());
+            }
             StorageCommand::Compact { now_ms, reply } => {
                 let result = engine.compact_storage(now_ms).map_err(BrokerError::from);
                 let _ = reply.send(result);
