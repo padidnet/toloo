@@ -1387,7 +1387,7 @@ mod server_pool_and_bridge {
 
         assert!(manager.open_warm_connection(warm_server, 40_000).unwrap());
         let opened = manager.periodic_warm_cursor_check(40_000, &warm_ids);
-        assert!(opened.len() >= 1);
+        assert!(!opened.is_empty());
         assert!(
             manager
                 .periodic_warm_cursor_check(40_001, &warm_ids)
