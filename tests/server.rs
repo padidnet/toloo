@@ -2818,7 +2818,9 @@ mod tiered_storage {
     use toloo::api::ApiMessage;
     use toloo::api::sync::RoomHistoryRequest;
     use toloo::protocol::authority::AuthoritySet;
-    use toloo::protocol::envelope::{EventHeader, build_depth1_envelope, parse_event_envelope_any};
+    use toloo::protocol::envelope::{
+        EVENT_HEADER_BYTES, EventHeader, parse_event_envelope_any, sign_depth1,
+    };
     use toloo::protocol::types::TYPE_MESSAGE;
     use toloo::server::archive::{
         ARCHIVE_DAY_MS, RoomHistoryCursor, TieredConfig, archive_bucket_day,
