@@ -8,14 +8,16 @@ use core::fmt;
 
 pub mod hello;
 pub mod message;
+pub mod push;
 pub mod sparks;
+pub mod sync;
 pub mod transfer;
 
 pub use hello::{
     CAP_ARTIFACT_CHUNKS, CAP_COMPRESSION, CAP_KNOWN_MASK, CAP_OPAQUE_SYNC_CACHE, CAP_P2P_DIRECT,
-    CAP_PEER_SIGNALING, CAP_RAW_ENVELOPE_SYNC, CAP_REGISTRY_FETCH_APPLY, CAP_REPORT_ENDPOINT,
-    CAP_SIGNED_HEAD_EXCHANGE, CAP_TURN_RELAY, Capabilities, Hello, NegotiatedSession, local_hello,
-    negotiate,
+    CAP_PEER_SIGNALING, CAP_PUSH_WAKEUP, CAP_RAW_ENVELOPE_SYNC, CAP_REFILL_BATCH,
+    CAP_REGISTRY_FETCH_APPLY, CAP_REPORT_ENDPOINT, CAP_SERVER_MESH, CAP_SIGNED_HEAD_EXCHANGE,
+    CAP_SYNC_SLICE, CAP_TURN_RELAY, Capabilities, Hello, NegotiatedSession, local_hello, negotiate,
 };
 pub use message::{
     ApiMessage, ArtifactChunk, ArtifactOffer, ArtifactRequest, HeadOffer, HeadPart, HeadRequest,
@@ -23,6 +25,16 @@ pub use message::{
     MAX_REGISTRY_TRANSFER_BYTES, MAX_RELEASE_HEAD_BYTES, MAX_RELEASE_PROOF_BYTES, OpaqueSyncRecord,
     OpaqueSyncRequest, OpaqueSyncStatus, RegistryApplyResult, RegistryGetRequest, RegistryTransfer,
     ValidationStatus, decode_message, encode_message,
+};
+pub use push::{
+    MAX_DEVICE_TOKEN_BYTES, MAX_UNACKED_PUSHES, PUSH_GATEWAY_URL, PUSH_LEASE_MS, PushAckCursor,
+    PushDeviceRegistration, validate_device_token,
+};
+pub use sync::{
+    BRIDGE_LOW_BUDGET_FANOUT, BRIDGE_MAX_FANOUT, FetchByEidRequest, FetchSeqRangeRequest, GapReset,
+    MAX_FETCH_SEQ_RANGE, MAX_REFILL_BATCH_COMPRESSED_BYTES, MAX_REFILL_ENTRIES,
+    MAX_REFILL_PLAINTEXT_BYTES, MAX_SYNC_SLICE_LIMIT, RefillBatch, RefillBatchAck, SyncSliceRecord,
+    SyncSliceRequest, SyncSliceStatus, decode_refill_entries, encode_refill_entries,
 };
 pub use transfer::{
     ChunkAssembly, MAX_API_CHUNK_BYTES, decode_hash32, decode_hex, encode_hex, validate_hash32,

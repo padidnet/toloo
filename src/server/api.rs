@@ -506,6 +506,17 @@ impl RelayEngine {
                 Ok(Vec::new())
             }
             ApiMessage::ArtifactRequest { request } => self.handle_artifact_request(request),
+            ApiMessage::SyncSliceRequest { .. }
+            | ApiMessage::SyncSliceRecord { .. }
+            | ApiMessage::SyncSliceStatus { .. }
+            | ApiMessage::GapReset { .. }
+            | ApiMessage::FetchSeqRange { .. }
+            | ApiMessage::FetchByEid { .. }
+            | ApiMessage::RefillBatch { .. }
+            | ApiMessage::RefillBatchAck { .. }
+            | ApiMessage::MergeEnvelope { .. }
+            | ApiMessage::PushRegister { .. }
+            | ApiMessage::PushAckCursor { .. } => Ok(Vec::new()),
         }
     }
 

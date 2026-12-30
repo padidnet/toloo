@@ -16,6 +16,7 @@ use crate::client::bidi::{first_strong_direction, is_single_emoji};
 use crate::client::data::{Message, Room, generate_corpus, initial_of};
 use crate::protocol::directory::can_display_sponsored;
 use crate::protocol::identity::IdentityKind;
+use crate::transport::path::{PathKey, PathScoreEntry, PathScoreTable};
 
 /// The complete client state for the mock milestone.
 pub struct ChatStore {
@@ -205,6 +206,7 @@ const SYNC_CURSOR_TABLE: TableDefinition<&[u8; 32], u64> = TableDefinition::new(
 const QUARANTINE_TABLE: TableDefinition<&[u8; 32], &[u8]> =
     TableDefinition::new("quarantine_records");
 const SPARKS_WALLET_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("sparks_wallet");
+const PATH_SCORE_TABLE: TableDefinition<&[u8; 48], &[u8]> = TableDefinition::new("path_scores");
 
 /// One persisted quarantine row: `(envelope_id, received_at_ms, raw_bytes)`.
 pub type QuarantineRow = ([u8; 32], u64, Vec<u8>);
@@ -239,6 +241,7 @@ impl LocalStore {
             write.open_table(SYNC_CURSOR_TABLE)?;
             write.open_table(QUARANTINE_TABLE)?;
             write.open_table(SPARKS_WALLET_TABLE)?;
+            write.open_table(PATH_SCORE_TABLE)?;
         }
         write.commit()?;
         Ok(())
@@ -443,6 +446,73 @@ impl LocalStore {
         let read = self.db.begin_read()?;
         let table = read.open_table(SPARKS_WALLET_TABLE)?;
         Ok(table.get("wallet")?.map(|value| value.value().to_vec()))
+    }
+
+    /// Persist one pairwise `(Proxy, Server)` path score row.
+    pub fn put_path_score(&self, key: &PathKey, entry: &PathScoreEntry) -> Result<(), redb::Error> {
+        let encoded_key = key.encode();
+        let encoded_entry = entry.encode();
+        let write = self.db.begin_write()?;
+        {
+            let mut table = write.open_table(PATH_SCORE_TABLE)?;
+            table.insert(&encoded_key, encoded_entry.as_slice())?;
+        }
+        write.commit()?;
+        Ok(())
+    }
+
+    /// Load one persisted pairwise path score row.
+    pub fn get_path_score(&self, key: &PathKey) -> Result<Option<PathScoreEntry>, redb::Error> {
+        let encoded_key = key.encode();
+        let read = self.db.begin_read()?;
+        let table = read.open_table(PATH_SCORE_TABLE)?;
+        Ok(table
+            .get(&encoded_key)?
+            .and_then(|value| PathScoreEntry::decode(value.value()).ok()))
+    }
+
+    /// Load the complete persisted path score table from `toloo.redb`.
+    pub fn path_score_table(&self) -> Result<PathScoreTable, redb::Error> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(PATH_SCORE_TABLE)?;
+        let mut scores = PathScoreTable::new();
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            let Some(decoded_key) = PathKey::decode(key.value()) else {
+                continue;
+            };
+            let Ok(decoded_entry) = PathScoreEntry::decode(value.value()) else {
+                continue;
+            };
+            scores.insert(decoded_key, decoded_entry);
+        }
+        Ok(scores)
+    }
+
+    /// Replace the persisted path score table with `scores`.
+    pub fn save_path_score_table(&self, scores: &PathScoreTable) -> Result<(), redb::Error> {
+        let write = self.db.begin_write()?;
+        {
+            let mut table = write.open_table(PATH_SCORE_TABLE)?;
+            let existing: Vec<[u8; 48]> = {
+                let mut keys = Vec::new();
+                for entry in table.iter()? {
+                    let (key, _) = entry?;
+                    keys.push(*key.value());
+                }
+                keys
+            };
+            for key in existing {
+                table.remove(&key)?;
+            }
+            for (key, entry) in scores.entries() {
+                let encoded_key = key.encode();
+                let encoded_entry = entry.encode();
+                table.insert(&encoded_key, encoded_entry.as_slice())?;
+            }
+        }
+        write.commit()?;
+        Ok(())
     }
 
     /// List all persisted quarantine records. Malformed local rows are skipped.

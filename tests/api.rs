@@ -742,3 +742,179 @@ const TEST_IDENTITY: [u8; 32] = [
     0xea, 0x4a, 0x6c, 0x63, 0xe2, 0x9c, 0x52, 0x0a, 0xbe, 0xf5, 0x50, 0x7b, 0x13, 0x2e, 0xc5, 0xf9,
     0x95, 0x47, 0x76, 0xae, 0xbe, 0xbe, 0x7b, 0x92, 0x42, 0x1e, 0xea, 0x69, 0x14, 0x46, 0xd2, 0x2c,
 ];
+
+#[test]
+fn sync_refill_merge_and_push_api_messages_roundtrip_and_validate() {
+    use toloo::api::push::{PushAckCursor, PushDeviceRegistration};
+    use toloo::api::sync::{
+        FetchByEidRequest, FetchSeqRangeRequest, GapReset, RefillBatch, RefillBatchAck,
+        SyncSliceRecord, SyncSliceRequest, SyncSliceStatus,
+    };
+    use toloo::protocol::sequencing::MergeEnvelope;
+
+    let stream = [0x44; 32];
+    let slice = ApiMessage::SyncSliceRequest {
+        request: SyncSliceRequest {
+            request_id: 1,
+            room_or_stream: stream,
+            before_seq: Some(50),
+            limit: 16,
+            tail_first: true,
+        },
+    };
+    let encoded = encode_message(&slice).unwrap();
+    assert!(encoded.len() <= MAX_API_MESSAGE_BYTES);
+    assert_eq!(decode_message(&encoded).unwrap(), slice);
+
+    let record = ApiMessage::SyncSliceRecord {
+        record: SyncSliceRecord {
+            request_id: 1,
+            room_or_stream: stream,
+            room_seq: 49,
+            prev_eid: [0x22; 32],
+            eid: [0x33; 32],
+            total_size: 4,
+            offset: 0,
+            data: "deadbeef".to_owned(),
+            last: true,
+        },
+    };
+    let encoded = encode_message(&record).unwrap();
+    assert_eq!(decode_message(&encoded).unwrap(), record);
+    let bad_record = SyncSliceRecord {
+        request_id: 1,
+        room_or_stream: stream,
+        room_seq: 1,
+        prev_eid: [0; 32],
+        eid: [0x33; 32],
+        total_size: 4,
+        offset: 0,
+        data: "deadbeef".to_owned(),
+        last: false,
+    };
+    assert_eq!(
+        bad_record.validate().unwrap_err(),
+        ApiError::InvalidChunk("last flag")
+    );
+
+    let status = ApiMessage::SyncSliceStatus {
+        status: SyncSliceStatus {
+            request_id: 1,
+            room_or_stream: stream,
+            returned: 3,
+            oldest_available_seq: 10,
+            latest_seq: 50,
+            has_more: true,
+        },
+    };
+    assert_eq!(
+        decode_message(&encode_message(&status).unwrap()).unwrap(),
+        status
+    );
+    let reset = ApiMessage::GapReset {
+        reset: GapReset {
+            request_id: 1,
+            room_or_stream: stream,
+            oldest_available_seq: 20,
+            latest_seq: 50,
+            requested_before_seq: Some(5),
+        },
+    };
+    assert_eq!(
+        decode_message(&encode_message(&reset).unwrap()).unwrap(),
+        reset
+    );
+    let range = ApiMessage::FetchSeqRange {
+        request: FetchSeqRangeRequest {
+            request_id: 2,
+            room_or_stream: stream,
+            from_seq: 10,
+            to_seq: 19,
+        },
+    };
+    assert_eq!(
+        decode_message(&encode_message(&range).unwrap()).unwrap(),
+        range
+    );
+    let by_eid = ApiMessage::FetchByEid {
+        request: FetchByEidRequest {
+            request_id: 3,
+            room_or_stream: Some(stream),
+            eid: [0x55; 32],
+        },
+    };
+    assert_eq!(
+        decode_message(&encode_message(&by_eid).unwrap()).unwrap(),
+        by_eid
+    );
+
+    let entries = vec![b"cold-envelope-one".to_vec(), b"cold-envelope-two".to_vec()];
+    let batch = RefillBatch::from_entries(4, [0x66; 32], stream, &entries, 2).unwrap();
+    assert_eq!(batch.decode_entries().unwrap(), entries);
+    let batch_message = ApiMessage::RefillBatch { batch };
+    let encoded = encode_message(&batch_message).unwrap();
+    assert!(encoded.len() <= MAX_API_MESSAGE_BYTES);
+    assert_eq!(decode_message(&encoded).unwrap(), batch_message);
+    let ack = ApiMessage::RefillBatchAck {
+        ack: RefillBatchAck {
+            request_id: 4,
+            batch_id: [0x66; 32],
+            accepted: 2,
+            rejected: 0,
+            rate_limited: 0,
+        },
+    };
+    assert_eq!(decode_message(&encode_message(&ack).unwrap()).unwrap(), ack);
+
+    let merge = MergeEnvelope::new_signed(
+        [0x77; 32],
+        [0x88; 32],
+        [0x99; 32],
+        12,
+        4,
+        1_800_000_000_000,
+        &ed25519_dalek::SigningKey::from_bytes(&[0x7a; 32]),
+    )
+    .unwrap();
+    let merge_message = ApiMessage::MergeEnvelope { merge };
+    let encoded = encode_message(&merge_message).unwrap();
+    assert!(encoded.len() <= MAX_API_MESSAGE_BYTES);
+    assert_eq!(decode_message(&encoded).unwrap(), merge_message);
+
+    let registration = PushDeviceRegistration {
+        subject_pubkey: [0x12; 32],
+        server_pubkey: [0x13; 32],
+        device_token: "opaque-token-123".to_owned(),
+        initial_acked_offset: 0,
+    };
+    let register = ApiMessage::PushRegister { registration };
+    assert_eq!(
+        decode_message(&encode_message(&register).unwrap()).unwrap(),
+        register
+    );
+    let ack_cursor = ApiMessage::PushAckCursor {
+        ack: PushAckCursor {
+            subject_pubkey: [0x12; 32],
+            server_pubkey: [0x13; 32],
+            device_token: "opaque-token-123".to_owned(),
+            acked_offset: 42,
+        },
+    };
+    assert_eq!(
+        decode_message(&encode_message(&ack_cursor).unwrap()).unwrap(),
+        ack_cursor
+    );
+    let webhook = PushDeviceRegistration {
+        subject_pubkey: [0x12; 32],
+        server_pubkey: [0x13; 32],
+        device_token: "https://evil.example/hook".to_owned(),
+        initial_acked_offset: 0,
+    };
+    assert_eq!(
+        webhook.validate().unwrap_err(),
+        ApiError::InvalidField("device_token")
+    );
+    assert_eq!(toloo::api::PUSH_GATEWAY_URL, "https://toloo.org");
+    assert_eq!(toloo::api::MAX_UNACKED_PUSHES, 3);
+    assert_eq!(toloo::api::PUSH_LEASE_MS, 7 * 24 * 60 * 60 * 1000);
+}

@@ -10,8 +10,10 @@ use crate::protocol::envelope::{
 use crate::protocol::moderation::{ModerationAction, ModerationError};
 use crate::protocol::payload::{PayloadError, validate_event_payload, validate_statement_payload};
 use crate::protocol::registry::{RegistryError, VerifiedRegistry};
+use crate::protocol::sequencing::{MergeEnvelope, RoomGenesis, RoomSequencerCert};
 use crate::protocol::types::{
-    EnvelopeClass, TYPE_DIRECTORY_LISTING, TYPE_IDENTITY, TYPE_MODERATION_ACTION, TypeId,
+    EnvelopeClass, TYPE_DIRECTORY_LISTING, TYPE_IDENTITY, TYPE_MODERATION_ACTION,
+    TYPE_ROOM_GENESIS, TYPE_ROOM_MERGE, TYPE_ROOM_SEQUENCER_CERT, TypeId,
 };
 
 /// Error from the registry-aware envelope validation pipeline.
@@ -109,6 +111,15 @@ pub fn parse_validated_envelope<'a>(
                 ModerationAction::parse(envelope.payload)?;
             } else if type_id == TYPE_DIRECTORY_LISTING {
                 DirectoryListing::parse(envelope.payload)
+                    .map_err(|_| EnvelopeError::InvalidStatement)?;
+            } else if type_id == TYPE_ROOM_GENESIS {
+                RoomGenesis::parse(envelope.payload)
+                    .map_err(|_| EnvelopeError::InvalidStatement)?;
+            } else if type_id == TYPE_ROOM_SEQUENCER_CERT {
+                RoomSequencerCert::parse(envelope.payload)
+                    .map_err(|_| EnvelopeError::InvalidStatement)?;
+            } else if type_id == TYPE_ROOM_MERGE {
+                MergeEnvelope::parse(envelope.payload)
                     .map_err(|_| EnvelopeError::InvalidStatement)?;
             } else {
                 validate_statement_payload(type_id, envelope.payload)?;

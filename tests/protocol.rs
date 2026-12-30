@@ -1358,3 +1358,447 @@ mod noise {
         assert_eq!(client_public.len(), 32);
     }
 }
+
+mod multi_server_protocol {
+    use ed25519_dalek::SigningKey;
+    use toloo::protocol::envelope::{build_statement_envelope, parse_validated_envelope};
+    use toloo::protocol::identity::IdentityKind;
+    use toloo::protocol::rendezvous::{
+        RENDEZVOUS_K, dm_inbox_servers, rendezvous_score, stripe_write_targets, top_k_servers,
+        top_k_servers_with_homes,
+    };
+    use toloo::protocol::sequencing::{
+        MERGE_ENVELOPE_LEN, MergeEnvelope, PrivateSequenceMeta, ROOM_SEQUENCER_CERT_LEN,
+        ROOM_SEQUENCER_MAX_LEASE_MS, ROOM_SEQUENCER_MIN_LEASE_MS, RoomGenesis, RoomSequence,
+        RoomSequencerCert, SeqRange, SequenceError, SequenceObservation, SequenceTracker,
+        SequencerState, tail_first_slice,
+    };
+    use toloo::protocol::types::{TYPE_ROOM_GENESIS, TYPE_ROOM_MERGE, TYPE_ROOM_SEQUENCER_CERT};
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    #[test]
+    fn rendezvous_top3_is_deterministic_and_honors_home_hints_and_striping() {
+        let reachable: Vec<[u8; 32]> = (1u8..=12)
+            .map(|seed| key(seed).verifying_key().to_bytes())
+            .collect();
+        let target = [0x42; 32];
+        let first = top_k_servers(&target, &reachable, RENDEZVOUS_K);
+        let second = top_k_servers(&target, &reachable, RENDEZVOUS_K);
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 3);
+        assert_ne!(first[0], first[1]);
+        assert!(
+            first
+                .windows(2)
+                .all(|pair| rendezvous_score(&target, &pair[0])
+                    >= rendezvous_score(&target, &pair[1]))
+        );
+
+        let hint = reachable[11];
+        let with_hint = top_k_servers_with_homes(&target, &reachable, &[hint], RENDEZVOUS_K);
+        assert_eq!(with_hint[0], hint);
+        assert_eq!(with_hint.len(), 3);
+        let dm = dm_inbox_servers(&target, &reachable, &[hint]);
+        assert_eq!(dm[0], hint);
+        let stripe = stripe_write_targets(&target, &reachable, &[hint]);
+        assert!(stripe.len() >= 2);
+        assert!(stripe.len() <= 3);
+        assert_eq!(stripe[0], hint);
+    }
+
+    #[test]
+    fn room_sequencer_cert_enforces_lease_dual_signatures_and_epoch_supersession() {
+        let issued = 1_800_000_000_000u64;
+        let now = issued + 10_000;
+        let owner = key(51);
+        let server = key(52);
+        let room = [0x11; 32];
+        let sequencer_pk = server.verifying_key().to_bytes();
+
+        let cert = RoomSequencerCert::new_signed(
+            room,
+            &owner,
+            &server,
+            1,
+            issued,
+            issued + 365 * 24 * 60 * 60 * 1000,
+        )
+        .unwrap();
+        cert.verify_at(
+            now,
+            Some(owner.verifying_key().to_bytes()),
+            Some(sequencer_pk),
+        )
+        .unwrap();
+        assert_eq!(cert.encode().len(), ROOM_SEQUENCER_CERT_LEN);
+        assert_eq!(RoomSequencerCert::parse(&cert.encode()).unwrap(), cert);
+
+        assert_eq!(
+            RoomSequencerCert::new_unsigned(
+                room,
+                &owner,
+                sequencer_pk,
+                1,
+                issued,
+                issued + ROOM_SEQUENCER_MIN_LEASE_MS - 1,
+            ),
+            Err(SequenceError::InvalidLease)
+        );
+        let max_lease = RoomSequencerCert::new_unsigned(
+            room,
+            &owner,
+            sequencer_pk,
+            1,
+            issued,
+            issued + ROOM_SEQUENCER_MAX_LEASE_MS,
+        )
+        .unwrap();
+        assert!(
+            max_lease.verify_at(now, None, None).is_err(),
+            "unsigned cert rejected"
+        );
+
+        let mut state = SequencerState::new(room);
+        assert_eq!(state.stamp([1; 32]), Err(SequenceError::NotAuthorized));
+        state
+            .install_cert(
+                cert.clone(),
+                now,
+                Some(owner.verifying_key().to_bytes()),
+                Some(sequencer_pk),
+            )
+            .unwrap();
+        let first = state.stamp([0xaa; 32]).unwrap();
+        assert_eq!(first, RoomSequence::sequenced(0, [0; 32]));
+        let second = state.stamp([0xbb; 32]).unwrap();
+        assert_eq!(second, RoomSequence::sequenced(1, [0xaa; 32]));
+        let branch = state.unsequenced_branch_tip();
+        assert!(!branch.is_sequenced());
+        assert_eq!(branch.prev_eid, [0xbb; 32]);
+
+        // Instant emergency superseding before the old cert expires requires a
+        // strictly higher epoch and a new dual-signed cert.
+        let replacement_server = key(53);
+        let mut next = RoomSequencerCert::new_signed(
+            room,
+            &owner,
+            &replacement_server,
+            2,
+            issued + 100,
+            issued + ROOM_SEQUENCER_MAX_LEASE_MS + 100,
+        )
+        .unwrap();
+        state
+            .install_cert(
+                next.clone(),
+                now,
+                Some(owner.verifying_key().to_bytes()),
+                Some(replacement_server.verifying_key().to_bytes()),
+            )
+            .unwrap();
+        assert_eq!(state.cert().unwrap().sequencer_epoch, 2);
+        next.sequencer_epoch = 1;
+        next.sign_both(&owner, &replacement_server).unwrap();
+        assert_eq!(
+            RoomSequencerCert::verify_supersession(&cert, &next, now, None, None),
+            Err(SequenceError::EpochNotMonotonic)
+        );
+
+        let mut tampered = cert;
+        tampered.owner_sig[0] ^= 0x01;
+        assert_eq!(
+            tampered.verify_at(now, None, None),
+            Err(SequenceError::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn causal_gap_private_acks_and_partition_merge_envelopes_work() {
+        let mut tracker = SequenceTracker::default();
+        assert_eq!(
+            tracker.observe_room(RoomSequence::sequenced(0, [0; 32]), [1; 32]),
+            Ok(SequenceObservation::Accepted)
+        );
+        assert_eq!(
+            tracker.observe_room(RoomSequence::sequenced(2, [1; 32]), [3; 32]),
+            Ok(SequenceObservation::Gap(SeqRange {
+                from_seq: 1,
+                to_seq: 1
+            }))
+        );
+        assert_eq!(
+            tracker.pending_gaps(),
+            vec![SeqRange {
+                from_seq: 1,
+                to_seq: 1
+            }]
+        );
+        assert_eq!(
+            tracker.observe_room(RoomSequence::sequenced(1, [1; 32]), [2; 32]),
+            Ok(SequenceObservation::Filled)
+        );
+        assert!(tracker.pending_gaps().is_empty());
+        assert_eq!(tracker.expected_room_seq(), 3);
+        assert_eq!(
+            tracker.observe_room(RoomSequence::sequenced(2, [2; 32]), [3; 32]),
+            Ok(SequenceObservation::Duplicate)
+        );
+        assert_eq!(
+            tracker.observe_room(RoomSequence::unsequenced([4; 32]), [5; 32]),
+            Ok(SequenceObservation::UnsequencedBranch([4; 32]))
+        );
+        assert!(tracker.branch_tips().contains(&[4; 32]));
+
+        let meta0 = PrivateSequenceMeta {
+            sender_seq: 0,
+            prev_eid: [0; 32],
+            ack_peer_seq: 0,
+        };
+        let meta2 = PrivateSequenceMeta {
+            sender_seq: 2,
+            prev_eid: [0x22; 32],
+            ack_peer_seq: 1,
+        };
+        let meta1 = PrivateSequenceMeta {
+            sender_seq: 1,
+            prev_eid: [0x11; 32],
+            ack_peer_seq: 4,
+        };
+        assert_eq!(PrivateSequenceMeta::parse(&meta2.encode()).unwrap(), meta2);
+        assert_eq!(
+            tracker.observe_private(&meta0, [0x10; 32]),
+            Ok(SequenceObservation::Accepted)
+        );
+        assert_eq!(
+            tracker.observe_private(&meta2, [0x12; 32]),
+            Ok(SequenceObservation::Gap(SeqRange {
+                from_seq: 1,
+                to_seq: 1
+            }))
+        );
+        assert_eq!(
+            tracker.observe_private(&meta1, [0x11; 32]),
+            Ok(SequenceObservation::Filled)
+        );
+        assert_eq!(tracker.peer_ack_for(2), Some(1));
+        assert!(tracker.outbox_delivered(2, 2));
+        assert!(!tracker.outbox_delivered(5, 2));
+        assert!(meta1.acked_through(3));
+
+        let room = [0x33; 32];
+        let global_tip = [0x44; 32];
+        let domestic_tip = [0x55; 32];
+        let merge = MergeEnvelope::new_signed(
+            room,
+            global_tip,
+            domestic_tip,
+            10,
+            4,
+            1_800_000_000_000,
+            &key(61),
+        )
+        .unwrap();
+        assert!(merge.references_tips(global_tip, domestic_tip));
+        merge.verify().unwrap();
+        assert_eq!(merge.encode().len(), MERGE_ENVELOPE_LEN);
+        assert_eq!(MergeEnvelope::parse(&merge.encode()).unwrap(), merge);
+
+        // Tail-first pagination and ring-buffer GapReset signaling.
+        assert_eq!(
+            tail_first_slice(10, 100, None, 5).unwrap(),
+            SeqRange {
+                from_seq: 96,
+                to_seq: 100
+            }
+        );
+        assert_eq!(
+            tail_first_slice(10, 100, Some(96), 5).unwrap(),
+            SeqRange {
+                from_seq: 91,
+                to_seq: 95
+            }
+        );
+        assert_eq!(
+            tail_first_slice(10, 100, Some(9), 5).unwrap_err(),
+            (10, 100, Some(9))
+        );
+    }
+
+    #[test]
+    fn room_genesis_and_new_room_statements_validate_as_signed_envelopes() {
+        let owner = key(71);
+        let server = key(72);
+        let room = [0x91; 32];
+        let genesis = RoomGenesis::new_signed(
+            room,
+            &owner,
+            IdentityKind::Organization,
+            1_800_000_000_000,
+            vec![server.verifying_key().to_bytes()],
+        )
+        .unwrap();
+        genesis.verify().unwrap();
+        let encoded_genesis = genesis.encode().unwrap();
+        assert_eq!(RoomGenesis::parse(&encoded_genesis).unwrap(), genesis);
+        let statements = build_statement_envelope(
+            TYPE_ROOM_GENESIS,
+            1,
+            1_800_000_000_000,
+            &encoded_genesis,
+            &owner,
+        )
+        .unwrap();
+        parse_validated_envelope(&statements, None).unwrap();
+
+        let cert = RoomSequencerCert::new_signed(
+            room,
+            &owner,
+            &server,
+            1,
+            1_800_000_000_000,
+            1_800_000_000_000 + ROOM_SEQUENCER_MIN_LEASE_MS,
+        )
+        .unwrap();
+        let cert_envelope = build_statement_envelope(
+            TYPE_ROOM_SEQUENCER_CERT,
+            1,
+            1_800_000_000_000,
+            &cert.encode(),
+            &server,
+        )
+        .unwrap();
+        parse_validated_envelope(&cert_envelope, None).unwrap();
+
+        let merge = MergeEnvelope::new_signed(
+            room,
+            [0x11; 32],
+            [0x22; 32],
+            1,
+            1,
+            1_800_000_000_000,
+            &owner,
+        )
+        .unwrap();
+        let merge_envelope = build_statement_envelope(
+            TYPE_ROOM_MERGE,
+            1,
+            1_800_000_000_000,
+            &merge.encode(),
+            &owner,
+        )
+        .unwrap();
+        parse_validated_envelope(&merge_envelope, None).unwrap();
+    }
+}
+
+mod proxy_and_path_routing {
+    use toloo::transport::path::{
+        PATH_COOLDOWN_BACKOFF_SECS, PathKey, PathScoreEntry, PathScoreTable,
+    };
+    use toloo::transport::proxy::{
+        ProxyEndpoint, ProxyList, ProxyScheme, encode_http_connect_request,
+        encode_socks5_remote_request,
+    };
+
+    #[test]
+    fn proxy_uris_support_direct_socks5_socks5h_and_http_connect() {
+        let direct = ProxyEndpoint::parse("direct").unwrap();
+        assert_eq!(direct.scheme, ProxyScheme::Direct);
+        assert!(!direct.resolves_dns_remotely());
+
+        let socks5 = ProxyEndpoint::parse("socks5://127.0.0.1:1080").unwrap();
+        assert_eq!(socks5.scheme, ProxyScheme::Socks5);
+        assert!(!socks5.resolves_dns_remotely());
+        let socks5h = ProxyEndpoint::parse("socks5h://user:pass@[2001:db8::1]:9050").unwrap();
+        assert_eq!(socks5h.scheme, ProxyScheme::Socks5h);
+        assert!(socks5h.resolves_dns_remotely());
+        assert_eq!(socks5h.username.as_deref(), Some("user"));
+        assert_eq!(socks5h.password.as_deref(), Some("pass"));
+        assert_eq!(socks5h.host, "2001:db8::1");
+        assert_eq!(socks5h.port, 9050);
+
+        let http = ProxyEndpoint::parse("http://proxy.example:8080").unwrap();
+        assert_eq!(http.scheme, ProxyScheme::HttpConnect);
+        assert_ne!(socks5.proxy_id(), socks5h.proxy_id());
+        assert_ne!(direct.proxy_id(), http.proxy_id());
+        assert_eq!(ProxyEndpoint::parse(&http.canonical_uri()).unwrap(), http);
+
+        let list = ProxyList::parse_text(
+            "# imported server proxies\ndirect\nsocks5h://resolver.example:1080\n",
+        )
+        .unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.socks5h_remote_dns_count(), 1);
+        let with_direct = ProxyList::default().with_direct();
+        assert_eq!(with_direct.len(), 1);
+
+        let socks_request = encode_socks5_remote_request("chat.example", 443).unwrap();
+        assert_eq!(&socks_request[..5], &[0x05, 0x01, 0x00, 0x03, 12]);
+        assert_eq!(&socks_request[5..17], b"chat.example");
+        assert_eq!(&socks_request[17..], &443u16.to_be_bytes());
+        let http_request = encode_http_connect_request("chat.example", 443);
+        assert!(
+            String::from_utf8(http_request)
+                .unwrap()
+                .starts_with("CONNECT chat.example:443 HTTP/1.1\r\n")
+        );
+    }
+
+    #[test]
+    fn path_scores_use_exponential_backoff_hot_resume_and_stale_pruning() {
+        assert_eq!(PATH_COOLDOWN_BACKOFF_SECS, [5, 30, 300, 1800]);
+        let now = 1_800_000_000i64;
+        let proxy = ProxyEndpoint::parse("socks5h://p.example:1080").unwrap();
+        let key = PathKey::new(proxy.proxy_id(), [0x77; 32]);
+        let mut table = PathScoreTable::new();
+        let entry = table.record_success(key, now, 120);
+        assert_eq!(entry.ewma_rtt_ms, 120);
+        assert!(entry.is_hot(now + 4 * 3600 - 1));
+        assert!(!entry.is_hot(now + 4 * 3600));
+
+        let first = table.record_failure(key, now);
+        assert_eq!(first, now + 5);
+        assert!(table.get(&key).unwrap().is_in_cooldown(now));
+        assert_eq!(table.record_failure(key, now), now + 30);
+        assert_eq!(table.record_failure(key, now), now + 300);
+        assert_eq!(table.record_failure(key, now), now + 1800);
+        assert_eq!(table.record_failure(key, now), now + 1800);
+        assert_eq!(table.get(&key).unwrap().consecutive_failures, 5);
+        assert_eq!(table.top_hot(now, 5).len(), 0);
+        let recovered = table.record_success(key, now + 1801, 90);
+        assert_eq!(recovered.consecutive_failures, 0);
+        assert_eq!(
+            table.top_hot(now + 1801, 2),
+            vec![key],
+            "recovered path is hot and selectable"
+        );
+
+        // Historical alive ranking for a specific server can exclude tried proxies.
+        let other_proxy = ProxyEndpoint::parse("http://p2.example:8080").unwrap();
+        let other_key = PathKey::new(other_proxy.proxy_id(), [0x77; 32]);
+        table.record_success(other_key, now + 1801, 40);
+        let top = table.top_for_server(&[0x77; 32], now + 1900, 2, &[]);
+        assert_eq!(top.first(), Some(&other_key));
+        let exclude = [other_key.proxy_id];
+        let next = table.top_for_server(&[0x77; 32], now + 1900, 2, &exclude);
+        assert_eq!(next, vec![key]);
+
+        let mut snapshot = table;
+        snapshot.insert(
+            PathKey::new([9; 16], [8; 32]),
+            PathScoreEntry {
+                ewma_rtt_ms: 50,
+                ewma_loss_bps: 0,
+                consecutive_failures: 0,
+                last_success_unix: now - 31 * 24 * 3600,
+                cooldown_until_unix: 0,
+            },
+        );
+        assert_eq!(snapshot.prune_stale(now), 1);
+        let bytes = snapshot.encode_snapshot().unwrap();
+        assert_eq!(PathScoreTable::decode_snapshot(&bytes).unwrap(), snapshot);
+    }
+}

@@ -25,6 +25,14 @@ pub const CAP_REPORT_ENDPOINT: u64 = 1 << 7;
 pub const CAP_RAW_ENVELOPE_SYNC: u64 = 1 << 8;
 /// Peer supports signed release artifact chunk fetch/offer.
 pub const CAP_ARTIFACT_CHUNKS: u64 = 1 << 9;
+/// Peer supports tail-first SYNC_SLICE, range/eid fetch, and GapReset.
+pub const CAP_SYNC_SLICE: u64 = 1 << 10;
+/// Peer supports zstd-compressed RefillBatch healing.
+pub const CAP_REFILL_BATCH: u64 = 1 << 12;
+/// Peer supports co-Home ServerMesh epidemic replication.
+pub const CAP_SERVER_MESH: u64 = 1 << 13;
+/// Peer supports stateless wake-up push registrations and cursor acks.
+pub const CAP_PUSH_WAKEUP: u64 = 1 << 14;
 /// Mask of all capability bits defined by API version 1.
 pub const CAP_KNOWN_MASK: u64 = CAP_OPAQUE_SYNC_CACHE
     | CAP_REGISTRY_FETCH_APPLY
@@ -35,7 +43,11 @@ pub const CAP_KNOWN_MASK: u64 = CAP_OPAQUE_SYNC_CACHE
     | CAP_COMPRESSION
     | CAP_REPORT_ENDPOINT
     | CAP_RAW_ENVELOPE_SYNC
-    | CAP_ARTIFACT_CHUNKS;
+    | CAP_ARTIFACT_CHUNKS
+    | CAP_SYNC_SLICE
+    | CAP_REFILL_BATCH
+    | CAP_SERVER_MESH
+    | CAP_PUSH_WAKEUP;
 
 /// Capability bitset exchanged in [`Hello`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -84,7 +96,11 @@ impl Capabilities {
                 | CAP_COMPRESSION
                 | CAP_REPORT_ENDPOINT
                 | CAP_RAW_ENVELOPE_SYNC
-                | CAP_ARTIFACT_CHUNKS,
+                | CAP_ARTIFACT_CHUNKS
+                | CAP_SYNC_SLICE
+                | CAP_REFILL_BATCH
+                | CAP_SERVER_MESH
+                | CAP_PUSH_WAKEUP,
         )
     }
 }

@@ -14,7 +14,9 @@ pub mod moderation;
 pub mod payload;
 pub mod private;
 pub mod registry;
+pub mod rendezvous;
 pub mod schema;
+pub mod sequencing;
 pub mod types;
 pub mod validation;
 
@@ -65,9 +67,19 @@ pub use registry::{
     TypeRegistryDocument, TypeStatus, VerifiedRegistry, registry_digest, sign_registry,
     verify_baseline_registry, verify_registry,
 };
+pub use rendezvous::{
+    RENDEZVOUS_K, STRIPE_MIN_TARGETS, dm_inbox_servers, rendezvous_score, stripe_write_targets,
+    top_k_servers, top_k_servers_with_homes,
+};
 pub use schema::{
     FieldKind, FieldSchema, MAX_SCHEMA_ARRAY_ITEMS, MAX_SCHEMA_DEPTH, MAX_SCHEMA_FIELDS,
     MAX_SCHEMA_PAYLOAD_BYTES, Schema, SchemaError,
+};
+pub use sequencing::{
+    MAX_ROOM_GENESIS_HOME_SERVERS, MERGE_ENVELOPE_LEN, MergeEnvelope, PRIVATE_SEQUENCE_META_LEN,
+    PrivateSequenceMeta, ROOM_SEQUENCE_LEN, ROOM_SEQUENCER_CERT_LEN, ROOM_SEQUENCER_MAX_LEASE_MS,
+    ROOM_SEQUENCER_MIN_LEASE_MS, RoomGenesis, RoomSequence, RoomSequencerCert, SeqRange,
+    SequenceError, SequenceObservation, SequenceTracker, SequencerState, tail_first_slice,
 };
 pub use types::{
     AccessMode, EnvelopeClass, FlagError, MAX_MEDIA_GROUP_ITEMS, MEDIA_KIND_AUDIO,
@@ -76,9 +88,10 @@ pub use types::{
     TYPE_CURATOR_LIST, TYPE_DIRECTORY_LISTING, TYPE_IDENTITY, TYPE_LOCATION, TYPE_MESSAGE,
     TYPE_MODERATION_ACTION, TYPE_POLL, TYPE_POLL_VOTE, TYPE_PRIVATE, TYPE_REACTION,
     TYPE_RELAY_ANNOUNCE, TYPE_REPORT_ABUSE, TYPE_REPORT_BUG, TYPE_REPORT_FAULT, TYPE_REPORT_MANUAL,
-    TYPE_REPORT_TELEMETRY, TYPE_ROOM_ANNOUNCE, TYPE_ROOM_FORK, TYPE_ROOM_MEMBER, TYPE_ROOM_META,
-    TYPE_ROOM_PIN, TYPE_ROOM_ROTATE, TYPE_ROOM_RULES, TYPE_ROOM_STATE_CHECKPOINT, TYPE_STICKER,
-    TYPE_TOMBSTONE, TYPE_TRUST_FLAG, TYPE_TRUST_VOUCH, TYPE_USER_META, TYPE_USER_STATUS, TypeId,
+    TYPE_REPORT_TELEMETRY, TYPE_ROOM_ANNOUNCE, TYPE_ROOM_FORK, TYPE_ROOM_GENESIS, TYPE_ROOM_MEMBER,
+    TYPE_ROOM_MERGE, TYPE_ROOM_META, TYPE_ROOM_PIN, TYPE_ROOM_ROTATE, TYPE_ROOM_RULES,
+    TYPE_ROOM_SEQUENCER_CERT, TYPE_ROOM_STATE_CHECKPOINT, TYPE_STICKER, TYPE_TOMBSTONE,
+    TYPE_TRUST_FLAG, TYPE_TRUST_VOUCH, TYPE_USER_META, TYPE_USER_STATUS, TypeId,
     UNCOMMITTED_TTL_MS, validate_unknown_event_flags,
 };
 pub use validation::{ValidationError, parse_validated_envelope};

@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::ApiError;
 use crate::api::hello::Hello;
+use crate::api::push::{PushAckCursor, PushDeviceRegistration};
+use crate::api::sync::{
+    FetchByEidRequest, FetchSeqRangeRequest, GapReset, RefillBatch, RefillBatchAck,
+    SyncSliceRecord, SyncSliceRequest, SyncSliceStatus,
+};
 use crate::api::transfer::{MAX_API_CHUNK_BYTES, decode_hex, validate_hash32};
 
 /// Maximum canonical API message size in bytes.
@@ -319,20 +324,81 @@ impl ArtifactChunk {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ApiMessage {
-    Hello { hello: Hello },
-    RegistryGet { request: RegistryGetRequest },
-    RegistryUnavailable { request_id: u32 },
-    RegistryChunk { transfer: RegistryTransfer },
-    RegistryApply { transfer: RegistryTransfer },
-    RegistryApplied { result: RegistryApplyResult },
-    OpaqueSyncRequest { request: OpaqueSyncRequest },
-    OpaqueSyncRecord { record: OpaqueSyncRecord },
-    OpaqueSyncStatus { status: OpaqueSyncStatus },
-    HeadRequest { request: HeadRequest },
-    HeadOffer { offer: HeadOffer },
-    ArtifactOffer { offer: ArtifactOffer },
-    ArtifactRequest { request: ArtifactRequest },
-    ArtifactChunk { chunk: ArtifactChunk },
+    Hello {
+        hello: Hello,
+    },
+    RegistryGet {
+        request: RegistryGetRequest,
+    },
+    RegistryUnavailable {
+        request_id: u32,
+    },
+    RegistryChunk {
+        transfer: RegistryTransfer,
+    },
+    RegistryApply {
+        transfer: RegistryTransfer,
+    },
+    RegistryApplied {
+        result: RegistryApplyResult,
+    },
+    OpaqueSyncRequest {
+        request: OpaqueSyncRequest,
+    },
+    OpaqueSyncRecord {
+        record: OpaqueSyncRecord,
+    },
+    OpaqueSyncStatus {
+        status: OpaqueSyncStatus,
+    },
+    HeadRequest {
+        request: HeadRequest,
+    },
+    HeadOffer {
+        offer: HeadOffer,
+    },
+    ArtifactOffer {
+        offer: ArtifactOffer,
+    },
+    ArtifactRequest {
+        request: ArtifactRequest,
+    },
+    ArtifactChunk {
+        chunk: ArtifactChunk,
+    },
+    SyncSliceRequest {
+        request: SyncSliceRequest,
+    },
+    SyncSliceRecord {
+        record: SyncSliceRecord,
+    },
+    SyncSliceStatus {
+        status: SyncSliceStatus,
+    },
+    GapReset {
+        reset: GapReset,
+    },
+    FetchSeqRange {
+        request: FetchSeqRangeRequest,
+    },
+    FetchByEid {
+        request: FetchByEidRequest,
+    },
+    RefillBatch {
+        batch: RefillBatch,
+    },
+    RefillBatchAck {
+        ack: RefillBatchAck,
+    },
+    MergeEnvelope {
+        merge: crate::protocol::sequencing::MergeEnvelope,
+    },
+    PushRegister {
+        registration: PushDeviceRegistration,
+    },
+    PushAckCursor {
+        ack: PushAckCursor,
+    },
 }
 
 impl ApiMessage {
@@ -354,6 +420,19 @@ impl ApiMessage {
             Self::ArtifactOffer { offer } => offer.validate(),
             Self::ArtifactRequest { request } => request.validate(),
             Self::ArtifactChunk { chunk } => chunk.validate(),
+            Self::SyncSliceRequest { request } => request.validate(),
+            Self::SyncSliceRecord { record } => record.validate(),
+            Self::SyncSliceStatus { status } => status.validate(),
+            Self::GapReset { reset } => reset.validate(),
+            Self::FetchSeqRange { request } => request.validate(),
+            Self::FetchByEid { request } => request.validate(),
+            Self::RefillBatch { batch } => batch.validate(),
+            Self::RefillBatchAck { ack } => ack.validate(),
+            Self::MergeEnvelope { merge } => merge
+                .verify()
+                .map_err(|_| ApiError::InvalidField("merge envelope signature")),
+            Self::PushRegister { registration } => registration.validate(),
+            Self::PushAckCursor { ack } => ack.validate(),
         }
     }
 }

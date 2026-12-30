@@ -78,6 +78,12 @@ pub const TYPE_ROOM_ANNOUNCE: u16 = 0x0306;
 pub const TYPE_ROOM_FORK: u16 = 0x0307;
 /// Room: signed control state checkpoint.
 pub const TYPE_ROOM_STATE_CHECKPOINT: u16 = 0x0308;
+/// Room: signed RoomGenesis with Home Server hints and creator kind.
+pub const TYPE_ROOM_GENESIS: u16 = 0x0309;
+/// Room: dual-signed RoomSequencerCert lease with monotonic epoch.
+pub const TYPE_ROOM_SEQUENCER_CERT: u16 = 0x030A;
+/// Room: partition-healing MergeEnvelope referencing both branch tips.
+pub const TYPE_ROOM_MERGE: u16 = 0x030B;
 
 /// Directory: relay endpoint announcement.
 pub const TYPE_RELAY_ANNOUNCE: u16 = 0x0401;
@@ -171,6 +177,9 @@ pub enum TypeId {
     RoomAnnounce,
     RoomFork,
     RoomStateCheckpoint,
+    RoomGenesis,
+    RoomSequencerCert,
+    RoomMerge,
     RelayAnnounce,
     AssetMarket,
     AppMarket,
@@ -211,6 +220,9 @@ impl TypeId {
             TYPE_ROOM_ANNOUNCE => Some(Self::RoomAnnounce),
             TYPE_ROOM_FORK => Some(Self::RoomFork),
             TYPE_ROOM_STATE_CHECKPOINT => Some(Self::RoomStateCheckpoint),
+            TYPE_ROOM_GENESIS => Some(Self::RoomGenesis),
+            TYPE_ROOM_SEQUENCER_CERT => Some(Self::RoomSequencerCert),
+            TYPE_ROOM_MERGE => Some(Self::RoomMerge),
             TYPE_RELAY_ANNOUNCE => Some(Self::RelayAnnounce),
             TYPE_ASSET_MARKET => Some(Self::AssetMarket),
             TYPE_APP_MARKET => Some(Self::AppMarket),
@@ -252,6 +264,9 @@ impl TypeId {
             Self::RoomAnnounce => TYPE_ROOM_ANNOUNCE,
             Self::RoomFork => TYPE_ROOM_FORK,
             Self::RoomStateCheckpoint => TYPE_ROOM_STATE_CHECKPOINT,
+            Self::RoomGenesis => TYPE_ROOM_GENESIS,
+            Self::RoomSequencerCert => TYPE_ROOM_SEQUENCER_CERT,
+            Self::RoomMerge => TYPE_ROOM_MERGE,
             Self::RelayAnnounce => TYPE_RELAY_ANNOUNCE,
             Self::AssetMarket => TYPE_ASSET_MARKET,
             Self::AppMarket => TYPE_APP_MARKET,
@@ -288,7 +303,10 @@ impl TypeId {
             | Self::RoomPin
             | Self::RoomAnnounce
             | Self::RoomFork
-            | Self::RoomStateCheckpoint => EnvelopeClass::Room,
+            | Self::RoomStateCheckpoint
+            | Self::RoomGenesis
+            | Self::RoomSequencerCert
+            | Self::RoomMerge => EnvelopeClass::Room,
             Self::RelayAnnounce | Self::AssetMarket | Self::AppMarket | Self::DirectoryListing => {
                 EnvelopeClass::Directory
             }

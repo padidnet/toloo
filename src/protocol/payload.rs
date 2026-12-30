@@ -363,6 +363,11 @@ pub fn validate_statement_payload(type_id: u16, payload: &[u8]) -> Result<(), Pa
             }
             reader.take(112)?;
         }
+        crate::protocol::types::TYPE_ROOM_GENESIS
+        | crate::protocol::types::TYPE_ROOM_SEQUENCER_CERT
+        | crate::protocol::types::TYPE_ROOM_MERGE => {
+            return Ok(());
+        }
         TYPE_RELAY_ANNOUNCE => {
             let uri = reader.utf8_u16()?;
             if !uri.starts_with("toloo://relay/") {

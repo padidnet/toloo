@@ -1253,3 +1253,72 @@ mod authority_config {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+mod path_score_storage {
+    use toloo::client::store::LocalStore;
+    use toloo::transport::path::{PathKey, PathScoreEntry, PathScoreTable};
+    use toloo::transport::proxy::ProxyEndpoint;
+
+    #[test]
+    fn path_scores_persist_across_toloo_redb_restart_with_hot_resume() {
+        let path = std::env::temp_dir().join(format!(
+            "toloo-path-scores-{}-{}.redb",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let proxy = ProxyEndpoint::parse("socks5h://p.example:1080").unwrap();
+        let key = PathKey::new(proxy.proxy_id(), [0x77; 32]);
+        let other_proxy = ProxyEndpoint::parse("direct").unwrap();
+        let other_key = PathKey::new(other_proxy.proxy_id(), [0x77; 32]);
+        let now = 1_800_000_000i64;
+        let mut table = PathScoreTable::new();
+        table.record_success(key, now, 85);
+        table.record_success(other_key, now - 60, 20);
+        table.record_failure(PathKey::new([9; 16], [0x88; 32]), now);
+
+        {
+            let store = LocalStore::open(&path).unwrap();
+            store.save_path_score_table(&table).unwrap();
+            assert_eq!(
+                store.get_path_score(&key).unwrap(),
+                table.get(&key).copied()
+            );
+            let loaded = store.path_score_table().unwrap();
+            assert_eq!(loaded, table);
+        }
+        {
+            let store = LocalStore::open(&path).unwrap();
+            let loaded = store.path_score_table().unwrap();
+            assert_eq!(loaded, table);
+            let resumed = loaded.top_hot(now + 60, 2);
+            assert_eq!(resumed.len(), 2);
+            assert_eq!(resumed[0], other_key, "fastest hot path resumes first");
+            assert!(resumed.contains(&key));
+            let winner = loaded.top_for_server(&[0x77; 32], now + 60, 2, &[]);
+            assert_eq!(winner.len(), 2);
+            assert_eq!(winner[0], other_key);
+            store
+                .put_path_score(
+                    &key,
+                    &PathScoreEntry {
+                        ewma_rtt_ms: 55,
+                        ewma_loss_bps: 10,
+                        consecutive_failures: 0,
+                        last_success_unix: now + 100,
+                        cooldown_until_unix: 0,
+                    },
+                )
+                .unwrap();
+        }
+        {
+            let store = LocalStore::open(&path).unwrap();
+            let entry = store.get_path_score(&key).unwrap().unwrap();
+            assert_eq!(entry.ewma_rtt_ms, 55);
+            assert_eq!(entry.last_success_unix, now + 100);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
