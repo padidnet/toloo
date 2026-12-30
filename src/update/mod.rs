@@ -4,10 +4,13 @@
 //! after its canonical bytes are verified against the developer identity pinned
 //! in [`crate::config::DEVELOPER_IDENTITY`].
 
+pub mod fetch;
 pub mod head;
 pub mod registry_store;
+pub mod updater;
 pub mod version;
 
+pub use fetch::{FetchError, FetchResponse, Fetcher, HttpFetcher, resolve_source_url};
 pub use head::{
     AcceptedRelease, RELEASE_HEAD_FORMAT, RELEASE_HEAD_SIGNATURE_DOMAIN, ReleaseAsset, ReleaseHead,
     ReleaseProof, UpdateError, VerifiedReleaseHead, encode_hex, release_head_digest,
@@ -15,5 +18,12 @@ pub use head::{
 };
 pub use registry_store::{
     REGISTRY_ACTIVE_FILE, REGISTRY_PREVIOUS_FILE, RegistryStore, RegistryStoreError,
+};
+pub use updater::{
+    DEFAULT_POLL_INTERVAL_MS, DEFAULT_POLL_JITTER_MS, DEFAULT_REQUEST_TIMEOUT_MS,
+    InstalledManifest, InstalledUpdate, PollOutcome, StagedUpdate, UpdateConfig, UpdatePoller,
+    UpdaterError, install_staged_standalone, jittered_poll_delay, prune_installed,
+    rollback_pointer, runtime_mirror_urls, runtime_update_config, runtime_upstream_url,
+    validate_head_for_update,
 };
 pub use version::ReleaseVersion;

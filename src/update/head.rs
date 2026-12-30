@@ -119,12 +119,21 @@ impl ReleaseHead {
         }
         let mut names = std::collections::BTreeSet::new();
         for asset in &self.assets {
-            if asset.name.is_empty()
-                || asset.platform.is_empty()
+            if !crate::update::fetch::is_safe_file_name(&asset.name)
+                || !crate::update::fetch::is_safe_file_name(&asset.platform)
+                || asset.platform.len() > 64
                 || asset.url.is_empty()
+                || asset.url.len() > 2048
+                || asset.url.bytes().any(|byte| !byte.is_ascii_graphic())
                 || asset.size == 0
             {
                 return Err(UpdateError::InvalidField("asset"));
+            }
+            if let Some(scheme_end) = asset.url.find("://") {
+                let scheme = &asset.url[..scheme_end];
+                if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
+                    return Err(UpdateError::InvalidField("asset.url"));
+                }
             }
             decode_hex_32(&asset.blake3, "asset.blake3")?;
             if !names.insert(asset.name.as_str()) {

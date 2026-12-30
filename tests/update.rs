@@ -1,5 +1,7 @@
 use ed25519_dalek::SigningKey;
-use toloo::config::{DEFAULT_UPSTREAM_URL, DEVELOPER_IDENTITY};
+use toloo::config::{
+    DEFAULT_UPSTREAM_URL, DEVELOPER_IDENTITY, RELEASE_HEAD_FILE, RELEASE_PROOF_FILE,
+};
 use toloo::update::{
     AcceptedRelease, RELEASE_HEAD_FORMAT, ReleaseAsset, ReleaseHead, ReleaseProof, ReleaseVersion,
     UpdateError, encode_hex, sign_release_head, verify_asset, verify_release_head,
@@ -207,4 +209,127 @@ fn invalid_release_heads_fail_structure_checks() {
     assert!(ReleaseVersion::parse("1.2").is_err());
     assert!(ReleaseVersion::parse("v1.2.3").is_err());
     assert!(ReleaseVersion::parse("1.2.3.4").is_err());
+}
+
+#[test]
+fn release_cli_signs_and_verifies_canonical_heads() {
+    let exe = env!("CARGO_BIN_EXE_toloo-release");
+    let base = std::env::temp_dir().join(format!(
+        "toloo-release-cli-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+    let asset_path = base.join("server.tar.gz");
+    let asset_bytes = b"signed server artifact";
+    std::fs::write(&asset_path, asset_bytes).unwrap();
+    let head_path = base.join(RELEASE_HEAD_FILE);
+    let proof_path = base.join(RELEASE_PROOF_FILE);
+
+    let asset_spec = format!(
+        "server.tar.gz|linux-x86_64-musl|releases/download/v1.0.0/server.tar.gz|{}",
+        asset_path.display()
+    );
+    let output = std::process::Command::new(exe)
+        .args([
+            "build-head",
+            "--kind",
+            "server",
+            "--channel",
+            "stable",
+            "--epoch",
+            "7",
+            "--version",
+            "1.0.0",
+            "--previous",
+            "none",
+            "--minimum-from",
+            "none",
+            "--created-at-ms",
+            "1800000000000",
+            "--asset",
+            &asset_spec,
+            "--out",
+            head_path.to_str().unwrap(),
+            "--proof-out",
+            proof_path.to_str().unwrap(),
+        ])
+        .env("TOLOO_DEVELOPER_PRIVATE_KEY", encode_hex(&[7u8; 32]))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "build-head failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let head_bytes = std::fs::read(&head_path).unwrap();
+    let proof_bytes = std::fs::read(&proof_path).unwrap();
+    let verified = verify_release_head(&head_bytes, &proof_bytes, &DEVELOPER_IDENTITY).unwrap();
+    assert_eq!(verified.head.epoch, 7);
+    assert_eq!(verified.head.version, "1.0.0");
+    assert_eq!(verified.head.assets.len(), 1);
+    verify_asset(&verified.head.assets[0], asset_bytes).unwrap();
+
+    let verify_output = std::process::Command::new(exe)
+        .args([
+            "verify",
+            "--head",
+            head_path.to_str().unwrap(),
+            "--proof",
+            proof_path.to_str().unwrap(),
+            "--asset",
+            &format!("server.tar.gz={}", asset_path.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        verify_output.status.success(),
+        "verify failed: {}",
+        String::from_utf8_lossy(&verify_output.stderr)
+    );
+
+    // Tampered asset fails verification.
+    std::fs::write(&asset_path, b"tampered").unwrap();
+    let tampered = std::process::Command::new(exe)
+        .args([
+            "verify",
+            "--head",
+            head_path.to_str().unwrap(),
+            "--proof",
+            proof_path.to_str().unwrap(),
+            "--asset",
+            &format!("server.tar.gz={}", asset_path.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(!tampered.status.success());
+
+    // Wrong signing seed cannot produce a head for the compiled identity.
+    let wrong_key = std::process::Command::new(exe)
+        .args([
+            "build-head",
+            "--kind",
+            "server",
+            "--epoch",
+            "8",
+            "--version",
+            "1.0.1",
+            "--previous",
+            "none",
+            "--asset",
+            &asset_spec,
+            "--out",
+            base.join("wrong-head.json").to_str().unwrap(),
+            "--proof-out",
+            base.join("wrong-proof.json").to_str().unwrap(),
+        ])
+        .env("TOLOO_DEVELOPER_PRIVATE_KEY", encode_hex(&[9u8; 32]))
+        .output()
+        .unwrap();
+    assert!(!wrong_key.status.success());
+
+    let _ = std::fs::remove_dir_all(&base);
 }

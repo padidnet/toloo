@@ -10,6 +10,12 @@ pub struct ReleaseVersion {
     pub patch: u64,
 }
 
+impl fmt::Display for ReleaseVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
 impl ReleaseVersion {
     /// Parse an exact `major.minor.patch` numeric version.
     pub fn parse(value: &str) -> Result<Self, VersionError> {

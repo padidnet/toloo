@@ -394,3 +394,181 @@ jobs:
             fi
           fi
           gh release upload "$TAG" "dist/toloo-${TAG}-windows-x86_64.zip" --clobber
+
+  publish-release-head:
+    name: Sign and publish release head
+    needs:
+      - prepare
+      - build-linux
+      - build-server
+      - build-macos
+      - build-windows
+      - publish-linux
+      - publish-server
+      - publish-macos
+      - publish-windows
+    if: ${{ always() && needs.prepare.result == 'success' && needs.publish-linux.result == 'success' && needs.publish-server.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-signing-tool
+
+      - name: Build release signing helper
+        run: cargo build --release --locked --no-default-features --bin toloo-release
+
+      - name: Download published release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          gh release download "$TAG" --dir assets --pattern 'toloo-*' --clobber
+          ls -l assets
+
+      - name: Determine release epoch and previous head
+        id: chain
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p previous
+          prev_tag=""
+          while IFS= read -r candidate; do
+            if [ "$candidate" != "$TAG" ] && [ -n "$candidate" ]; then
+              if gh release view "$candidate" --json assets --jq '.assets[].name' | grep -qx 'release-head.json'; then
+                prev_tag="$candidate"
+                break
+              fi
+            fi
+          done < <(gh api "repos/$GH_REPO/releases?per_page=50" --jq '.[].tag_name')
+          echo "prev_tag=$prev_tag"
+          if [ -n "$prev_tag" ]; then
+            gh release download "$prev_tag" --dir previous --pattern 'release-head.json' --pattern 'release-head.sig' --clobber
+            ./target/release/toloo-release verify --head previous/release-head.json --proof previous/release-head.sig
+            prev_hash="$(./target/release/toloo-release head-digest previous/release-head.json)"
+            prev_epoch="$(python3 -c 'import json,sys; head=json.load(open(sys.argv[1], encoding="utf-8")); print(int(head["epoch"]))' previous/release-head.json)"
+            epoch=$((prev_epoch + 1))
+            echo "previous=$prev_hash" >> "$GITHUB_OUTPUT"
+          else
+            prev_epoch=0
+            count="$(git rev-list --count "$TAG")"
+            epoch=$((count > 0 ? count : 1))
+            echo "previous=none" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "$epoch" -le "$prev_epoch" ]; then
+            epoch=$((prev_epoch + 1))
+          fi
+          echo "epoch=$epoch" >> "$GITHUB_OUTPUT"
+          echo "prev_tag=$prev_tag" >> "$GITHUB_OUTPUT"
+
+      - name: Build, sign, and self-verify release head
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          EPOCH: ${{ steps.chain.outputs.epoch }}
+          PREVIOUS: ${{ steps.chain.outputs.previous }}
+          TOLOO_DEVELOPER_PRIVATE_KEY: ${{ secrets.TOLOO_DEVELOPER_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          args=(
+            --kind toloo
+            --channel stable
+            --epoch "$EPOCH"
+            --version "$version"
+            --previous "$PREVIOUS"
+            --minimum-from none
+            --created-at-ms "$(date +%s)000"
+            --protocol-version 1
+            --registry-epoch 1
+            --transport-version 1
+            --api-version 1
+            --out release-head.json
+            --proof-out release-head.sig
+          )
+          add_asset() {
+            local file="$1"
+            local platform="$2"
+            if [ -f "assets/$file" ]; then
+              args+=(--asset "$file|$platform|releases/download/${TAG}/${file}|assets/$file")
+            fi
+          }
+          add_asset "toloo-${TAG}-linux-x86_64.tar.gz" "linux-x86_64"
+          add_asset "toloo-server-${TAG}-linux-x86_64-musl.tar.gz" "linux-x86_64-musl"
+          add_asset "toloo-${TAG}-macos-x86_64.tar.gz" "macos-x86_64"
+          add_asset "toloo-${TAG}-windows-x86_64.zip" "windows-x86_64"
+          ./target/release/toloo-release build-head "${args[@]}"
+          ./target/release/toloo-release verify \
+            --head release-head.json \
+            --proof release-head.sig \
+            --asset-dir assets \
+            --require-all-assets
+
+      - name: Upload release head and proof
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG" release-head.json release-head.sig --clobber
+
+  verify-release:
+    name: Verify published release proof and assets
+    needs:
+      - prepare
+      - publish-release-head
+    if: ${{ always() && needs.publish-release-head.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-signing-tool
+
+      - name: Build release verification helper
+        run: cargo build --release --locked --no-default-features --bin toloo-release
+
+      - name: Download published release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p published
+          gh release download "$TAG" --dir published \
+            --pattern 'release-head.json' \
+            --pattern 'release-head.sig' \
+            --pattern 'toloo-*' \
+            --clobber
+
+      - name: Verify signed head and every asset against compiled identity
+        run: |
+          set -euo pipefail
+          ./target/release/toloo-release verify \
+            --head published/release-head.json \
+            --proof published/release-head.sig \
+            --asset-dir published \
+            --require-all-assets

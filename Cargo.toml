@@ -26,6 +26,11 @@ name = "toloo-server"
 path = "src/bin/toloo-server.rs"
 required-features = ["server"]
 
+# Offline/CI release-head and registry signing helper
+[[bin]]
+name = "toloo-release"
+path = "src/bin/toloo-release.rs"
+
 [dependencies]
 # Core protocol dependencies (always compiled, zero OS/GUI deps)
 blake3 = "1"
@@ -35,6 +40,7 @@ chacha20poly1305 = "0.10"
 snow = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
 zerocopy = { version = "0.8", features = ["derive"] }
 zstd = "0.13"
 getrandom = "0.2"
@@ -79,6 +85,10 @@ path = "tests/registry.rs"
 [[test]]
 name = "api"
 path = "tests/api.rs"
+
+[[test]]
+name = "updater"
+path = "tests/updater.rs"
 
 [[test]]
 name = "server"
