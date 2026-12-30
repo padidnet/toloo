@@ -15,8 +15,7 @@ use crate::api::{
 use crate::protocol::envelope::{Envelope, EnvelopeError, FLAG_EPHEMERAL_NO_STORE};
 use crate::protocol::identity::{IdentityDirectory, IdentityError};
 use crate::protocol::moderation::{
-    ModerationAction, ModerationActionHint, ModerationCategory, ModerationError,
-    ModerationTargetKind, ModerationTier,
+    ModerationAction, ModerationActionHint, ModerationError, ModerationTargetKind, ModerationTier,
 };
 use crate::protocol::registry::verify_registry;
 use crate::protocol::types::{EnvelopeClass, TYPE_MODERATION_ACTION, TypeId};
