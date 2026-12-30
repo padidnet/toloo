@@ -438,7 +438,8 @@ impl UpdatePoller {
                 actual: TOLOO_API_VERSION,
             });
         }
-        let target_version = ReleaseVersion::parse(&head.version)?;
+        let target_version =
+            ReleaseVersion::parse(&head.version).map_err(|_| UpdateError::InvalidVersion)?;
         if target_version <= self.config.current_version {
             return Err(UpdaterError::AlreadyCurrent {
                 current: self.config.current_version.to_string(),
@@ -446,7 +447,8 @@ impl UpdatePoller {
             });
         }
         if let Some(minimum) = &head.minimum_from_version {
-            let minimum = ReleaseVersion::parse(minimum)?;
+            let minimum =
+                ReleaseVersion::parse(minimum).map_err(|_| UpdateError::InvalidVersion)?;
             if self.config.current_version < minimum {
                 return Err(UpdaterError::UnsupportedUpgradePath);
             }
@@ -662,7 +664,7 @@ fn install_staged_in(
         update_install_pointers(install_root, &dir_name, &manifest)?;
         return Ok(InstalledUpdate {
             epoch: manifest.epoch,
-            version: manifest.version,
+            version: manifest.version.clone(),
             directory: final_dir,
             manifest,
         });
@@ -698,7 +700,7 @@ fn install_staged_in(
     update_install_pointers(install_root, &dir_name, &manifest)?;
     Ok(InstalledUpdate {
         epoch: manifest.epoch,
-        version: manifest.version,
+        version: manifest.version.clone(),
         directory: final_dir,
         manifest,
     })
