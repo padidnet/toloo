@@ -556,7 +556,7 @@ impl ServerPoolManager {
         if !self.active_connected.is_empty() {
             self.state = ConnectionState::Connected;
             if self.active_connected.len() < self.max_active {
-                let backup = self.best_backup_server();
+                let backup = self.best_backup_server(Some(server_pubkey));
                 if let Some(backup) = backup {
                     self.active_connected.insert(backup);
                     if let Some(server) = self
@@ -584,10 +584,13 @@ impl ServerPoolManager {
         FailoverOutcome::SilentGrace
     }
 
-    fn best_backup_server(&self) -> Option<[u8; 32]> {
+    fn best_backup_server(&self, exclude: Option<[u8; 32]>) -> Option<[u8; 32]> {
         self.servers
             .iter()
-            .filter(|server| !self.active_connected.contains(&server.public_key))
+            .filter(|server| {
+                !self.active_connected.contains(&server.public_key)
+                    && exclude != Some(server.public_key)
+            })
             .min_by_key(|server| {
                 (
                     !server.pinned,

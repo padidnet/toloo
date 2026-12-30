@@ -141,7 +141,8 @@ impl BridgeMode {
     }
 
     pub fn is_low_budget(&self) -> bool {
-        self.low_budget_mode || self.remaining() <= BRIDGE_LOW_BUDGET_THRESHOLD_BYTES
+        let relative_threshold = BRIDGE_LOW_BUDGET_THRESHOLD_BYTES.min(self.data_cap_bytes / 10);
+        self.low_budget_mode || (self.data_cap_bytes > 0 && self.remaining() <= relative_threshold)
     }
 
     /// Fan-out K=1 in low-budget mode, otherwise K=2..3.
