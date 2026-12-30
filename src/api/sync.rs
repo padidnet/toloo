@@ -478,6 +478,9 @@ impl RoomChunkHeader {
     }
 }
 
+/// Server raw chunk stream returned by RelayEngine/broker APIs.
+pub type RawChunkStream = (RoomChunkHeader, Vec<Vec<u8>>);
+
 /// Binary raw chunk fragment header.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawChunkFrameHeader {

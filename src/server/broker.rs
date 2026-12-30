@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::api::ApiMessage;
-use crate::api::sync::{RoomChunkHeader, RoomChunkRequest};
+use crate::api::sync::{RawChunkStream, RoomChunkRequest};
 use crate::protocol::authority::AuthoritySet;
 use crate::server::api::{EnvelopeDisposition, RelayEngine, RelayEngineError};
 use crate::server::archive::TieredConfig;
@@ -96,7 +96,7 @@ enum StorageCommand {
     },
     RawChunk {
         request: RoomChunkRequest,
-        reply: SyncSender<Result<Option<(RoomChunkHeader, Vec<Vec<u8>>)>, BrokerError>>,
+        reply: SyncSender<Result<Option<RawChunkStream>, BrokerError>>,
     },
     Shutdown {
         reply: SyncSender<()>,
@@ -308,7 +308,7 @@ impl StorageBrokerHandle {
     pub fn raw_chunk(
         &self,
         request: RoomChunkRequest,
-    ) -> Result<Option<(RoomChunkHeader, Vec<Vec<u8>>)>, BrokerError> {
+    ) -> Result<Option<RawChunkStream>, BrokerError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.tx
             .send(StorageCommand::RawChunk {

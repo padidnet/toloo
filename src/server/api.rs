@@ -7,8 +7,8 @@ use std::path::Path;
 
 use crate::api::sync::{
     FetchByEidRequest, FetchSeqRangeRequest, MAX_RAW_CHUNK_FRAGMENT_BYTES, RawChunkFrameHeader,
-    RefillBatch, RefillBatchAck, RoomChunkHeader, RoomChunkRequest, RoomHistoryRecord,
-    RoomHistoryRequest, RoomHistoryStatus, SyncSliceRequest, SyncSliceStatus,
+    RawChunkStream, RefillBatch, RefillBatchAck, RoomChunkHeader, RoomChunkRequest,
+    RoomHistoryRecord, RoomHistoryRequest, RoomHistoryStatus, SyncSliceRequest, SyncSliceStatus,
     encode_raw_chunk_frame,
 };
 use crate::api::{
@@ -463,7 +463,7 @@ impl RelayEngine {
     pub fn raw_chunk_frames(
         &mut self,
         request: &RoomChunkRequest,
-    ) -> Result<Option<(RoomChunkHeader, Vec<Vec<u8>>)>, RelayEngineError> {
+    ) -> Result<Option<RawChunkStream>, RelayEngineError> {
         request.validate()?;
         let Some(chunk) = self
             .pool
