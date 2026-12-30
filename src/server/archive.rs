@@ -227,13 +227,6 @@ impl RoomHistoryCursor {
         }
     }
 
-    fn after_record(record: &ArchiveRecord) -> Self {
-        Self {
-            timestamp_ms: record.timestamp_ms,
-            eid: record.eid,
-        }
-    }
-
     fn is_older_than_cursor(&self, record: &ArchiveRecord) -> bool {
         (record.timestamp_ms, record.eid) < (self.timestamp_ms, self.eid)
     }

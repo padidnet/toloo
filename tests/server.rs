@@ -2925,7 +2925,7 @@ mod tiered_storage {
         let random_date = pool
             .room_slice(
                 &room,
-                Some(RoomHistoryCursor::through_timestamp(old_ts + 1_000)),
+                Some(RoomHistoryCursor::through_timestamp(old_ts + 2_000)),
                 10,
             )
             .unwrap();
