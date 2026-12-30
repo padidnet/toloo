@@ -417,7 +417,10 @@ impl RelayEngine {
             }
             Err(error) => return Ok(Some(rejected_result(&transfer, error.to_string()))),
         }
-        match self.registry.accept(&document) {
+        match self
+            .registry
+            .accept_with_identity(&document, &self.developer_identity)
+        {
             Ok(_) => {
                 let snapshot = self.registry.current().clone();
                 self.pool.set_registry(Some(snapshot.clone()));
