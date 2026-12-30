@@ -19,8 +19,10 @@ use gpui_kit::{
     TextAlign, TextStyleRefinement, WeakEntity, Window, div, list, px, relative, uniform_list,
 };
 
+use crate::client::badges::badge_symbol;
 use crate::client::store::ChatStore;
 use crate::client::theme;
+use crate::protocol::identity::IdentityKind;
 use crate::protocol::{BudgetStatus, ChatMode, measure_message_budget};
 
 const SIDEBAR_WIDTH: f32 = 312.0;
@@ -137,6 +139,17 @@ impl ChatView {
     /// adapters.
     pub fn store(&self) -> &ChatStore {
         &self.store
+    }
+
+    /// Switch mock viewer identity kind to exercise badge/Sponsored visibility.
+    pub fn set_identity_kind(
+        &mut self,
+        kind: crate::protocol::identity::IdentityKind,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.set_identity_kind(kind) {
+            cx.notify();
+        }
     }
 
     /// The composer input state, exposed for IME and focus tests.
@@ -762,6 +775,15 @@ fn render_room_row(this: &mut ChatView, ix: usize, weak: &WeakEntity<ChatView>) 
     let meta = room.row_meta.clone();
     let unread = room.unread;
     let avatar_tone = room.avatar_tone;
+    let sponsored = room.sponsored
+        && !matches!(
+            this.store.identity_kind(),
+            IdentityKind::Personal
+                | IdentityKind::Organization
+                | IdentityKind::Community
+                | IdentityKind::Government
+        )
+        && crate::protocol::directory::can_display_sponsored(this.store.identity_kind());
 
     let weak = weak.clone();
     let activate = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
@@ -829,6 +851,21 @@ fn render_room_row(this: &mut ChatView, ix: usize, weak: &WeakEntity<ChatView>) 
                                 })
                                 .child(title),
                         )
+                        .when(sponsored, |row| {
+                            row.child(
+                                div()
+                                    .id(("sponsored-badge", ix))
+                                    .test_support()
+                                    .flex_shrink_0()
+                                    .px(px(5.))
+                                    .rounded(px(5.))
+                                    .bg(theme::warm())
+                                    .text_color(theme::accent_ink())
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Ad / Sponsored"),
+                            )
+                        })
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -904,6 +941,8 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
     let sender_initial = message.sender_initial.clone();
     let text = message.text.clone();
     let time = message.time.clone();
+    let sender_kind = message.sender_kind;
+    let affiliate = message.affiliate;
 
     let selected = this.selected_messages.contains(&id);
     let selection_active = !this.selected_messages.is_empty();
@@ -953,6 +992,28 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
                         })
                         .child(author),
                 )
+                .when(sender_kind != IdentityKind::Standard, |row| {
+                    row.child(
+                        div()
+                            .id(("identity-badge", ix))
+                            .test_support()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::accent())
+                            .child(badge_symbol(sender_kind)),
+                    )
+                })
+                .when(affiliate, |row| {
+                    row.child(
+                        div()
+                            .id(("affiliate-badge", ix))
+                            .test_support()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(theme::warm())
+                            .child("↗"),
+                    )
+                })
                 .child(
                     div()
                         .text_xs()

@@ -705,3 +705,28 @@ fn non_mock_client_starts_with_an_empty_store(cx: &mut TestAppContext) {
         assert_eq!(view.read(cx).store().room_count(), 0);
     });
 }
+
+#[gpui_kit::test]
+fn sponsored_badge_renders_for_standard_and_hides_for_verified_identity(cx: &mut TestAppContext) {
+    let (handle, view) = mount(cx);
+    let sponsored_visible = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(("sponsored-badge", 1usize)).is_some()
+        })
+        .unwrap();
+    assert!(sponsored_visible);
+
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.set_identity_kind(toloo::protocol::identity::IdentityKind::Personal, cx);
+        });
+    });
+    let sponsored_hidden = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(("sponsored-badge", 1usize)).is_none()
+        })
+        .unwrap();
+    assert!(sponsored_hidden);
+}

@@ -8,6 +8,7 @@
 use gpui_kit::SharedString;
 
 use crate::client::bidi::{Direction, first_strong_direction};
+use crate::protocol::identity::IdentityKind;
 
 /// Number of languages in the mock corpus.
 pub const LANGUAGE_COUNT: usize = 30;
@@ -752,6 +753,8 @@ pub struct Message {
     pub own: bool,
     pub direction: Direction,
     pub single_emoji: bool,
+    pub sender_kind: IdentityKind,
+    pub affiliate: bool,
 }
 
 /// A room with precomputed sidebar summary fields.
@@ -774,6 +777,7 @@ pub struct Room {
     pub preview: SharedString,
     pub time: SharedString,
     pub unread: usize,
+    pub sponsored: bool,
 }
 
 /// Precompute the single-character avatar label for a sender name.
@@ -872,6 +876,20 @@ fn generate_room(room_id: usize, pack: &LanguagePack, variant: usize, kind: Room
         let direction = first_strong_direction(&text);
         let single_emoji = crate::client::bidi::is_single_emoji(&text);
 
+        let identity_kinds = [
+            IdentityKind::Standard,
+            IdentityKind::Personal,
+            IdentityKind::Organization,
+            IdentityKind::Community,
+            IdentityKind::Government,
+            IdentityKind::Unofficial,
+        ];
+        let sender_kind = if room_id == 0 {
+            identity_kinds[index % identity_kinds.len()]
+        } else {
+            IdentityKind::Standard
+        };
+        let affiliate = room_id == 0 && index == 1;
         messages.push(Message {
             id: room_id as u64 * 1000 + index as u64 + 1,
             author: SharedString::from(author),
@@ -881,6 +899,8 @@ fn generate_room(room_id: usize, pack: &LanguagePack, variant: usize, kind: Room
             own: false,
             direction,
             single_emoji,
+            sender_kind,
+            affiliate,
         });
     }
 
@@ -925,6 +945,7 @@ fn generate_room(room_id: usize, pack: &LanguagePack, variant: usize, kind: Room
         preview: last.text.clone(),
         time: last.time.clone(),
         unread,
+        sponsored: room_id == 1,
         messages,
     }
 }

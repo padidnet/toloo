@@ -8,6 +8,7 @@ use core::fmt;
 
 pub mod hello;
 pub mod message;
+pub mod sparks;
 pub mod transfer;
 
 pub use hello::{

@@ -2,6 +2,7 @@
 
 use core::fmt;
 
+use crate::protocol::directory::DirectoryListing;
 use crate::protocol::envelope::{
     Envelope, EnvelopeError, parse_event_envelope_any, parse_identity_envelope,
     parse_report_envelope, parse_statement_envelope,
@@ -9,7 +10,9 @@ use crate::protocol::envelope::{
 use crate::protocol::moderation::{ModerationAction, ModerationError};
 use crate::protocol::payload::{PayloadError, validate_event_payload, validate_statement_payload};
 use crate::protocol::registry::{RegistryError, VerifiedRegistry};
-use crate::protocol::types::{EnvelopeClass, TYPE_IDENTITY, TYPE_MODERATION_ACTION, TypeId};
+use crate::protocol::types::{
+    EnvelopeClass, TYPE_DIRECTORY_LISTING, TYPE_IDENTITY, TYPE_MODERATION_ACTION, TypeId,
+};
 
 /// Error from the registry-aware envelope validation pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +107,9 @@ pub fn parse_validated_envelope<'a>(
             envelope.validate_static()?;
             if type_id == TYPE_MODERATION_ACTION {
                 ModerationAction::parse(envelope.payload)?;
+            } else if type_id == TYPE_DIRECTORY_LISTING {
+                DirectoryListing::parse(envelope.payload)
+                    .map_err(|_| EnvelopeError::InvalidStatement)?;
             } else {
                 validate_statement_payload(type_id, envelope.payload)?;
             }

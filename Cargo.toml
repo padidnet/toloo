@@ -103,6 +103,11 @@ name = "moderation"
 path = "tests/moderation.rs"
 
 [[test]]
+name = "sparks"
+path = "tests/sparks.rs"
+required-features = ["client"]
+
+[[test]]
 name = "server"
 path = "tests/server.rs"
 required-features = ["server"]

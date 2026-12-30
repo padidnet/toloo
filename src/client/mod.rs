@@ -11,6 +11,7 @@ pub mod data;
 pub mod identity;
 pub mod paths;
 pub mod quarantine;
+pub mod sparks;
 pub mod store;
 pub mod theme;
 pub mod ui;

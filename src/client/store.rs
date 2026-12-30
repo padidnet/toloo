@@ -14,12 +14,15 @@ use redb::{Database, ReadableTable, TableDefinition};
 
 use crate::client::bidi::{first_strong_direction, is_single_emoji};
 use crate::client::data::{Message, Room, generate_corpus, initial_of};
+use crate::protocol::directory::can_display_sponsored;
+use crate::protocol::identity::IdentityKind;
 
 /// The complete client state for the mock milestone.
 pub struct ChatStore {
     rooms: Vec<Room>,
     active: usize,
     next_message_id: u64,
+    identity_kind: IdentityKind,
 }
 
 impl ChatStore {
@@ -29,6 +32,7 @@ impl ChatStore {
             rooms: Vec::new(),
             active: 0,
             next_message_id: 1,
+            identity_kind: IdentityKind::Standard,
         }
     }
 
@@ -47,6 +51,7 @@ impl ChatStore {
             rooms,
             active: 0,
             next_message_id,
+            identity_kind: IdentityKind::Standard,
         }
     }
 
@@ -78,6 +83,25 @@ impl ChatStore {
     /// Number of rooms in the store.
     pub fn room_count(&self) -> usize {
         self.rooms.len()
+    }
+
+    /// Current viewer identity kind used for Sponsored visibility rules.
+    pub fn identity_kind(&self) -> IdentityKind {
+        self.identity_kind
+    }
+
+    /// Switch viewer identity kind (mock/onboarding); returns whether changed.
+    pub fn set_identity_kind(&mut self, kind: IdentityKind) -> bool {
+        let changed = self.identity_kind != kind;
+        self.identity_kind = kind;
+        changed
+    }
+
+    /// Whether a room's Sponsored placement is visible to this viewer.
+    pub fn sponsored_visible(&self, room_index: usize) -> bool {
+        self.rooms
+            .get(room_index)
+            .is_some_and(|room| room.sponsored && can_display_sponsored(self.identity_kind))
     }
 
     /// Switch to `index` and clear its unread counter.
@@ -113,6 +137,7 @@ impl ChatStore {
         self.next_message_id += 1;
 
         let active = self.active;
+        let identity_kind = self.identity_kind;
         let room = &mut self.rooms[active];
         let direction = first_strong_direction(&normalized);
         let text = SharedString::from(normalized);
@@ -127,6 +152,8 @@ impl ChatStore {
             own: true,
             direction,
             single_emoji: is_single_emoji(&text),
+            sender_kind: identity_kind,
+            affiliate: false,
         };
 
         room.preview = text;
@@ -177,6 +204,7 @@ const ROOM_MESSAGE_TABLE: TableDefinition<[u8; 40], &[u8]> = TableDefinition::ne
 const SYNC_CURSOR_TABLE: TableDefinition<&[u8; 32], u64> = TableDefinition::new("sync_cursors");
 const QUARANTINE_TABLE: TableDefinition<&[u8; 32], &[u8]> =
     TableDefinition::new("quarantine_records");
+const SPARKS_WALLET_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("sparks_wallet");
 
 /// One persisted quarantine row: `(envelope_id, received_at_ms, raw_bytes)`.
 pub type QuarantineRow = ([u8; 32], u64, Vec<u8>);
@@ -210,6 +238,7 @@ impl LocalStore {
             write.open_table(ROOM_MESSAGE_TABLE)?;
             write.open_table(SYNC_CURSOR_TABLE)?;
             write.open_table(QUARANTINE_TABLE)?;
+            write.open_table(SPARKS_WALLET_TABLE)?;
         }
         write.commit()?;
         Ok(())
@@ -396,6 +425,24 @@ impl LocalStore {
         }
         write.commit()?;
         Ok(removed)
+    }
+
+    /// Persist the cached Sparks wallet snapshot locally (never polled).
+    pub fn put_sparks_wallet(&self, bytes: &[u8]) -> Result<(), redb::Error> {
+        let write = self.db.begin_write()?;
+        {
+            let mut table = write.open_table(SPARKS_WALLET_TABLE)?;
+            table.insert("wallet", bytes)?;
+        }
+        write.commit()?;
+        Ok(())
+    }
+
+    /// Load the cached Sparks wallet snapshot, if any.
+    pub fn get_sparks_wallet(&self) -> Result<Option<Vec<u8>>, redb::Error> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(SPARKS_WALLET_TABLE)?;
+        Ok(table.get("wallet")?.map(|value| value.value().to_vec()))
     }
 
     /// List all persisted quarantine records. Malformed local rows are skipped.

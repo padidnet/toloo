@@ -375,3 +375,92 @@ fn moderator_and_directory_curator_authorities_verify_envelopes() {
     assert!(verify_policy_update(policy, &tampered, &DIRECTORY_CURATOR).is_err());
     assert!(verify_policy_update(b"{\"version\":2}", &signature, &DIRECTORY_CURATOR).is_err());
 }
+
+#[test]
+fn authority_sets_are_role_scoped_and_directory_curator_issues_sponsored() {
+    use toloo::protocol::authority::{AuthorityError, AuthorityRole, AuthoritySet};
+    use toloo::protocol::directory::{
+        DirectoryListing, ListingKind, can_display_sponsored, verify_directory_listing,
+    };
+    use toloo::protocol::envelope::build_statement_envelope;
+    use toloo::protocol::identity::IdentityKind;
+    use toloo::protocol::types::TYPE_DIRECTORY_LISTING;
+
+    let mut authorities = AuthoritySet::with_builtin_hq();
+    assert_eq!(authorities.keys_for(AuthorityRole::Moderator).count(), 1);
+    assert_eq!(
+        authorities.remove(
+            AuthorityRole::Moderator,
+            &AuthorityRole::Moderator.builtin_key()
+        ),
+        Err(AuthorityError::BuiltinCannotBeRemoved)
+    );
+    let custom = key(29).verifying_key().to_bytes();
+    let custom_hex = toloo::api::encode_hex(&custom);
+    let warning = authorities
+        .add_custom(AuthorityRole::DirectoryCurator, custom, &custom_hex)
+        .unwrap();
+    assert!(warning.contains("DirectoryCurator"));
+    assert!(authorities.is_trusted(AuthorityRole::DirectoryCurator, &custom));
+    assert!(!authorities.is_trusted(AuthorityRole::Moderator, &custom));
+    assert_eq!(
+        authorities.add_custom(AuthorityRole::DirectoryCurator, custom, &custom_hex),
+        Err(AuthorityError::Duplicate)
+    );
+    assert!(
+        authorities
+            .add_custom(
+                AuthorityRole::Moderator,
+                key(30).verifying_key().to_bytes(),
+                &toloo_hex(key(30).verifying_key().to_bytes())
+            )
+            .is_ok()
+    );
+
+    let listing = DirectoryListing {
+        listing_kind: ListingKind::Sponsored,
+        target: [0x77; 32],
+        title: "Sponsored Room".to_owned(),
+        asset_hash: [0; 32],
+    };
+    let payload = listing.encode().unwrap();
+    assert_eq!(DirectoryListing::parse(&payload).unwrap(), listing);
+    let envelope = build_statement_envelope(
+        TYPE_DIRECTORY_LISTING,
+        1,
+        1_800_000_000_000,
+        &payload,
+        &key(17),
+    )
+    .unwrap();
+    let statement = parse_statement_envelope(&envelope).unwrap();
+    assert_eq!(
+        verify_directory_listing(&statement, &authorities).unwrap(),
+        listing
+    );
+    let wrong_signer = build_statement_envelope(
+        TYPE_DIRECTORY_LISTING,
+        1,
+        1_800_000_000_000,
+        &payload,
+        &key(16),
+    )
+    .unwrap();
+    assert!(
+        verify_directory_listing(
+            &parse_statement_envelope(&wrong_signer).unwrap(),
+            &authorities
+        )
+        .is_err()
+    );
+    assert!(can_display_sponsored(IdentityKind::Standard));
+    assert!(can_display_sponsored(IdentityKind::Unofficial));
+    assert!(!can_display_sponsored(IdentityKind::Personal));
+    assert!(!can_display_sponsored(IdentityKind::Organization));
+    assert!(!can_display_sponsored(IdentityKind::Community));
+    assert!(!can_display_sponsored(IdentityKind::Government));
+}
+
+fn toloo_hex(bytes: [u8; 32]) -> String {
+    toloo::api::encode_hex(&bytes)
+}

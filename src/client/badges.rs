@@ -54,3 +54,27 @@ pub const fn badge_color(kind: IdentityKind) -> Option<u32> {
         IdentityKind::Unofficial => Some(UNOFFICIAL_BADGE_COLOR),
     }
 }
+
+/// Compact glyph used in text-only/GPUI badge slots.
+pub const fn badge_symbol(kind: IdentityKind) -> &'static str {
+    match kind {
+        IdentityKind::Standard => "",
+        IdentityKind::Personal => "✓",
+        IdentityKind::Organization => "◆",
+        IdentityKind::Community => "⬢",
+        IdentityKind::Government => "▣",
+        IdentityKind::Unofficial => "?",
+    }
+}
+
+/// Accessible badge label.
+pub const fn badge_label(kind: IdentityKind) -> &'static str {
+    match kind {
+        IdentityKind::Standard => "Standard",
+        IdentityKind::Personal => "Personal",
+        IdentityKind::Organization => "Organization",
+        IdentityKind::Community => "Community",
+        IdentityKind::Government => "Government",
+        IdentityKind::Unofficial => "Unofficial",
+    }
+}

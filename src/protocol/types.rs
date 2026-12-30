@@ -85,6 +85,8 @@ pub const TYPE_RELAY_ANNOUNCE: u16 = 0x0401;
 pub const TYPE_ASSET_MARKET: u16 = 0x0402;
 /// Directory: app market pointer.
 pub const TYPE_APP_MARKET: u16 = 0x0403;
+/// Directory: DirectoryCurator-signed listing/Sponsored placement.
+pub const TYPE_DIRECTORY_LISTING: u16 = 0x0404;
 
 /// Report: software bug report.
 pub const TYPE_REPORT_BUG: u16 = 0x0501;
@@ -172,6 +174,7 @@ pub enum TypeId {
     RelayAnnounce,
     AssetMarket,
     AppMarket,
+    DirectoryListing,
     ReportBug,
     ReportTelemetry,
     ReportAbuse,
@@ -211,6 +214,7 @@ impl TypeId {
             TYPE_RELAY_ANNOUNCE => Some(Self::RelayAnnounce),
             TYPE_ASSET_MARKET => Some(Self::AssetMarket),
             TYPE_APP_MARKET => Some(Self::AppMarket),
+            TYPE_DIRECTORY_LISTING => Some(Self::DirectoryListing),
             TYPE_REPORT_BUG => Some(Self::ReportBug),
             TYPE_REPORT_TELEMETRY => Some(Self::ReportTelemetry),
             TYPE_REPORT_ABUSE => Some(Self::ReportAbuse),
@@ -251,6 +255,7 @@ impl TypeId {
             Self::RelayAnnounce => TYPE_RELAY_ANNOUNCE,
             Self::AssetMarket => TYPE_ASSET_MARKET,
             Self::AppMarket => TYPE_APP_MARKET,
+            Self::DirectoryListing => TYPE_DIRECTORY_LISTING,
             Self::ReportBug => TYPE_REPORT_BUG,
             Self::ReportTelemetry => TYPE_REPORT_TELEMETRY,
             Self::ReportAbuse => TYPE_REPORT_ABUSE,
@@ -284,7 +289,9 @@ impl TypeId {
             | Self::RoomAnnounce
             | Self::RoomFork
             | Self::RoomStateCheckpoint => EnvelopeClass::Room,
-            Self::RelayAnnounce | Self::AssetMarket | Self::AppMarket => EnvelopeClass::Directory,
+            Self::RelayAnnounce | Self::AssetMarket | Self::AppMarket | Self::DirectoryListing => {
+                EnvelopeClass::Directory
+            }
             Self::ReportBug
             | Self::ReportTelemetry
             | Self::ReportAbuse
