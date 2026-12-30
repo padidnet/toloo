@@ -1,15 +1,14 @@
-//! Toloo data protocol layer.
+//! Toloo Protocol 1.0 data layer.
 //!
 //! This module owns envelopes, the global type registry, IDs, signatures,
-//! encryption, and payload primitives. It is always compiled (including in
-//! server-only builds), has no OS or GUI dependencies, and does not depend on
-//! the transport or relay API layers.
+//! encryption, and payload primitives. It has no OS/GUI dependencies and does
+//! not depend on the transport, API, or update layers.
 
 pub mod asset;
 pub mod budget;
 pub mod envelope;
-pub mod events;
 pub mod private;
+pub mod types;
 
 pub use asset::{
     AssetError, AssetSource, EntityKind, MAX_ASSET_MIRRORS, MAX_TABLE_COLS, MAX_TABLE_ROWS,
@@ -20,24 +19,17 @@ pub use budget::{
     PUBLIC_MAX_PLAINTEXT_BYTES, measure_message_budget,
 };
 pub use envelope::{
-    EID_HEADER_END, EID_LEN, Envelope, EnvelopeError, EnvelopeHeader, FLAG_BURN_AFTER_READ,
-    FLAG_EPHEMERAL_NO_STORE, FLAG_HAS_REPLY, FLAG_IS_BOT_SENDER, FLAG_RESERVED_MASK,
-    FLAG_SPONSORED, HEADER_BYTES, HEADER_LEN, MAX_ENVELOPE_BYTES, MAX_FUTURE_SKEW_MS,
-    MAX_PAYLOAD_BYTES, MAX_TIMESTAMP_SKEW_MS, PROTOCOL_VERSION, RESERVED_LEN, RESERVED_OFFSET,
-    build_depth1_envelope, compute_eid, depth1_digest, depth2_digest, depth3_digest, mine_pow,
-    parse_envelope, pow_leading_zero_bits, sign_depth1, sign_depth2, sign_depth3,
+    EID_LEN, ENVELOPE_SHELL_BYTES, EVENT_HEADER_BYTES, EVENT_MAX_PAYLOAD_BYTES, Envelope,
+    EnvelopeError, EventEnvelope, EventHeader, FLAG_BURN_AFTER_READ, FLAG_EPHEMERAL_NO_STORE,
+    FLAG_HAS_REPLY, FLAG_IS_BOT_SENDER, FLAG_RESERVED_MASK, FLAG_SPONSORED,
+    INNER_FLAG_BURN_AFTER_READ, MAX_ENVELOPE_BYTES, MAX_FUTURE_SKEW_MS, MAX_PAYLOAD_BYTES,
+    MAX_REPORT_ENVELOPE_BYTES, MAX_TIMESTAMP_SKEW_MS, PROTOCOL_VERSION, REPORT_FLAG_ANONYMOUS,
+    REPORT_FLAG_SIGNED, REPORT_PREFIX_BYTES, STATEMENT_MAX_PAYLOAD_BYTES, STATEMENT_PREFIX_BYTES,
+    StatementEnvelope, StatementHeader, build_depth1_envelope, build_statement_envelope,
+    compute_eid, depth1_digest, depth2_digest, depth3_digest, mine_pow, open_report_body,
+    parse_envelope, parse_event_envelope, parse_report_envelope, parse_statement_envelope,
+    pow_leading_zero_bits, seal_report_body, sign_depth1, sign_depth2, sign_depth3,
     verify_depth1_batch,
-};
-pub use events::{
-    AccessMode, EVENT_TYPE_APP_MARKET, EVENT_TYPE_ASSET_MARKET, EVENT_TYPE_CALL_SIGNAL,
-    EVENT_TYPE_CONTACT_CARD, EVENT_TYPE_CURATOR_LIST, EVENT_TYPE_CUSTOM_END,
-    EVENT_TYPE_CUSTOM_START, EVENT_TYPE_LOCATION, EVENT_TYPE_MESSAGE, EVENT_TYPE_POLL,
-    EVENT_TYPE_POLL_VOTE, EVENT_TYPE_PRIVATE, EVENT_TYPE_REACTION, EVENT_TYPE_RELAY_ANNOUNCE,
-    EVENT_TYPE_ROOM_MEMBER, EVENT_TYPE_ROOM_META, EVENT_TYPE_ROOM_PIN, EVENT_TYPE_ROOM_ROTATE,
-    EVENT_TYPE_ROOM_RULES, EVENT_TYPE_STICKER, EVENT_TYPE_TOMBSTONE, EVENT_TYPE_TRUST_FLAG,
-    EVENT_TYPE_TRUST_VOUCH, EVENT_TYPE_USER_META, EventType, FlagError, MAX_MEDIA_GROUP_ITEMS,
-    MEDIA_KIND_AUDIO, MEDIA_KIND_DOCUMENT, MEDIA_KIND_PHOTO, MEDIA_KIND_VIDEO,
-    MESSAGE_FRAMING_BYTES, MemberRole, RETENTION_LRU_MINS, UNCOMMITTED_TTL_MS,
 };
 pub use private::{
     DM_TAG_EPOCH_MS, DecryptedPrivate, MAX_PRIVATE_INNER_BYTES, MAX_PRIVATE_PLAINTEXT_BYTES,
@@ -45,6 +37,17 @@ pub use private::{
     PRIVATE_SALT_LEN, PRIVATE_TAG_LEN, PrivateError, PrivateInnerHeader, day_epoch,
     decrypt_private, derive_pair_key, derive_private_key, encrypt_private, public_key_for,
     recipient_hint, recover_recipient_pub, rotating_dm_tag,
+};
+pub use types::{
+    AccessMode, EnvelopeClass, FlagError, MAX_MEDIA_GROUP_ITEMS, MEDIA_KIND_AUDIO,
+    MEDIA_KIND_DOCUMENT, MEDIA_KIND_PHOTO, MEDIA_KIND_VIDEO, MESSAGE_FRAMING_BYTES, MemberRole,
+    RETENTION_LRU_MINS, TYPE_APP_MARKET, TYPE_ASSET_MARKET, TYPE_CALL_SIGNAL, TYPE_CONTACT_CARD,
+    TYPE_CURATOR_LIST, TYPE_LOCATION, TYPE_MESSAGE, TYPE_POLL, TYPE_POLL_VOTE, TYPE_PRIVATE,
+    TYPE_REACTION, TYPE_RELAY_ANNOUNCE, TYPE_REPORT_ABUSE, TYPE_REPORT_BUG, TYPE_REPORT_FAULT,
+    TYPE_REPORT_MANUAL, TYPE_REPORT_TELEMETRY, TYPE_ROOM_ANNOUNCE, TYPE_ROOM_FORK,
+    TYPE_ROOM_MEMBER, TYPE_ROOM_META, TYPE_ROOM_PIN, TYPE_ROOM_ROTATE, TYPE_ROOM_RULES,
+    TYPE_ROOM_STATE_CHECKPOINT, TYPE_STICKER, TYPE_TOMBSTONE, TYPE_TRUST_FLAG, TYPE_TRUST_VOUCH,
+    TYPE_USER_META, TYPE_USER_STATUS, TypeId, UNCOMMITTED_TTL_MS,
 };
 
 /// Pre-shared 4 KiB static zstd dictionary compiled into the protocol crate.

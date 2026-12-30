@@ -2,10 +2,9 @@ mod pool {
     use std::path::PathBuf;
 
     use ed25519_dalek::SigningKey;
-    use toloo::protocol::envelope::{EnvelopeHeader, build_depth1_envelope, parse_envelope};
-    use toloo::protocol::events::EVENT_TYPE_MESSAGE;
+    use toloo::protocol::envelope::{EventHeader, build_depth1_envelope, parse_envelope};
+    use toloo::protocol::types::TYPE_MESSAGE;
     use toloo::server::pool::*;
-    use zerocopy::byteorder::little_endian::{U16, U64};
 
     fn temp_path(suffix: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -20,9 +19,9 @@ mod pool {
     }
 
     fn make_envelope(key: &SigningKey, text: &[u8]) -> Vec<u8> {
-        let mut header = EnvelopeHeader {
-            event_type: U16::new(EVENT_TYPE_MESSAGE),
-            timestamp_ms: U64::new(1_800_000_000_000),
+        let mut header = EventHeader {
+            event_type: TYPE_MESSAGE,
+            timestamp_ms: 1_800_000_000_000,
             room_or_tag: [0x55; 32],
             ..Default::default()
         };
@@ -35,7 +34,7 @@ mod pool {
         let key = SigningKey::from_bytes(&[7u8; 32]);
         let first = make_envelope(&key, b"first");
         let second = make_envelope(&key, b"second");
-        let eid_first = parse_envelope(&first).unwrap().eid();
+        let eid_first = parse_envelope(&first).unwrap().id();
 
         let (offset_first, offset_second) = {
             let mut pool = StoragePool::open_with_capacity(&path, 64 * 1024).unwrap();
@@ -56,9 +55,9 @@ mod pool {
             pool.upgrade_lifecycle(first_offset, 42, &sig2, &sig3)
                 .unwrap();
             let stored = pool.envelope_at(first_offset).unwrap();
-            assert_eq!(&stored[0xa0..0xa8], &42u64.to_le_bytes());
-            assert_eq!(&stored[0xa8..0xe8], &sig2);
-            assert_eq!(&stored[0xe8..0x128], &sig3);
+            assert_eq!(&stored[0x96..0x9e], &42u64.to_le_bytes());
+            assert_eq!(&stored[0x9e..0xde], &sig2);
+            assert_eq!(&stored[0xde..0x11e], &sig3);
             sig2[0] = 0;
             sig3[0] = 0;
             pool.flush().unwrap();
@@ -70,9 +69,9 @@ mod pool {
         assert_eq!(pool.stats().envelope_count, 2);
         assert_eq!(pool.envelope_at(offset_first).unwrap(), {
             let mut expected = first.clone();
-            expected[0xa0..0xa8].copy_from_slice(&42u64.to_le_bytes());
-            expected[0xa8..0xe8].copy_from_slice(&[0x22; 64]);
-            expected[0xe8..0x128].copy_from_slice(&[0x33; 64]);
+            expected[0x96..0x9e].copy_from_slice(&42u64.to_le_bytes());
+            expected[0x9e..0xde].copy_from_slice(&[0x22; 64]);
+            expected[0xde..0x11e].copy_from_slice(&[0x33; 64]);
             expected
         });
         assert_eq!(pool.envelope_at(offset_second).unwrap(), second.as_slice());
@@ -87,7 +86,7 @@ mod pool {
         let path = temp_path("rebuild");
         let key = SigningKey::from_bytes(&[9u8; 32]);
         let envelope = make_envelope(&key, b"persisted");
-        let eid = parse_envelope(&envelope).unwrap().eid();
+        let eid = parse_envelope(&envelope).unwrap().id();
         let offset = {
             let mut pool = StoragePool::open_with_capacity(&path, 32 * 1024).unwrap();
             pool.set_checkpoint_every(100);
@@ -111,7 +110,7 @@ mod pool {
         let key = SigningKey::from_bytes(&[11u8; 32]);
         let envelope = make_envelope(&key, &[b'x'; 3800]);
         assert!(pool.append_envelope(&envelope).is_ok());
-        let mut other_header = EnvelopeHeader::default();
+        let mut other_header = EventHeader::default();
         let other = build_depth1_envelope(&mut other_header, b"x", &key, 0).unwrap();
         assert!(matches!(pool.append_envelope(&other), Err(PoolError::Full)));
         drop(pool);

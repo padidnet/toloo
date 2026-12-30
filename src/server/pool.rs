@@ -1,8 +1,9 @@
-//! Zero-copy flat-log storage pool with a Struct-of-Arrays open-addressed index.
+//! Record-framed flat-log storage pool with a Struct-of-Arrays index.
 //!
 //! `pool.dat` is pre-allocated with `fallocate` and mapped with `memmap2`.
-//! Envelopes are appended contiguously as `[296-byte header][payload]`; Depth 2
-//! and Depth 3 signatures are upgraded in-place through the mutable mapping.
+//! Sequential storage uses the same 4-byte record framing as `.toloo` files:
+//! `[record_len: u32 LE][envelope bytes]`. EVENT lifecycle signatures are
+//! upgraded in-place through the mutable mapping.
 
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -12,19 +13,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{Ordering, fence};
 
 use memmap2::{MmapMut, MmapOptions};
-use zerocopy::FromBytes;
 
 use crate::protocol::envelope::{
-    EnvelopeHeader, HEADER_LEN, MAX_ENVELOPE_BYTES, compute_eid, parse_envelope,
+    EVENT_HEADER_BYTES, Envelope, MAX_ENVELOPE_BYTES, MAX_REPORT_ENVELOPE_BYTES, parse_envelope,
 };
 
 const DEFAULT_CAPACITY: u64 = 64 * 1024 * 1024;
 const DEFAULT_CHECKPOINT_EVERY: u64 = 1024;
-const SNAPSHOT_MAGIC: &[u8; 8] = b"TLOOIDX1";
+const SNAPSHOT_MAGIC: &[u8; 8] = b"TLOOIDX2";
 const EMPTY_OFFSET: u64 = u64::MAX;
-const OFFSET_COMMIT_TS: usize = 0xa0;
-const OFFSET_SIG_DEPTH2: usize = 0xa8;
-const OFFSET_SIG_DEPTH3: usize = 0xe8;
+const RECORD_HEADER_LEN: usize = 4;
+const EVENT_OFFSET_COMMIT_TS: usize = 0x96;
+const EVENT_OFFSET_SIG_DEPTH2: usize = 0x9E;
+const EVENT_OFFSET_SIG_DEPTH3: usize = 0xDE;
 
 #[derive(Debug)]
 pub enum PoolError {
@@ -56,10 +57,6 @@ impl From<std::io::Error> for PoolError {
 }
 
 /// Flat Struct-of-Arrays open-addressed hash table.
-///
-/// `eids` stores a 64-bit content fingerprint and `offsets` stores the byte
-/// offset in `pool.dat`. Both arrays are `Box<[u64]>`; at a 0.4 load factor a
-/// million messages occupy roughly 40 MB including probe headroom.
 struct FlatIndex {
     eids: Box<[u64]>,
     offsets: Box<[u64]>,
@@ -201,10 +198,10 @@ impl StoragePool {
             .truncate(false)
             .open(path)?;
         let existing_len = file.metadata()?.len();
-        let capacity = capacity.max(existing_len).max(MAX_ENVELOPE_BYTES as u64);
+        let capacity = capacity
+            .max(existing_len)
+            .max((MAX_ENVELOPE_BYTES + RECORD_HEADER_LEN) as u64);
 
-        // Pre-allocate with fallocate so append never hits sparse allocation
-        // latency; fall back to set_len on filesystems without fallocate.
         let fd = file.as_raw_fd();
         let ret = unsafe { libc::fallocate(fd, 0, 0, capacity as libc::off_t) };
         if ret != 0 {
@@ -242,30 +239,33 @@ impl StoragePool {
         }
     }
 
-    /// Append an envelope unless its content-addressed eid already exists.
+    /// Append an envelope record unless its content-addressed ID already exists.
     pub fn append_envelope(&mut self, bytes: &[u8]) -> Result<u64, PoolError> {
-        if bytes.len() > MAX_ENVELOPE_BYTES {
+        if bytes.is_empty() || bytes.len() > MAX_REPORT_ENVELOPE_BYTES {
             return Err(PoolError::InvalidEnvelope);
         }
         let envelope = parse_envelope(bytes).map_err(|_| PoolError::InvalidEnvelope)?;
         envelope
             .validate_static()
             .map_err(|_| PoolError::InvalidEnvelope)?;
-        let eid = envelope.eid();
-        let fingerprint = FlatIndex::fingerprint(&eid);
+        let id = envelope.id();
+        let fingerprint = FlatIndex::fingerprint(&id);
         if let Some(offset) = self.index.find(fingerprint) {
             return Ok(offset);
         }
         let offset = self.data_end;
-        let end = offset
+        let record_len = (RECORD_HEADER_LEN as u64)
             .checked_add(bytes.len() as u64)
             .ok_or(PoolError::Full)?;
+        let end = offset.checked_add(record_len).ok_or(PoolError::Full)?;
         if end > self.capacity {
             return Err(PoolError::Full);
         }
 
         let start = offset as usize;
-        self.mmap[start..start + bytes.len()].copy_from_slice(bytes);
+        self.mmap[start..start + RECORD_HEADER_LEN]
+            .copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        self.mmap[start + RECORD_HEADER_LEN..end as usize].copy_from_slice(bytes);
         fence(Ordering::Release);
         self.data_end = end;
         self.index.insert(fingerprint, offset);
@@ -276,33 +276,39 @@ impl StoragePool {
         Ok(offset)
     }
 
-    /// Return the stored envelope bytes by offset.
+    /// Return the stored envelope bytes for a record offset.
     pub fn envelope_at(&self, offset: u64) -> Result<&[u8], PoolError> {
-        if offset + HEADER_LEN as u64 > self.data_end {
+        if offset
+            .checked_add(RECORD_HEADER_LEN as u64)
+            .is_none_or(|end| end > self.data_end)
+        {
             return Err(PoolError::OffsetOutOfBounds);
         }
         let start = offset as usize;
-        let header = EnvelopeHeader::ref_from_bytes(&self.mmap[start..start + HEADER_LEN])
-            .map_err(|_| PoolError::InvalidEnvelope)?;
-        let end = start
-            .checked_add(HEADER_LEN + header.payload_len())
+        let len = u32::from_le_bytes(
+            self.mmap[start..start + RECORD_HEADER_LEN]
+                .try_into()
+                .map_err(|_| PoolError::OffsetOutOfBounds)?,
+        ) as u64;
+        if len == 0 || len > MAX_REPORT_ENVELOPE_BYTES as u64 {
+            return Err(PoolError::InvalidEnvelope);
+        }
+        let data_start = offset + RECORD_HEADER_LEN as u64;
+        let end = data_start
+            .checked_add(len)
             .ok_or(PoolError::OffsetOutOfBounds)?;
-        if end as u64 > self.data_end {
+        if end > self.data_end {
             return Err(PoolError::OffsetOutOfBounds);
         }
-        Ok(&self.mmap[start..end])
+        Ok(&self.mmap[data_start as usize..end as usize])
     }
 
-    /// Find a stored envelope offset by its 32-byte eid.
-    pub fn lookup_eid(&self, eid: &[u8; 32]) -> Option<u64> {
-        self.index.find(FlatIndex::fingerprint(eid))
+    /// Find a stored envelope record offset by its 32-byte ID.
+    pub fn lookup_eid(&self, id: &[u8; 32]) -> Option<u64> {
+        self.index.find(FlatIndex::fingerprint(id))
     }
 
-    /// Upgrade the lifecycle block in-place through the memory mapping.
-    ///
-    /// Writes `commit_ts_ms`, `sig_depth2`, and `sig_depth3` followed by an
-    /// `Ordering::Release` fence so concurrent readers observe the complete
-    /// upgrade once they acquire the mapping.
+    /// Upgrade EVENT lifecycle fields in-place through the mapping.
     pub fn upgrade_lifecycle(
         &mut self,
         offset: u64,
@@ -310,15 +316,20 @@ impl StoragePool {
         sig_depth2: &[u8; 64],
         sig_depth3: &[u8; 64],
     ) -> Result<(), PoolError> {
-        if offset + HEADER_LEN as u64 > self.data_end {
-            return Err(PoolError::OffsetOutOfBounds);
+        let envelope = self.envelope_at(offset)?;
+        if !matches!(
+            parse_envelope(envelope).map_err(|_| PoolError::InvalidEnvelope)?,
+            Envelope::Event(_)
+        ) || envelope.len() < EVENT_HEADER_BYTES
+        {
+            return Err(PoolError::InvalidEnvelope);
         }
-        let base = offset as usize;
-        self.mmap[base + OFFSET_COMMIT_TS..base + OFFSET_COMMIT_TS + 8]
+        let base = offset as usize + RECORD_HEADER_LEN;
+        self.mmap[base + EVENT_OFFSET_COMMIT_TS..base + EVENT_OFFSET_COMMIT_TS + 8]
             .copy_from_slice(&commit_ts_ms.to_le_bytes());
-        self.mmap[base + OFFSET_SIG_DEPTH2..base + OFFSET_SIG_DEPTH2 + 64]
+        self.mmap[base + EVENT_OFFSET_SIG_DEPTH2..base + EVENT_OFFSET_SIG_DEPTH2 + 64]
             .copy_from_slice(sig_depth2);
-        self.mmap[base + OFFSET_SIG_DEPTH3..base + OFFSET_SIG_DEPTH3 + 64]
+        self.mmap[base + EVENT_OFFSET_SIG_DEPTH3..base + EVENT_OFFSET_SIG_DEPTH3 + 64]
             .copy_from_slice(sig_depth3);
         fence(Ordering::Release);
         Ok(())
@@ -387,25 +398,35 @@ impl StoragePool {
     fn rebuild_index_from_pool(&mut self) -> Result<(), PoolError> {
         let mut offset = 0u64;
         let mut index = FlatIndex::with_capacity_power_of_two(16);
-        while offset + HEADER_LEN as u64 <= self.capacity {
+        while offset
+            .checked_add(RECORD_HEADER_LEN as u64)
+            .is_some_and(|end| end <= self.capacity)
+        {
             let start = offset as usize;
-            let Ok(header) = EnvelopeHeader::ref_from_bytes(&self.mmap[start..start + HEADER_LEN])
-            else {
-                break;
-            };
-            let payload_len = header.payload_len();
-            if header.version != crate::protocol::PROTOCOL_VERSION
-                || payload_len > crate::protocol::MAX_PAYLOAD_BYTES
-            {
+            let len = u32::from_le_bytes(
+                self.mmap[start..start + RECORD_HEADER_LEN]
+                    .try_into()
+                    .map_err(|_| PoolError::InvalidEnvelope)?,
+            ) as u64;
+            if len == 0 || len > MAX_REPORT_ENVELOPE_BYTES as u64 {
                 break;
             }
-            let end = offset + (HEADER_LEN + payload_len) as u64;
+            let data_start = offset + RECORD_HEADER_LEN as u64;
+            let end = data_start
+                .checked_add(len)
+                .ok_or(PoolError::InvalidEnvelope)?;
             if end > self.capacity {
                 break;
             }
-            let envelope = &self.mmap[start..end as usize];
-            let eid = compute_eid(&envelope[..HEADER_LEN], &envelope[HEADER_LEN..]);
-            index.insert(FlatIndex::fingerprint(&eid), offset);
+            let bytes = &self.mmap[data_start as usize..end as usize];
+            let Ok(envelope) = parse_envelope(bytes) else {
+                break;
+            };
+            if envelope.validate_static().is_err() {
+                break;
+            }
+            let id = envelope.id();
+            index.insert(FlatIndex::fingerprint(&id), offset);
             offset = end;
         }
         self.data_end = offset;

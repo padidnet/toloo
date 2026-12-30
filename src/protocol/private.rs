@@ -10,8 +10,8 @@ use core::fmt;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 
-use crate::protocol::envelope::{FLAG_BURN_AFTER_READ, MAX_PAYLOAD_BYTES};
-use crate::protocol::events::{EventType, FlagError, validate_flags};
+use crate::protocol::envelope::{INNER_FLAG_BURN_AFTER_READ, MAX_PAYLOAD_BYTES};
+use crate::protocol::types::{FlagError, TypeId, validate_flags};
 
 /// Random per-message salt length.
 pub const PRIVATE_SALT_LEN: usize = 32;
@@ -69,15 +69,20 @@ impl PrivateInnerHeader {
 
     /// Validate inner event type, flags, and burn-after-read duration rules.
     pub fn validate(&self) -> Result<(), PrivateError> {
-        let Some(event) = EventType::from_u16(self.inner_event_type) else {
+        let Some(ty) = TypeId::from_u16(self.inner_event_type) else {
             return Err(PrivateError::InvalidInnerEvent);
         };
-        if event.is_private() {
+        if ty.is_private() || ty.class() != crate::protocol::types::EnvelopeClass::Event {
             return Err(PrivateError::InvalidInnerEvent);
         }
-        validate_flags(self.inner_event_type, self.inner_flags, false, true)
-            .map_err(PrivateError::InvalidInnerFlags)?;
-        if self.inner_flags & FLAG_BURN_AFTER_READ != 0 {
+        validate_flags(
+            self.inner_event_type,
+            u16::from(self.inner_flags),
+            false,
+            true,
+        )
+        .map_err(PrivateError::InvalidInnerFlags)?;
+        if self.inner_flags & INNER_FLAG_BURN_AFTER_READ != 0 {
             if self.burn_after_sec == 0 {
                 return Err(PrivateError::InvalidBurnAfterRead);
             }
@@ -153,7 +158,7 @@ pub fn public_key_for(private_key: &[u8; 32]) -> [u8; 32] {
 
 /// Derive the symmetric Private key from the pair key and per-message salt.
 pub fn derive_private_key(pair_key: &[u8; 32], salt: &[u8; 32]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new_derive_key("toloo-v3-dm");
+    let mut hasher = blake3::Hasher::new_derive_key("toloo-v1-dm");
     hasher.update(pair_key);
     hasher.update(salt);
     *hasher.finalize().as_bytes()
@@ -161,7 +166,7 @@ pub fn derive_private_key(pair_key: &[u8; 32], salt: &[u8; 32]) -> [u8; 32] {
 
 fn hint_mask(sender_private_key: &[u8; 32], salt: &[u8; 32]) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"toloo-v3-hint");
+    hasher.update(b"toloo-v1-hint");
     hasher.update(sender_private_key);
     hasher.update(salt);
     *hasher.finalize().as_bytes()

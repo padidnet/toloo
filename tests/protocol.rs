@@ -1,117 +1,97 @@
 mod envelope {
     use ed25519_dalek::SigningKey;
     use toloo::protocol::envelope::*;
-    use toloo::protocol::events::FlagError;
-    use toloo::protocol::events::{
-        EVENT_TYPE_CALL_SIGNAL, EVENT_TYPE_MESSAGE, EVENT_TYPE_PRIVATE, EVENT_TYPE_REACTION,
+    use toloo::protocol::types::{
+        EnvelopeClass, FlagError, TYPE_CALL_SIGNAL, TYPE_MESSAGE, TYPE_PRIVATE, TYPE_REACTION,
+        TYPE_REPORT_BUG, TYPE_ROOM_RULES, TYPE_USER_META,
     };
-    use zerocopy::IntoBytes;
-    use zerocopy::byteorder::little_endian::{U16, U64};
 
     fn test_signing_key(byte: u8) -> SigningKey {
         SigningKey::from_bytes(&[byte; 32])
     }
 
+    fn message_header() -> EventHeader {
+        EventHeader {
+            event_type: TYPE_MESSAGE,
+            timestamp_ms: 1_800_000_000_000,
+            room_or_tag: [0x22; 32],
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn header_offsets_and_size_are_frozen() {
-        assert_eq!(core::mem::size_of::<EnvelopeHeader>(), 296);
-        assert_eq!(core::mem::offset_of!(EnvelopeHeader, version), 0x0000);
-        assert_eq!(core::mem::offset_of!(EnvelopeHeader, flags), 0x0001);
-        assert_eq!(core::mem::offset_of!(EnvelopeHeader, payload_len), 0x0002);
-        assert_eq!(core::mem::offset_of!(EnvelopeHeader, event_type), 0x0004);
-        assert_eq!(core::mem::offset_of!(EnvelopeHeader, channel_id), 0x0006);
-        assert_eq!(core::mem::offset_of!(EnvelopeHeader, timestamp_ms), 0x0008);
-        assert_eq!(core::mem::offset_of!(EnvelopeHeader, pow_nonce), 0x0010);
-        assert_eq!(core::mem::offset_of!(EnvelopeHeader, room_or_tag), 0x0018);
-        assert_eq!(core::mem::offset_of!(EnvelopeHeader, sender_pk), 0x0038);
-        assert_eq!(core::mem::offset_of!(EnvelopeHeader, sig_depth1), 0x0058);
-        assert_eq!(core::mem::offset_of!(EnvelopeHeader, reserved), 0x0098);
-        assert_eq!(core::mem::offset_of!(EnvelopeHeader, commit_ts_ms), 0x00A0);
-        assert_eq!(core::mem::offset_of!(EnvelopeHeader, sig_depth2), 0x00A8);
-        assert_eq!(core::mem::offset_of!(EnvelopeHeader, sig_depth3), 0x00E8);
+    fn event_header_layout_is_frozen() {
+        let header = EventHeader {
+            event_type: TYPE_MESSAGE,
+            flags: 0x1234,
+            channel_id: 0x5678,
+            timestamp_ms: 0x0102_0304_0506_0708,
+            pow_nonce: 0x1112_1314_1516_1718,
+            room_or_tag: [0x22; 32],
+            sender_pk: [0x33; 32],
+            sig_depth1: [0x44; 64],
+            commit_ts_ms: 0x2122_2324_2526_2728,
+            sig_depth2: [0x55; 64],
+            sig_depth3: [0x66; 64],
+        };
+        let bytes = header.encode();
+        assert_eq!(bytes.len(), EVENT_HEADER_BYTES);
+        assert_eq!(&bytes[0..2], &TYPE_MESSAGE.to_le_bytes());
+        assert_eq!(&bytes[2..4], &0x1234u16.to_le_bytes());
+        assert_eq!(&bytes[4..6], &0x5678u16.to_le_bytes());
+        assert_eq!(&bytes[6..14], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(&bytes[14..22], &0x1112_1314_1516_1718u64.to_le_bytes());
+        assert_eq!(&bytes[22..54], &[0x22; 32]);
+        assert_eq!(&bytes[54..86], &[0x33; 32]);
+        assert_eq!(&bytes[86..150], &[0x44; 64]);
+        assert_eq!(&bytes[150..158], &0x2122_2324_2526_2728u64.to_le_bytes());
+        assert_eq!(&bytes[158..222], &[0x55; 64]);
+        assert_eq!(&bytes[222..286], &[0x66; 64]);
+        assert_eq!(EventHeader::decode(&bytes).unwrap(), header);
     }
 
     #[test]
     fn depth1_golden_vector_roundtrips_and_verifies() {
         let signing_key = test_signing_key(7);
         let payload = b"Hello Toloo \xf0\x9f\x91\x8b";
-        let mut header = EnvelopeHeader {
-            event_type: U16::new(EVENT_TYPE_MESSAGE),
-            timestamp_ms: U64::new(1_800_000_000_000),
-            room_or_tag: [0x22; 32],
-            channel_id: U16::new(0),
-            ..Default::default()
-        };
+        let mut header = message_header();
         let bytes = build_depth1_envelope(&mut header, payload, &signing_key, 8).unwrap();
-        assert_eq!(bytes.len(), HEADER_LEN + payload.len());
-        assert_eq!(
-            &bytes[RESERVED_OFFSET..RESERVED_OFFSET + RESERVED_LEN],
-            &[0u8; 8]
-        );
+        assert_eq!(bytes.len(), EVENT_HEADER_BYTES + payload.len());
 
-        let envelope = parse_envelope(&bytes).unwrap();
-        assert_eq!(envelope.header.pow_nonce(), 118);
+        let envelope = parse_event_envelope(&bytes).unwrap();
+        assert_eq!(envelope.header.pow_nonce(), 73);
         assert_eq!(
             envelope.eid(),
             [
-                0x00, 0x3b, 0xf9, 0x3a, 0x23, 0xc9, 0x48, 0x8e, 0x7a, 0x81, 0x01, 0xe3, 0x21, 0x8d,
-                0x88, 0x87, 0xe1, 0x12, 0x87, 0x05, 0x0e, 0x05, 0xdb, 0x92, 0xd2, 0x4d, 0xcf, 0x5f,
-                0x3f, 0x59, 0x81, 0x0a,
+                0x00, 0xa6, 0xfd, 0xea, 0xba, 0x35, 0x7b, 0xe4, 0x89, 0xa9, 0x21, 0x9b, 0x49, 0xd4,
+                0x0d, 0x55, 0x5a, 0x53, 0x64, 0x0d, 0x21, 0x3e, 0xd4, 0xfd, 0x87, 0xf8, 0x0c, 0x2b,
+                0x95, 0x02, 0x2d, 0x1e,
             ]
         );
         assert_eq!(
-            depth1_digest(envelope.header_bytes(), payload),
+            depth1_digest(&envelope.eid()),
             [
-                0x8c, 0x48, 0xe4, 0xe5, 0x6d, 0xfc, 0x61, 0xd8, 0x93, 0xae, 0xcb, 0xfe, 0xc0, 0x12,
-                0xbb, 0xc7, 0x34, 0x7d, 0x0d, 0x1d, 0x2e, 0x55, 0xbc, 0xd8, 0x82, 0x62, 0x5a, 0x9d,
-                0x76, 0x92, 0x1f, 0xde,
+                0xf2, 0x9c, 0x36, 0xa1, 0x9c, 0x9a, 0x28, 0x88, 0x1a, 0x4f, 0xfd, 0x2d, 0xf5, 0xbc,
+                0x83, 0x8f, 0x31, 0xd4, 0x8b, 0xb3, 0xf2, 0x40, 0xe4, 0x0f, 0x6e, 0x9f, 0xeb, 0x27,
+                0xa5, 0xcc, 0x94, 0xc5,
             ]
         );
         assert_eq!(
             envelope.header.sig_depth1,
             [
-                0xf7, 0x26, 0x52, 0xeb, 0xfa, 0x4e, 0xa4, 0x06, 0x7e, 0x7b, 0x10, 0xf8, 0xac, 0xc5,
-                0x58, 0xf4, 0x19, 0xa6, 0xd2, 0x3e, 0x9d, 0xd4, 0xf1, 0xa9, 0xd9, 0x8f, 0x20, 0x8a,
-                0x6f, 0x71, 0x61, 0x18, 0xdc, 0x55, 0x7d, 0xd7, 0x38, 0xdf, 0x91, 0x08, 0x53, 0xec,
-                0x6f, 0x55, 0xc1, 0x4f, 0x1a, 0x12, 0x0c, 0xd4, 0x6b, 0x43, 0x0c, 0x7b, 0xf1, 0x47,
-                0xf0, 0x6a, 0xae, 0x33, 0xca, 0xfc, 0x3a, 0x0c,
+                0x4e, 0xe9, 0x39, 0x52, 0x99, 0x5a, 0x10, 0x95, 0x91, 0x9e, 0xec, 0x47, 0x04, 0xb6,
+                0xdc, 0xec, 0xec, 0xaf, 0xb7, 0x48, 0xe5, 0x5e, 0x06, 0xca, 0xfb, 0x70, 0x20, 0x3c,
+                0x42, 0x0f, 0xe0, 0x25, 0xce, 0xcb, 0x24, 0x11, 0x00, 0x85, 0x35, 0xf0, 0x28, 0x1d,
+                0x4c, 0xd6, 0x48, 0x72, 0xc4, 0x82, 0x44, 0x67, 0xbc, 0xff, 0x4d, 0xcc, 0x53, 0xa3,
+                0xd7, 0xdf, 0xf6, 0x8b, 0x06, 0xad, 0x7c, 0x02,
             ]
         );
         envelope.validate(1_800_000_001_000).unwrap();
-        assert_eq!(pow_leading_zero_bits(&envelope.eid()), 10);
+        assert_eq!(pow_leading_zero_bits(&envelope.eid()), 8);
         assert!(envelope.verify_pow(8));
-        assert!(envelope.verify_pow(10));
-        assert!(!envelope.verify_pow(11));
+        assert!(!envelope.verify_pow(9));
         envelope.verify_depth1().unwrap();
         envelope.verify(1_800_000_001_000, 8).unwrap();
-        assert!(envelope.verify(1_800_000_001_000, 11).is_err());
-    }
-
-    #[test]
-    fn reserved_bytes_are_zero_enforced_and_hashed_into_eid_and_depth1() {
-        let signing_key = test_signing_key(7);
-        let payload = b"Hello Toloo \xf0\x9f\x91\x8b";
-        let mut header = EnvelopeHeader {
-            event_type: U16::new(EVENT_TYPE_MESSAGE),
-            timestamp_ms: U64::new(1_800_000_000_000),
-            room_or_tag: [0x22; 32],
-            ..Default::default()
-        };
-        let bytes = build_depth1_envelope(&mut header, payload, &signing_key, 8).unwrap();
-        let original_eid = parse_envelope(&bytes).unwrap().eid();
-
-        let mut mutated = bytes.clone();
-        mutated[RESERVED_OFFSET] = 0x01;
-        let envelope = parse_envelope(&mutated).unwrap();
-        assert_ne!(envelope.eid(), original_eid);
-        assert_eq!(
-            envelope.validate(1_800_000_001_000),
-            Err(EnvelopeError::ReservedBytesNotZero)
-        );
-        assert_eq!(
-            envelope.verify_depth1(),
-            Err(EnvelopeError::InvalidSignature)
-        );
     }
 
     #[test]
@@ -119,33 +99,35 @@ mod envelope {
         let author = test_signing_key(7);
         let room = test_signing_key(19);
         let payload = b"committed message";
-        let mut header = EnvelopeHeader {
-            event_type: U16::new(EVENT_TYPE_MESSAGE),
-            timestamp_ms: U64::new(1_800_000_000_000),
+        let mut header = EventHeader {
+            event_type: TYPE_MESSAGE,
+            timestamp_ms: 1_800_000_000_000,
             room_or_tag: room.verifying_key().to_bytes(),
             ..Default::default()
         };
         let bytes = build_depth1_envelope(&mut header, payload, &author, 0).unwrap();
-        let eid = parse_envelope(&bytes).unwrap().eid();
-        assert_eq!(parse_envelope(&bytes).unwrap().depth(), 1);
+        let parsed = parse_event_envelope(&bytes).unwrap();
+        let eid = parsed.eid();
+        assert_eq!(parsed.depth(), 1);
+        let mut lifecycle_header = parsed.header;
         assert_eq!(
-            parse_envelope(&bytes).unwrap().verify_depth2(),
+            parsed.verify_depth2(),
             Err(EnvelopeError::MissingDepth2Signature)
         );
 
-        header.commit_ts_ms = U64::new(1_800_000_123_000);
-        sign_depth2(&mut header, &eid, &room);
-        let mut depth2 = header.as_bytes().to_vec();
+        lifecycle_header.commit_ts_ms = 1_800_000_123_000;
+        sign_depth2(&mut lifecycle_header, &eid, &room);
+        let mut depth2 = lifecycle_header.encode().to_vec();
         depth2.extend_from_slice(payload);
-        let parsed = parse_envelope(&depth2).unwrap();
+        let parsed = parse_event_envelope(&depth2).unwrap();
         assert_eq!(parsed.depth(), 2);
         parsed.validate(1_800_000_200_000).unwrap();
         parsed.verify_depth2().unwrap();
 
-        sign_depth3(&mut header, &eid, &author);
-        let mut depth3 = header.as_bytes().to_vec();
+        sign_depth3(&mut lifecycle_header, &eid, &author);
+        let mut depth3 = lifecycle_header.encode().to_vec();
         depth3.extend_from_slice(payload);
-        let parsed = parse_envelope(&depth3).unwrap();
+        let parsed = parse_event_envelope(&depth3).unwrap();
         assert_eq!(parsed.depth(), 3);
         parsed.validate(1_800_000_200_000).unwrap();
         parsed.verify_depth2().unwrap();
@@ -155,280 +137,381 @@ mod envelope {
     }
 
     #[test]
-    fn rejects_invalid_flags_events_channels_and_lifecycle_combinations() {
+    fn rejects_invalid_flags_types_channels_and_lifecycle() {
         let key = test_signing_key(9);
         let now = 1_800_000_001_000;
-        let build = |mut header: EnvelopeHeader, payload: &[u8]| {
+        let build = |mut header: EventHeader, payload: &[u8]| {
             let bytes = build_depth1_envelope(&mut header, payload, &key, 0).unwrap();
             (header, bytes)
         };
 
         let (_, bytes) = build(
-            EnvelopeHeader {
-                flags: 0x20,
-                timestamp_ms: U64::new(1_800_000_000_000),
+            EventHeader {
+                flags: 0x0020,
+                timestamp_ms: 1_800_000_000_000,
                 ..Default::default()
             },
             b"x",
         );
         assert_eq!(
-            parse_envelope(&bytes).unwrap().validate(now),
+            parse_event_envelope(&bytes).unwrap().validate(now),
             Err(EnvelopeError::InvalidFlagCombination(
                 FlagError::ReservedBits
             ))
         );
 
         let (_, bytes) = build(
-            EnvelopeHeader {
+            EventHeader {
                 flags: FLAG_BURN_AFTER_READ,
-                timestamp_ms: U64::new(1_800_000_000_000),
+                timestamp_ms: 1_800_000_000_000,
                 ..Default::default()
             },
             b"x",
         );
         assert_eq!(
-            parse_envelope(&bytes).unwrap().validate(now),
+            parse_event_envelope(&bytes).unwrap().validate(now),
             Err(EnvelopeError::InvalidFlagCombination(
                 FlagError::BurnAfterReadOnOuterHeader
             ))
         );
 
         let (_, bytes) = build(
-            EnvelopeHeader {
-                event_type: U16::new(0x0000),
-                timestamp_ms: U64::new(1_800_000_000_000),
+            EventHeader {
+                event_type: 0x0000,
+                timestamp_ms: 1_800_000_000_000,
                 ..Default::default()
             },
             b"x",
         );
         assert_eq!(
-            parse_envelope(&bytes).unwrap().validate(now),
-            Err(EnvelopeError::InvalidEventType)
+            parse_event_envelope(&bytes).unwrap_err(),
+            EnvelopeError::InvalidEventType
         );
 
         let (_, bytes) = build(
-            EnvelopeHeader {
-                event_type: U16::new(0x8000),
-                timestamp_ms: U64::new(1_800_000_000_000),
-                ..Default::default()
-            },
-            b"x",
-        );
-        parse_envelope(&bytes).unwrap().validate(now).unwrap();
-
-        let (_, bytes) = build(
-            EnvelopeHeader {
-                event_type: U16::new(EVENT_TYPE_PRIVATE),
-                channel_id: U16::new(1),
-                timestamp_ms: U64::new(1_800_000_000_000),
+            EventHeader {
+                event_type: 0x8000,
+                timestamp_ms: 1_800_000_000_000,
                 ..Default::default()
             },
             b"x",
         );
         assert_eq!(
-            parse_envelope(&bytes).unwrap().validate(now),
+            parse_event_envelope(&bytes).unwrap_err(),
+            EnvelopeError::InvalidEventType
+        );
+
+        let (_, bytes) = build(
+            EventHeader {
+                event_type: TYPE_PRIVATE,
+                channel_id: 1,
+                timestamp_ms: 1_800_000_000_000,
+                ..Default::default()
+            },
+            b"x",
+        );
+        assert_eq!(
+            parse_event_envelope(&bytes).unwrap().validate(now),
             Err(EnvelopeError::InvalidChannel)
         );
 
         let (_, bytes) = build(
-            EnvelopeHeader {
-                event_type: U16::new(EVENT_TYPE_PRIVATE),
+            EventHeader {
+                event_type: TYPE_PRIVATE,
                 flags: FLAG_HAS_REPLY,
-                timestamp_ms: U64::new(1_800_000_000_000),
+                timestamp_ms: 1_800_000_000_000,
                 ..Default::default()
             },
             b"x",
         );
         assert_eq!(
-            parse_envelope(&bytes).unwrap().validate(now),
+            parse_event_envelope(&bytes).unwrap().validate(now),
             Err(EnvelopeError::InvalidFlagCombination(
                 FlagError::ReplyOnPrivateOuter
             ))
         );
 
         let (_, bytes) = build(
-            EnvelopeHeader {
-                event_type: U16::new(EVENT_TYPE_REACTION),
+            EventHeader {
+                event_type: TYPE_REACTION,
                 flags: FLAG_HAS_REPLY,
-                timestamp_ms: U64::new(1_800_000_000_000),
+                timestamp_ms: 1_800_000_000_000,
                 ..Default::default()
             },
             b"x",
         );
         assert_eq!(
-            parse_envelope(&bytes).unwrap().validate(now),
+            parse_event_envelope(&bytes).unwrap().validate(now),
             Err(EnvelopeError::InvalidFlagCombination(
                 FlagError::ReplyUnsupported
             ))
         );
 
         let (_, bytes) = build(
-            EnvelopeHeader {
+            EventHeader {
                 flags: FLAG_SPONSORED,
-                timestamp_ms: U64::new(1_800_000_000_000),
+                timestamp_ms: 1_800_000_000_000,
                 ..Default::default()
             },
             b"x",
         );
         assert_eq!(
-            parse_envelope(&bytes).unwrap().validate(now),
+            parse_event_envelope(&bytes).unwrap().validate(now),
             Err(EnvelopeError::InvalidFlagCombination(
                 FlagError::SponsoredRequiresRoomAuthority
             ))
         );
 
         let (_, bytes) = build(
-            EnvelopeHeader {
-                event_type: U16::new(EVENT_TYPE_CALL_SIGNAL),
-                timestamp_ms: U64::new(1_800_000_000_000),
+            EventHeader {
+                event_type: TYPE_CALL_SIGNAL,
+                timestamp_ms: 1_800_000_000_000,
                 ..Default::default()
             },
             b"x",
         );
         assert_eq!(
-            parse_envelope(&bytes).unwrap().validate(now),
+            parse_event_envelope(&bytes).unwrap().validate(now),
             Err(EnvelopeError::InvalidFlagCombination(
                 FlagError::CallSignalRequiresEphemeral
             ))
         );
 
         let (_, bytes) = build(
-            EnvelopeHeader {
-                event_type: U16::new(EVENT_TYPE_CALL_SIGNAL),
+            EventHeader {
+                event_type: TYPE_CALL_SIGNAL,
                 flags: FLAG_EPHEMERAL_NO_STORE,
-                timestamp_ms: U64::new(1_800_000_000_000),
+                timestamp_ms: 1_800_000_000_000,
                 ..Default::default()
             },
             b"x",
         );
-        parse_envelope(&bytes).unwrap().validate(now).unwrap();
+        parse_event_envelope(&bytes).unwrap().validate(now).unwrap();
 
-        let (_, base_bytes) = build(EnvelopeHeader::default(), b"x");
-        let mut commit_on_draft = base_bytes.clone();
-        commit_on_draft[0xa0..0xa8].copy_from_slice(&42u64.to_le_bytes());
+        let (header, _) = build(EventHeader::default(), b"x");
+        let payload = b"x";
+        let mut commit_on_draft = header;
+        commit_on_draft.commit_ts_ms = 42;
+        let mut draft_bytes = commit_on_draft.encode().to_vec();
+        draft_bytes.extend_from_slice(payload);
         assert_eq!(
-            parse_envelope(&commit_on_draft).unwrap().validate(now),
+            parse_event_envelope(&draft_bytes).unwrap().validate(now),
             Err(EnvelopeError::InvalidCommitTimestamp)
         );
 
-        let mut depth3_without_depth2 = base_bytes.clone();
-        depth3_without_depth2[0xe8..0x128].copy_from_slice(&[0x44; 64]);
+        let mut depth3_without_depth2 = header;
+        depth3_without_depth2.sig_depth3 = [0x44; 64];
+        let mut depth3_bytes = depth3_without_depth2.encode().to_vec();
+        depth3_bytes.extend_from_slice(payload);
         assert_eq!(
-            parse_envelope(&depth3_without_depth2)
-                .unwrap()
-                .validate(now),
+            parse_event_envelope(&depth3_bytes).unwrap().validate(now),
             Err(EnvelopeError::InvalidDepth)
         );
 
-        let (_, mut private_sig2) = build(
-            EnvelopeHeader {
-                event_type: U16::new(EVENT_TYPE_PRIVATE),
-                timestamp_ms: U64::new(1_800_000_000_000),
+        let (private_header, _) = build(
+            EventHeader {
+                event_type: TYPE_PRIVATE,
+                timestamp_ms: 1_800_000_000_000,
                 ..Default::default()
             },
             b"x",
         );
-        private_sig2[0xa8..0xe8].copy_from_slice(&[0x11; 64]);
+        let mut private_sig2 = private_header;
+        private_sig2.sig_depth2 = [0x11; 64];
+        let mut sig2_bytes = private_sig2.encode().to_vec();
+        sig2_bytes.extend_from_slice(payload);
         assert_eq!(
-            parse_envelope(&private_sig2).unwrap().validate(now),
+            parse_event_envelope(&sig2_bytes).unwrap().validate(now),
             Err(EnvelopeError::InvalidDepth)
         );
 
-        let mut private_commit = base_bytes;
-        private_commit[0x04..0x06].copy_from_slice(&EVENT_TYPE_PRIVATE.to_le_bytes());
-        private_commit[0xa0..0xa8].copy_from_slice(&7u64.to_le_bytes());
+        let mut private_commit = private_header;
+        private_commit.commit_ts_ms = 7;
+        let mut commit_bytes = private_commit.encode().to_vec();
+        commit_bytes.extend_from_slice(payload);
         assert_eq!(
-            parse_envelope(&private_commit).unwrap().validate(now),
+            parse_event_envelope(&commit_bytes).unwrap().validate(now),
             Err(EnvelopeError::InvalidCommitTimestamp)
         );
 
-        let (_, mut private_depth3) = build(
-            EnvelopeHeader {
-                event_type: U16::new(EVENT_TYPE_PRIVATE),
-                timestamp_ms: U64::new(1_800_000_000_000),
-                ..Default::default()
-            },
-            b"x",
-        );
-        private_depth3[0xe8..0x128].copy_from_slice(&[0x55; 64]);
-        let parsed = parse_envelope(&private_depth3).unwrap();
+        let mut private_depth3 = private_header;
+        private_depth3.sig_depth3 = [0x55; 64];
+        let mut private_depth3_bytes = private_depth3.encode().to_vec();
+        private_depth3_bytes.extend_from_slice(payload);
+        let parsed = parse_event_envelope(&private_depth3_bytes).unwrap();
         assert_eq!(parsed.depth(), 3);
         parsed.validate(now).unwrap();
 
         let room = test_signing_key(33);
         let (mut signed, bytes) = build(
-            EnvelopeHeader {
+            EventHeader {
                 flags: FLAG_SPONSORED,
-                timestamp_ms: U64::new(1_800_000_000_000),
+                timestamp_ms: 1_800_000_000_000,
                 room_or_tag: room.verifying_key().to_bytes(),
                 ..Default::default()
             },
             b"x",
         );
-        let eid = parse_envelope(&bytes).unwrap().eid();
-        signed.commit_ts_ms = U64::new(99);
+        let eid = parse_event_envelope(&bytes).unwrap().eid();
+        signed.commit_ts_ms = 99;
         sign_depth2(&mut signed, &eid, &room);
-        let mut depth2 = signed.as_bytes().to_vec();
+        let mut depth2 = signed.encode().to_vec();
         depth2.extend_from_slice(b"x");
-        let parsed = parse_envelope(&depth2).unwrap();
+        let parsed = parse_event_envelope(&depth2).unwrap();
         parsed.validate(now).unwrap();
         parsed.verify_depth2().unwrap();
     }
 
     #[test]
-    fn rejects_bad_lengths_version_and_future_timestamp() {
+    fn rejects_bad_lengths_types_future_timestamp_and_bad_sizes() {
         let signing_key = test_signing_key(9);
-        let mut header = EnvelopeHeader {
-            timestamp_ms: U64::new(1_800_000_000_000),
+        let mut header = EventHeader {
+            timestamp_ms: 1_800_000_000_000,
             ..Default::default()
         };
         let bytes = build_depth1_envelope(&mut header, b"payload", &signing_key, 0).unwrap();
-        let envelope = parse_envelope(&bytes).unwrap();
+        let envelope = parse_event_envelope(&bytes).unwrap();
         assert!(envelope.verify(1_000, 0).is_err());
         assert!(envelope.verify(1_800_000_000_000, 0).is_ok());
 
-        let mut wrong_version = bytes.clone();
-        wrong_version[0] = 0x02;
         assert_eq!(
-            parse_envelope(&wrong_version)
-                .unwrap()
-                .validate(1_800_000_000_000),
-            Err(EnvelopeError::UnsupportedVersion)
-        );
-
-        let mut wrong_len = bytes;
-        wrong_len[2..4].copy_from_slice(&5000u16.to_le_bytes());
-        assert_eq!(
-            parse_envelope(&wrong_len).unwrap_err(),
-            EnvelopeError::PayloadTooLarge
-        );
-        assert_eq!(
-            parse_envelope(&[0u8; 4]).unwrap_err(),
+            parse_envelope(&[0u8; 1]).unwrap_err(),
             EnvelopeError::TooShort
         );
+        assert_eq!(
+            parse_event_envelope(&bytes[..EVENT_HEADER_BYTES - 1]).unwrap_err(),
+            EnvelopeError::TooShort
+        );
+        assert_eq!(
+            parse_envelope(&vec![0u8; MAX_ENVELOPE_BYTES + 1]).unwrap_err(),
+            EnvelopeError::TooLong
+        );
+        let too_big_payload = vec![0u8; EVENT_MAX_PAYLOAD_BYTES + 1];
+        assert_eq!(
+            build_depth1_envelope(&mut header, &too_big_payload, &signing_key, 0).unwrap_err(),
+            EnvelopeError::PayloadTooLarge
+        );
+    }
+
+    #[test]
+    fn statement_envelopes_sign_verify_and_reject_tampering() {
+        let key = test_signing_key(7);
+        let payload = b"room rules payload";
+        let bytes =
+            build_statement_envelope(TYPE_ROOM_RULES, 7, 1_800_000_000_000, payload, &key).unwrap();
+        let envelope = parse_statement_envelope(&bytes).unwrap();
+        assert_eq!(envelope.type_id, TYPE_ROOM_RULES);
+        assert_eq!(envelope.class, EnvelopeClass::Room);
+        assert_eq!(envelope.header.revision, 7);
+        assert_eq!(envelope.header.timestamp_ms, 1_800_000_000_000);
+        assert_eq!(envelope.payload, payload);
+        envelope.verify().unwrap();
+        envelope.validate(1_800_000_001_000).unwrap();
+        let content_id = envelope.content_id();
+
+        let generic = parse_envelope(&bytes).unwrap();
+        assert!(matches!(generic, Envelope::Statement(_)));
+        assert_eq!(generic.class(), EnvelopeClass::Room);
+        assert_eq!(generic.id(), content_id);
+        generic.validate_static().unwrap();
+
+        let mut tampered = bytes.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            parse_statement_envelope(&tampered).unwrap().verify(),
+            Err(EnvelopeError::InvalidSignature)
+        );
+
+        assert_eq!(
+            build_statement_envelope(TYPE_MESSAGE, 1, 1_800_000_000_000, payload, &key)
+                .unwrap_err(),
+            EnvelopeError::InvalidClass
+        );
+        let bytes =
+            build_statement_envelope(TYPE_USER_META, 1, 1_800_000_000_000, b"x", &key).unwrap();
+        assert!(parse_statement_envelope(&bytes).is_ok());
+    }
+
+    #[test]
+    fn report_envelopes_seal_open_and_verify_signatures() {
+        let issuer_private = [0x44u8; 32];
+        let issuer_public = toloo::protocol::private::public_key_for(&issuer_private);
+        let plaintext = b"report payload";
+        let sealed = seal_report_body(&issuer_public, plaintext).unwrap();
+        assert!(sealed.len() >= 60);
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&TYPE_REPORT_BUG.to_le_bytes());
+        bytes.extend_from_slice(&issuer_public);
+        bytes.extend_from_slice(&[0x11; 16]);
+        bytes.extend_from_slice(&1_800_000_000_000u64.to_le_bytes());
+        bytes.extend_from_slice(&REPORT_FLAG_ANONYMOUS.to_le_bytes());
+        bytes.extend_from_slice(&[0; 32]);
+        bytes.extend_from_slice(&[0; 64]);
+        bytes.extend_from_slice(&sealed);
+        let envelope = parse_report_envelope(&bytes).unwrap();
+        envelope.validate_static().unwrap();
+        envelope.validate(1_800_000_001_000).unwrap();
+        envelope.verify_reporter_signature().unwrap();
+        assert_eq!(
+            open_report_body(&issuer_private, &issuer_public, &sealed).unwrap(),
+            plaintext
+        );
+        assert!(matches!(
+            parse_envelope(&bytes).unwrap(),
+            Envelope::Report(_)
+        ));
+
+        let mut tampered = bytes.clone();
+        *tampered.last_mut().unwrap() ^= 1;
+        let parsed = parse_report_envelope(&tampered).unwrap();
+        assert!(open_report_body(&issuer_private, &issuer_public, parsed.sealed_body).is_err());
+
+        let reporter = test_signing_key(5);
+        let reporter_pk = reporter.verifying_key().to_bytes();
+        let digest = report_signature_digest(
+            TYPE_REPORT_BUG,
+            &issuer_public,
+            &[0x11; 16],
+            1_800_000_000_000,
+            REPORT_FLAG_SIGNED,
+            &reporter_pk,
+            &sealed,
+        );
+        let signature = reporter.sign(&digest).to_bytes();
+        let mut signed = Vec::new();
+        signed.extend_from_slice(&TYPE_REPORT_BUG.to_le_bytes());
+        signed.extend_from_slice(&issuer_public);
+        signed.extend_from_slice(&[0x11; 16]);
+        signed.extend_from_slice(&1_800_000_000_000u64.to_le_bytes());
+        signed.extend_from_slice(&REPORT_FLAG_SIGNED.to_le_bytes());
+        signed.extend_from_slice(&reporter_pk);
+        signed.extend_from_slice(&signature);
+        signed.extend_from_slice(&sealed);
+        let envelope = parse_report_envelope(&signed).unwrap();
+        envelope.validate_static().unwrap();
+        envelope.verify_reporter_signature().unwrap();
     }
 
     #[test]
     fn batch_verification_accepts_multiple_envelopes() {
         let key = test_signing_key(11);
-        let mut first = EnvelopeHeader::default();
+        let mut first = EventHeader::default();
         let first = build_depth1_envelope(&mut first, b"one", &key, 0).unwrap();
-        let mut second = EnvelopeHeader::default();
+        let mut second = EventHeader::default();
         let second = build_depth1_envelope(&mut second, b"two", &key, 0).unwrap();
         let parsed = [
-            parse_envelope(&first).unwrap(),
-            parse_envelope(&second).unwrap(),
+            parse_event_envelope(&first).unwrap(),
+            parse_event_envelope(&second).unwrap(),
         ];
         verify_depth1_batch(&parsed).unwrap();
     }
 }
 
 mod private {
-    use toloo::protocol::envelope::{FLAG_BURN_AFTER_READ, FLAG_HAS_REPLY, FLAG_RESERVED_MASK};
-    use toloo::protocol::events::{
-        EVENT_TYPE_CALL_SIGNAL, EVENT_TYPE_MESSAGE, EVENT_TYPE_PRIVATE, FlagError,
-    };
+    use toloo::protocol::envelope::{FLAG_HAS_REPLY, INNER_FLAG_BURN_AFTER_READ};
     use toloo::protocol::private::*;
+    use toloo::protocol::types::{FlagError, TYPE_CALL_SIGNAL, TYPE_MESSAGE, TYPE_PRIVATE};
 
     const ALICE_PRIV: [u8; 32] = [0x11; 32];
     const BOB_PRIV: [u8; 32] = [0x22; 32];
@@ -436,7 +519,7 @@ mod private {
 
     fn message_header() -> PrivateInnerHeader {
         PrivateInnerHeader {
-            inner_event_type: EVENT_TYPE_MESSAGE,
+            inner_event_type: TYPE_MESSAGE,
             inner_flags: 0,
             burn_after_sec: 0,
         }
@@ -483,8 +566,8 @@ mod private {
     #[test]
     fn inner_header_roundtrips_and_validates_burn_and_flags() {
         let header = PrivateInnerHeader {
-            inner_event_type: EVENT_TYPE_MESSAGE,
-            inner_flags: FLAG_BURN_AFTER_READ | FLAG_HAS_REPLY,
+            inner_event_type: TYPE_MESSAGE,
+            inner_flags: INNER_FLAG_BURN_AFTER_READ | FLAG_HAS_REPLY as u8,
             burn_after_sec: 60,
         };
         assert_eq!(header.encode(), [0x02, 0x00, 0x09, 0x3c, 0x00]);
@@ -504,8 +587,8 @@ mod private {
         );
 
         let missing_duration = PrivateInnerHeader {
-            inner_event_type: EVENT_TYPE_MESSAGE,
-            inner_flags: FLAG_BURN_AFTER_READ,
+            inner_event_type: TYPE_MESSAGE,
+            inner_flags: INNER_FLAG_BURN_AFTER_READ,
             burn_after_sec: 0,
         };
         assert_eq!(
@@ -513,7 +596,7 @@ mod private {
             Err(PrivateError::InvalidBurnAfterRead)
         );
         let stray_duration = PrivateInnerHeader {
-            inner_event_type: EVENT_TYPE_MESSAGE,
+            inner_event_type: TYPE_MESSAGE,
             inner_flags: 0,
             burn_after_sec: 5,
         };
@@ -522,7 +605,7 @@ mod private {
             Err(PrivateError::InvalidBurnAfterRead)
         );
         let nested_private = PrivateInnerHeader {
-            inner_event_type: EVENT_TYPE_PRIVATE,
+            inner_event_type: TYPE_PRIVATE,
             inner_flags: 0,
             burn_after_sec: 0,
         };
@@ -540,8 +623,8 @@ mod private {
             Err(PrivateError::InvalidInnerEvent)
         );
         let reserved_flags = PrivateInnerHeader {
-            inner_event_type: EVENT_TYPE_MESSAGE,
-            inner_flags: FLAG_RESERVED_MASK,
+            inner_event_type: TYPE_MESSAGE,
+            inner_flags: 0xE0,
             burn_after_sec: 0,
         };
         assert_eq!(
@@ -549,7 +632,7 @@ mod private {
             Err(PrivateError::InvalidInnerFlags(FlagError::ReservedBits))
         );
         let call_without_ephemeral = PrivateInnerHeader {
-            inner_event_type: EVENT_TYPE_CALL_SIGNAL,
+            inner_event_type: TYPE_CALL_SIGNAL,
             inner_flags: 0,
             burn_after_sec: 0,
         };
@@ -1212,7 +1295,7 @@ mod layers {
         assert_eq!(toloo::transport::TOLOO_TRANSPORT_VERSION, 1);
         assert_eq!(toloo::api::TOLOO_API_NAME, "Toloo Relay API");
         assert_eq!(toloo::api::TOLOO_API_VERSION, 1);
-        assert_eq!(toloo::protocol::PROTOCOL_VERSION, 0x03);
+        assert_eq!(toloo::protocol::PROTOCOL_VERSION, 1);
     }
 }
 

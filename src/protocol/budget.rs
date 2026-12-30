@@ -8,10 +8,10 @@
 //! well under 500 ns on every Input change.
 
 use crate::protocol::envelope::MAX_PAYLOAD_BYTES;
-use crate::protocol::events::MESSAGE_FRAMING_BYTES;
 use crate::protocol::private::{
     MAX_PRIVATE_INNER_BYTES, PRIVATE_INNER_HEADER_LEN, PRIVATE_OVERHEAD,
 };
+use crate::protocol::types::MESSAGE_FRAMING_BYTES;
 
 /// Maximum unencrypted public-room wire payload bytes per message.
 pub const PUBLIC_MAX_PAYLOAD_BYTES: usize = MAX_PAYLOAD_BYTES;
