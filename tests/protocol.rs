@@ -1361,7 +1361,7 @@ mod noise {
 
 mod multi_server_protocol {
     use ed25519_dalek::SigningKey;
-    use toloo::protocol::envelope::{build_statement_envelope, parse_validated_envelope};
+    use toloo::protocol::envelope::build_statement_envelope;
     use toloo::protocol::identity::IdentityKind;
     use toloo::protocol::rendezvous::{
         RENDEZVOUS_K, dm_inbox_servers, rendezvous_score, stripe_write_targets, top_k_servers,
