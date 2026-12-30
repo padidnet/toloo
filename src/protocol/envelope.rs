@@ -454,6 +454,14 @@ impl<'a> ReportEnvelope<'a> {
         Ok(())
     }
 
+    pub fn validate(&self, now_ms: u64) -> Result<(), EnvelopeError> {
+        self.validate_static()?;
+        if self.created_at_ms > now_ms.saturating_add(MAX_FUTURE_SKEW_MS) {
+            return Err(EnvelopeError::TimestampTooFarInFuture);
+        }
+        Ok(())
+    }
+
     pub fn verify_reporter_signature(&self) -> Result<(), EnvelopeError> {
         self.validate_static()?;
         if self.report_flags & REPORT_FLAG_SIGNED == 0 {

@@ -1,5 +1,5 @@
 mod envelope {
-    use ed25519_dalek::SigningKey;
+    use ed25519_dalek::{Signer, SigningKey};
     use toloo::protocol::envelope::*;
     use toloo::protocol::types::{
         EnvelopeClass, FlagError, TYPE_CALL_SIGNAL, TYPE_MESSAGE, TYPE_PRIVATE, TYPE_REACTION,
