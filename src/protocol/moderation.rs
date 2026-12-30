@@ -312,13 +312,12 @@ impl ModerationAction {
                 "action hint does not match category tier",
             ));
         }
-        if self.country_code != [0, 0] {
-            if self.category != ModerationCategory::CourtOrder
+        if self.country_code != [0, 0]
+            && (self.category != ModerationCategory::CourtOrder
                 || !self.country_code[0].is_ascii_uppercase()
-                || !self.country_code[1].is_ascii_uppercase()
-            {
-                return Err(ModerationError::InvalidField("country code"));
-            }
+                || !self.country_code[1].is_ascii_uppercase())
+        {
+            return Err(ModerationError::InvalidField("country code"));
         }
         let mut out = Vec::with_capacity(38);
         out.push(self.target_kind.as_u8());
