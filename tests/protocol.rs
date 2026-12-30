@@ -1374,6 +1374,7 @@ mod multi_server_protocol {
         SequencerState, tail_first_slice,
     };
     use toloo::protocol::types::{TYPE_ROOM_GENESIS, TYPE_ROOM_MERGE, TYPE_ROOM_SEQUENCER_CERT};
+    use toloo::protocol::validation::parse_validated_envelope;
 
     fn key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])

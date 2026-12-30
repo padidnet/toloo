@@ -1658,8 +1658,6 @@ mod server_pool_and_bridge {
                 .plan_refill([9; 32], &candidates)
                 .is_err()
         );
-        let _ = encode_hex(&[0u8; 4]);
-        let _ = SigningKey::from_bytes(&[3; 32]);
     }
 }
 
