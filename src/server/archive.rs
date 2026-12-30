@@ -1052,12 +1052,10 @@ fn cleanup_orphans(pool_path: &Path, config: &TieredConfig) -> Result<(), Archiv
     for entry in std::fs::read_dir(&archive_dir)? {
         let entry = entry?;
         let file_name = entry.file_name().to_string_lossy().into_owned();
-        if file_name.ends_with(".tmp") {
-            let _ = std::fs::remove_file(entry.path());
-        } else if file_name.starts_with("archive-")
+        let orphan_archive = file_name.starts_with("archive-")
             && file_name.ends_with(".dat")
-            && !known.contains(&file_name)
-        {
+            && !known.contains(&file_name);
+        if file_name.ends_with(".tmp") || orphan_archive {
             let _ = std::fs::remove_file(entry.path());
         }
     }
