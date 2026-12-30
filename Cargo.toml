@@ -73,6 +73,10 @@ name = "update"
 path = "tests/update.rs"
 
 [[test]]
+name = "registry"
+path = "tests/registry.rs"
+
+[[test]]
 name = "server"
 path = "tests/server.rs"
 required-features = ["server"]

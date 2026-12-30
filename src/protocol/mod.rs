@@ -8,6 +8,8 @@ pub mod asset;
 pub mod budget;
 pub mod envelope;
 pub mod private;
+pub mod registry;
+pub mod schema;
 pub mod types;
 
 pub use asset::{
@@ -37,6 +39,16 @@ pub use private::{
     PRIVATE_SALT_LEN, PRIVATE_TAG_LEN, PrivateError, PrivateInnerHeader, day_epoch,
     decrypt_private, derive_pair_key, derive_private_key, encrypt_private, public_key_for,
     recipient_hint, recover_recipient_pub, rotating_dm_tag,
+};
+pub use registry::{
+    BASELINE_REGISTRY_JSON, MAX_REGISTRY_DOCUMENT_BYTES, MAX_REGISTRY_TYPES, REGISTRY_FORMAT,
+    RegistryError, RegistryPayload, RegistryProof, SCHEMA_ENGINE_VERSION, TypeDefinition,
+    TypeRegistryDocument, TypeStatus, VerifiedRegistry, registry_digest, sign_registry,
+    verify_baseline_registry, verify_registry,
+};
+pub use schema::{
+    FieldKind, FieldSchema, MAX_SCHEMA_ARRAY_ITEMS, MAX_SCHEMA_DEPTH, MAX_SCHEMA_FIELDS,
+    MAX_SCHEMA_PAYLOAD_BYTES, Schema, SchemaError,
 };
 pub use types::{
     AccessMode, EnvelopeClass, FlagError, MAX_MEDIA_GROUP_ITEMS, MEDIA_KIND_AUDIO,

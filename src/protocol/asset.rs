@@ -89,8 +89,9 @@ impl AssetSource {
         Ok(out)
     }
 
-    /// Decode and validate an exact `AssetSource` buffer.
-    pub fn parse(bytes: &[u8]) -> Result<Self, AssetError> {
+    /// Decode and validate one `AssetSource` from the start of `bytes`,
+    /// returning the source and the number of bytes consumed.
+    pub fn parse_prefix(bytes: &[u8]) -> Result<(Self, usize), AssetError> {
         let Some(&count_byte) = bytes.first() else {
             return Err(AssetError::Truncated);
         };
@@ -121,10 +122,16 @@ impl AssetSource {
             urls.push(url.to_owned());
             pos += len;
         }
-        if pos != bytes.len() {
+        Ok((Self { urls }, pos))
+    }
+
+    /// Decode and validate an exact `AssetSource` buffer.
+    pub fn parse(bytes: &[u8]) -> Result<Self, AssetError> {
+        let (source, used) = Self::parse_prefix(bytes)?;
+        if used != bytes.len() {
             return Err(AssetError::TrailingBytes);
         }
-        Ok(Self { urls })
+        Ok(source)
     }
 
     /// Deterministically expand entries into direct mirror URLs, HTTPS first.
