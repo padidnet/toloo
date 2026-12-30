@@ -628,12 +628,14 @@ fn registry_store_persists_atomically_and_keeps_rollback_copy() {
     assert_eq!(store.current().payload.epoch, 1);
 
     let (bytes2, digest2) = signed_registry(2, Some(baseline.digest));
-    let accepted = store.accept(&bytes2).unwrap();
+    let accepted = store.accept_with_identity(&bytes2, &TEST_IDENTITY).unwrap();
     assert_eq!(accepted.payload.epoch, 2);
     assert!(dir.join(REGISTRY_ACTIVE_FILE).exists());
     assert!(dir.join(REGISTRY_PREVIOUS_FILE).exists());
     assert!(matches!(
-        store.accept(&bytes2).unwrap_err(),
+        store
+            .accept_with_identity(&bytes2, &TEST_IDENTITY)
+            .unwrap_err(),
         RegistryStoreError::Registry(RegistryError::NotNewer)
     ));
 
@@ -646,7 +648,9 @@ fn registry_store_persists_atomically_and_keeps_rollback_copy() {
         reopened.accept_with_identity(&bytes3, &other_key().verifying_key().to_bytes()),
         Err(RegistryStoreError::Registry(RegistryError::WrongSigner))
     ));
-    reopened.accept(&bytes3).unwrap();
+    reopened
+        .accept_with_identity(&bytes3, &TEST_IDENTITY)
+        .unwrap();
     assert_eq!(reopened.current().payload.epoch, 3);
 
     let reopened_again = RegistryStore::open_with_identity(&dir, &TEST_IDENTITY).unwrap();
