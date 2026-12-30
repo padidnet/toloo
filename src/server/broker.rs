@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::api::ApiMessage;
+use crate::protocol::authority::AuthoritySet;
 use crate::server::api::{EnvelopeDisposition, RelayEngine, RelayEngineError};
 use crate::server::pool::PoolStats;
 use crate::server::quarantine::QuarantineStats;
@@ -139,6 +140,26 @@ impl StorageBrokerHandle {
             registry_dir,
             quarantine_path,
             developer_identity,
+        )?;
+        Self::start(engine)
+    }
+
+    /// Open persistent storage with an explicit role-scoped authority set.
+    pub fn open_with_authorities(
+        pool_path: impl AsRef<std::path::Path>,
+        capacity: u64,
+        registry_dir: impl AsRef<std::path::Path>,
+        quarantine_path: impl AsRef<std::path::Path>,
+        authorities: AuthoritySet,
+    ) -> Result<Self, BrokerError> {
+        let engine = RelayEngine::open_with_authorities(
+            pool_path,
+            capacity,
+            registry_dir,
+            quarantine_path,
+            crate::config::RELEASE_SIGNER,
+            crate::config::IDENTITY_ISSUER,
+            authorities,
         )?;
         Self::start(engine)
     }

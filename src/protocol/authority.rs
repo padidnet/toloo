@@ -152,6 +152,41 @@ impl AuthoritySet {
         Ok(warning)
     }
 
+    /// Normalize persisted key sets so the four built-in HQ keys are always
+    /// present and cannot be mislabeled as custom.
+    pub fn normalize_builtins(&mut self) {
+        let mut normalized = Vec::with_capacity(self.keys.len() + AuthorityRole::ALL.len());
+        for key in self.keys.drain(..) {
+            let built_in = key.role.builtin_key() == key.public_key;
+            let normalized_key = TrustedKey {
+                role: key.role,
+                public_key: key.public_key,
+                built_in,
+            };
+            if normalized.iter().any(|existing: &TrustedKey| {
+                existing.role == normalized_key.role
+                    && existing.public_key == normalized_key.public_key
+            }) {
+                continue;
+            }
+            normalized.push(normalized_key);
+        }
+        for role in AuthorityRole::ALL {
+            let builtin = role.builtin_key();
+            if !normalized
+                .iter()
+                .any(|key| key.role == role && key.public_key == builtin)
+            {
+                normalized.push(TrustedKey {
+                    role,
+                    public_key: builtin,
+                    built_in: true,
+                });
+            }
+        }
+        self.keys = normalized;
+    }
+
     /// Remove a custom key; built-in HQ keys are protected.
     pub fn remove(
         &mut self,

@@ -1963,3 +1963,142 @@ mod relay_policy {
         ));
     }
 }
+
+mod authority_relay {
+    use ed25519_dalek::SigningKey;
+    use toloo::api::encode_hex;
+    use toloo::protocol::authority::{AuthorityRole, AuthoritySet};
+    use toloo::protocol::directory::{DirectoryListing, ListingKind};
+    use toloo::protocol::envelope::build_statement_envelope;
+    use toloo::protocol::identity::IdentityKind;
+    use toloo::protocol::moderation::{
+        ModerationAction, ModerationActionHint, ModerationCategory, ModerationTargetKind,
+    };
+    use toloo::protocol::types::{TYPE_DIRECTORY_LISTING, TYPE_MODERATION_ACTION};
+    use toloo::server::{EnvelopeDisposition, RelayEngine};
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    #[test]
+    fn relay_verifies_custom_authority_role_keys_and_directory_sponsorships() {
+        let base = std::env::temp_dir().join(format!(
+            "toloo-authority-relay-{}-{}.dat",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pool_path = base.clone();
+        let registry_dir = base.with_extension("registry");
+        let quarantine_path = base.with_extension("quarantine");
+
+        let custom_moderator = key(31);
+        let custom_curator = key(32);
+        let mut authorities = AuthoritySet::with_builtin_hq();
+        let moderator_warning = authorities
+            .add_custom(
+                AuthorityRole::Moderator,
+                custom_moderator.verifying_key().to_bytes(),
+                &encode_hex(&custom_moderator.verifying_key().to_bytes()),
+            )
+            .unwrap();
+        assert!(moderator_warning.contains("Moderator"));
+        authorities
+            .add_custom(
+                AuthorityRole::DirectoryCurator,
+                custom_curator.verifying_key().to_bytes(),
+                &encode_hex(&custom_curator.verifying_key().to_bytes()),
+            )
+            .unwrap();
+
+        let mut relay = RelayEngine::open_with_authorities(
+            &pool_path,
+            1024 * 1024,
+            &registry_dir,
+            &quarantine_path,
+            crate::TEST_IDENTITY,
+            toloo::config::IDENTITY_ISSUER,
+            authorities,
+        )
+        .unwrap();
+        assert!(relay.authorities().is_trusted(
+            AuthorityRole::Moderator,
+            &custom_moderator.verifying_key().to_bytes()
+        ));
+
+        let timestamp = 1_800_000_000_000u64;
+        let now = timestamp + 1_000;
+        let action = ModerationAction {
+            target_kind: ModerationTargetKind::Pubkey,
+            target: [0x22; 32],
+            action: ModerationActionHint::HardBan,
+            category: ModerationCategory::Csam,
+            country_code: [0, 0],
+        };
+        let action_envelope = build_statement_envelope(
+            TYPE_MODERATION_ACTION,
+            1,
+            timestamp,
+            &action.encode().unwrap(),
+            &custom_moderator,
+        )
+        .unwrap();
+        assert!(matches!(
+            relay.accept_envelope(&action_envelope, now).unwrap(),
+            EnvelopeDisposition::Authoritative { .. }
+        ));
+        assert!(relay.banned_pubkeys().contains(&[0x22; 32]));
+
+        let listing = DirectoryListing {
+            listing_kind: ListingKind::Sponsored,
+            target: [0x77; 32],
+            title: "Curated Sponsored Room".to_owned(),
+            asset_hash: [0; 32],
+        };
+        let payload = listing.encode().unwrap();
+        let listing_envelope = build_statement_envelope(
+            TYPE_DIRECTORY_LISTING,
+            1,
+            timestamp,
+            &payload,
+            &custom_curator,
+        )
+        .unwrap();
+        assert!(matches!(
+            relay.accept_envelope(&listing_envelope, now).unwrap(),
+            EnvelopeDisposition::Authoritative { .. }
+        ));
+        assert_eq!(relay.directory_listings().len(), 1);
+        assert_eq!(relay.directory_listings()[0], listing);
+
+        // A relay/room cannot self-issue Sponsored without DirectoryCurator trust.
+        let forged = build_statement_envelope(
+            TYPE_DIRECTORY_LISTING,
+            1,
+            timestamp,
+            &payload,
+            &custom_moderator,
+        )
+        .unwrap();
+        assert!(relay.accept_envelope(&forged, now).is_err());
+        assert_eq!(relay.directory_listings().len(), 1);
+
+        // Sponsorship visibility rule.
+        assert!(toloo::protocol::directory::can_display_sponsored(
+            IdentityKind::Standard
+        ));
+        assert!(!toloo::protocol::directory::can_display_sponsored(
+            IdentityKind::Personal
+        ));
+
+        drop(relay);
+        let _ = std::fs::remove_file(&pool_path);
+        let _ = std::fs::remove_file(pool_path.with_extension("snap"));
+        let _ = std::fs::remove_file(&quarantine_path);
+        let _ = std::fs::remove_file(quarantine_path.with_extension("tmp"));
+        let _ = std::fs::remove_dir_all(&registry_dir);
+    }
+}

@@ -12,13 +12,17 @@ use crate::api::{
     RegistryApplyResult, RegistryGetRequest, RegistryTransfer, ValidationStatus, decode_hash32,
     decode_hex, encode_hex, local_hello,
 };
+use crate::protocol::authority::{AuthorityError, AuthorityRole, AuthoritySet, TrustedKey};
+use crate::protocol::directory::{DirectoryError, DirectoryListing, verify_directory_listing};
 use crate::protocol::envelope::{Envelope, EnvelopeError, FLAG_EPHEMERAL_NO_STORE};
 use crate::protocol::identity::{IdentityDirectory, IdentityError};
 use crate::protocol::moderation::{
     ModerationAction, ModerationActionHint, ModerationError, ModerationTargetKind, ModerationTier,
 };
 use crate::protocol::registry::verify_registry;
-use crate::protocol::types::{EnvelopeClass, TYPE_MODERATION_ACTION, TypeId};
+use crate::protocol::types::{
+    EnvelopeClass, TYPE_DIRECTORY_LISTING, TYPE_MODERATION_ACTION, TypeId,
+};
 use crate::protocol::validation::{ValidationError, parse_validated_envelope};
 use crate::server::pool::{PoolError, StoragePool};
 use crate::server::quarantine::{QuarantineError, QuarantineOutcome, QuarantineStore};
@@ -47,6 +51,8 @@ pub enum RelayEngineError {
     RegistryStore(RegistryStoreError),
     Identity(IdentityError),
     Moderation(ModerationError),
+    Authority(AuthorityError),
+    Directory(DirectoryError),
 }
 
 impl fmt::Display for RelayEngineError {
@@ -60,6 +66,8 @@ impl fmt::Display for RelayEngineError {
             Self::RegistryStore(error) => write!(f, "registry store error: {error}"),
             Self::Identity(error) => write!(f, "identity validation error: {error}"),
             Self::Moderation(error) => write!(f, "moderation error: {error}"),
+            Self::Authority(error) => write!(f, "authority verification error: {error}"),
+            Self::Directory(error) => write!(f, "directory validation error: {error}"),
         }
     }
 }
@@ -114,6 +122,18 @@ impl From<ModerationError> for RelayEngineError {
     }
 }
 
+impl From<AuthorityError> for RelayEngineError {
+    fn from(error: AuthorityError) -> Self {
+        Self::Authority(error)
+    }
+}
+
+impl From<DirectoryError> for RelayEngineError {
+    fn from(error: DirectoryError) -> Self {
+        Self::Directory(error)
+    }
+}
+
 const MAX_CACHED_HEADS: usize = 16;
 const MAX_CACHED_ARTIFACTS: usize = 16;
 const MAX_PENDING_ASSEMBLIES: usize = 64;
@@ -153,7 +173,9 @@ pub struct RelayEngine {
     software_version: String,
     developer_identity: [u8; 32],
     identity_issuer: [u8; 32],
+    authorities: AuthoritySet,
     identities: IdentityDirectory,
+    directory_listings: Vec<DirectoryListing>,
     moderation_actions: Vec<ModerationAction>,
     banned_pubkeys: BTreeSet<[u8; 32]>,
     blocked_hashes: BTreeSet<[u8; 32]>,
@@ -205,6 +227,43 @@ impl RelayEngine {
         developer_identity: [u8; 32],
         identity_issuer: [u8; 32],
     ) -> Result<Self, RelayEngineError> {
+        let mut authorities = AuthoritySet::with_builtin_hq();
+        if identity_issuer != crate::config::IDENTITY_ISSUER {
+            authorities.keys.push(TrustedKey {
+                role: AuthorityRole::IdentityIssuer,
+                public_key: identity_issuer,
+                built_in: false,
+            });
+        }
+        if developer_identity != crate::config::RELEASE_PUBLISHER {
+            authorities.keys.push(TrustedKey {
+                role: AuthorityRole::ReleasePublisher,
+                public_key: developer_identity,
+                built_in: false,
+            });
+        }
+        Self::open_with_authorities(
+            pool_path,
+            capacity,
+            registry_dir,
+            quarantine_path,
+            developer_identity,
+            identity_issuer,
+            authorities,
+        )
+    }
+
+    /// Open a relay engine with an explicit ReleaseSigner, IdentityIssuer
+    /// fallback key, and role-scoped [`AuthoritySet`].
+    pub fn open_with_authorities(
+        pool_path: impl AsRef<Path>,
+        capacity: u64,
+        registry_dir: impl AsRef<Path>,
+        quarantine_path: impl AsRef<Path>,
+        developer_identity: [u8; 32],
+        identity_issuer: [u8; 32],
+        authorities: AuthoritySet,
+    ) -> Result<Self, RelayEngineError> {
         let registry = RegistryStore::open_with_identity(registry_dir, &developer_identity)?;
         let pool_path = pool_path.as_ref();
         let snapshot_path = pool_path.with_extension("snap");
@@ -229,7 +288,9 @@ impl RelayEngine {
             software_version: env!("CARGO_PKG_VERSION").to_owned(),
             developer_identity,
             identity_issuer,
+            authorities,
             identities: IdentityDirectory::default(),
+            directory_listings: Vec::new(),
             moderation_actions: Vec::new(),
             banned_pubkeys: BTreeSet::new(),
             blocked_hashes: BTreeSet::new(),
@@ -265,6 +326,16 @@ impl RelayEngine {
     /// Offline verified Identity/affiliation directory.
     pub fn identities(&self) -> &IdentityDirectory {
         &self.identities
+    }
+
+    /// Configured role-scoped authority trust sets.
+    pub fn authorities(&self) -> &AuthoritySet {
+        &self.authorities
+    }
+
+    /// Verified DirectoryCurator listings accepted by this relay.
+    pub fn directory_listings(&self) -> &[DirectoryListing] {
+        &self.directory_listings
     }
 
     /// Applied Moderator-signed moderation actions.
@@ -331,21 +402,33 @@ impl RelayEngine {
                     }
                 }
                 Envelope::Identity(identity) => {
-                    let issuer = self.identity_issuer;
+                    let (issuer, requires_trust) = if identity.has_issuer() {
+                        (identity.issuer_pk, true)
+                    } else if identity.has_affiliation() {
+                        match self.identities.identity(&identity.org_pk) {
+                            Some(parent) if parent.has_issuer() => (parent.issuer_pk, true),
+                            _ => (self.identity_issuer, false),
+                        }
+                    } else {
+                        (self.identity_issuer, false)
+                    };
+                    if requires_trust {
+                        self.authorities
+                            .verify_role(AuthorityRole::IdentityIssuer, &issuer)?;
+                    }
                     self.identities.ingest(identity.clone(), &issuer, now_ms)?;
                 }
                 Envelope::Statement(statement) => {
                     statement.validate(now_ms)?;
                     statement.verify()?;
                     if statement.type_id == TYPE_MODERATION_ACTION {
-                        if statement.header.signer_pk != crate::config::MODERATOR {
-                            return Err(ModerationError::InvalidField(
-                                "moderation action not signed by Moderator",
-                            )
-                            .into());
-                        }
+                        self.authorities
+                            .verify_role(AuthorityRole::Moderator, &statement.header.signer_pk)?;
                         let action = ModerationAction::parse(statement.payload)?;
                         self.apply_moderation(action);
+                    } else if statement.type_id == TYPE_DIRECTORY_LISTING {
+                        let listing = verify_directory_listing(statement, &self.authorities)?;
+                        self.directory_listings.push(listing);
                     }
                 }
                 Envelope::Report(report) => {

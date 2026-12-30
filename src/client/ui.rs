@@ -19,15 +19,22 @@ use gpui_kit::{
     TextAlign, TextStyleRefinement, WeakEntity, Window, div, list, px, relative, uniform_list,
 };
 
-use crate::client::badges::badge_symbol;
+use crate::api::sparks::{EARNED_HOLD_MS, SparksError, SparksWalletDelta, SparksWalletSnapshot};
+use crate::client::badges::{AFFILIATE_MINI_BADGE_SVG, badge_color, badge_svg};
+use crate::client::sparks::ClientSparks;
 use crate::client::store::ChatStore;
 use crate::client::theme;
+use crate::protocol::authority::{AuthorityError, AuthorityRole, AuthoritySet};
 use crate::protocol::identity::IdentityKind;
 use crate::protocol::{BudgetStatus, ChatMode, measure_message_budget};
 
 const SIDEBAR_WIDTH: f32 = 312.0;
 const ROOM_ROW_HEIGHT: f32 = 78.0;
 const MESSAGE_HEIGHT_HINT: f32 = 54.0;
+const MOCK_SPARKS_SUBJECT: [u8; 32] = [0x24; 32];
+const MOCK_SERVER_TIME_MS: u64 = 1_800_000_000_000;
+const MOCK_CUSTOM_AUTHORITY_KEY: [u8; 32] = [0x5A; 32];
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Options for constructing the desktop client view.
 #[derive(Clone, Copy, Debug, Default)]
@@ -45,6 +52,10 @@ pub struct ChatView {
     selection_anchor: Option<u64>,
     chat_mode: ChatMode,
     budget: BudgetStatus,
+    wallet: ClientSparks,
+    authorities: AuthoritySet,
+    authority_warning: Option<String>,
+    show_mock_status: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -72,6 +83,16 @@ impl ChatView {
                 .placeholder("Write a message…")
                 .submit_on_enter(true)
         });
+
+        let (wallet, authorities, authority_warning) = if options.mock {
+            seed_mock_sparks_and_authorities()
+        } else {
+            (
+                ClientSparks::new([0; 32]),
+                AuthoritySet::with_builtin_hq(),
+                None,
+            )
+        };
 
         let initial_message_count = store
             .active_room_opt()
@@ -131,6 +152,10 @@ impl ChatView {
             selection_anchor: None,
             chat_mode,
             budget,
+            wallet,
+            authorities,
+            authority_warning,
+            show_mock_status: options.mock,
             _subscriptions: vec![subscription, key_interceptor],
         }
     }
@@ -150,6 +175,71 @@ impl ChatView {
         if self.store.set_identity_kind(kind) {
             cx.notify();
         }
+    }
+
+    /// Mock/cached Sparks wallet state (WSS snapshot + delta).
+    pub fn wallet(&self) -> &ClientSparks {
+        &self.wallet
+    }
+
+    /// Configured role-scoped authority trust set.
+    pub fn authorities(&self) -> &AuthoritySet {
+        &self.authorities
+    }
+
+    /// Last explicit role-scoped warning from adding a custom authority key.
+    pub fn authority_warning(&self) -> Option<&str> {
+        self.authority_warning.as_deref()
+    }
+
+    /// Apply a pushed WalletSnapshot and re-render.
+    pub fn apply_wallet_snapshot(
+        &mut self,
+        snapshot: &SparksWalletSnapshot,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SparksError> {
+        self.wallet.apply_snapshot(snapshot)?;
+        cx.notify();
+        Ok(())
+    }
+
+    /// Apply a pushed WalletDelta and re-render.
+    pub fn apply_wallet_delta(
+        &mut self,
+        delta: &SparksWalletDelta,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SparksError> {
+        self.wallet.apply_delta(delta)?;
+        cx.notify();
+        Ok(())
+    }
+
+    /// Add a custom third-party authority key, exposing the role-scoped
+    /// security warning in the UI.
+    pub fn add_custom_authority(
+        &mut self,
+        role: AuthorityRole,
+        public_key: [u8; 32],
+        key_hex: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<String, AuthorityError> {
+        let warning = self.authorities.add_custom(role, public_key, key_hex)?;
+        self.authority_warning = Some(warning.clone());
+        cx.notify();
+        Ok(warning)
+    }
+
+    /// Remove a custom authority key and clear the warning when successful.
+    pub fn remove_custom_authority(
+        &mut self,
+        role: AuthorityRole,
+        public_key: &[u8; 32],
+        cx: &mut Context<Self>,
+    ) -> Result<(), AuthorityError> {
+        self.authorities.remove(role, public_key)?;
+        self.authority_warning = None;
+        cx.notify();
+        Ok(())
     }
 
     /// The composer input state, exposed for IME and focus tests.
@@ -397,6 +487,119 @@ impl ChatView {
                     .child(badge("Mock", theme::accent_soft(), theme::accent())),
             )
             .child(div().flex_1().min_h_0().w_full().child(room_list))
+            .when(self.show_mock_status, |sidebar| {
+                sidebar.child(self.render_mock_status())
+            })
+    }
+
+    fn render_mock_status(&self) -> Div {
+        let wallet = &self.wallet.wallet;
+        let unlock_days = if wallet.earned_pending_sparks > 0
+            && wallet.earned_pending_unlock_at_ms > MOCK_SERVER_TIME_MS
+        {
+            wallet
+                .earned_pending_unlock_at_ms
+                .saturating_sub(MOCK_SERVER_TIME_MS)
+                .div_ceil(DAY_MS)
+                .max(1)
+        } else {
+            0
+        };
+        let unlock_label = if unlock_days > 0 {
+            format!("21-day hold · {unlock_days}d unlock")
+        } else {
+            "no pending hold".to_owned()
+        };
+        let mut panel = div()
+            .w_full()
+            .px(px(14.))
+            .py(px(10.))
+            .border_t_1()
+            .border_color(theme::border())
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .id("sparks-wallet")
+                    .test_support()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_soft())
+                                    .child("Sparks wallet · WSS cached"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(format!("seq {}", wallet.sequence)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("sparks-purchased")
+                                    .test_support()
+                                    .text_xs()
+                                    .text_color(theme::text_soft())
+                                    .child(format!("{} purchased", wallet.purchased_sparks)),
+                            )
+                            .child(
+                                div()
+                                    .id("sparks-earned-available")
+                                    .test_support()
+                                    .text_xs()
+                                    .text_color(theme::accent())
+                                    .child(format!("{} avail", wallet.earned_available_sparks)),
+                            )
+                            .child(
+                                div()
+                                    .id("sparks-earned-pending")
+                                    .test_support()
+                                    .text_xs()
+                                    .text_color(theme::warm())
+                                    .child(format!("{} pending", wallet.earned_pending_sparks)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("sparks-pending-unlock")
+                            .test_support()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(unlock_label),
+                    ),
+            );
+        if let Some(warning) = &self.authority_warning {
+            panel = panel.child(
+                div()
+                    .id("authority-warning")
+                    .test_support()
+                    .w_full()
+                    .rounded(px(8.))
+                    .bg(theme::warm_soft())
+                    .px(px(8.))
+                    .py(px(6.))
+                    .text_xs()
+                    .text_color(theme::warm())
+                    .child(warning.clone()),
+            );
+        }
+        panel
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> Div {
@@ -986,14 +1189,24 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
                         .child(author),
                 )
                 .when(sender_kind != IdentityKind::Standard, |row| {
+                    let badge_data = badge_svg(sender_kind).unwrap_or_default();
+                    let badge_tint = badge_color(sender_kind)
+                        .map(|hex| gpui_kit::rgb(hex).into())
+                        .unwrap_or_else(theme::accent);
                     row.child(
                         div()
                             .id(("identity-badge", ix))
                             .test_support()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::accent())
-                            .child(badge_symbol(sender_kind)),
+                            .flex()
+                            .items_center()
+                            .w(px(14.))
+                            .h(px(14.))
+                            .child(
+                                gpui_kit::svg()
+                                    .data(badge_data.as_bytes())
+                                    .size(px(14.))
+                                    .text_color(badge_tint),
+                            ),
                     )
                 })
                 .when(affiliate, |row| {
@@ -1001,10 +1214,16 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
                         div()
                             .id(("affiliate-badge", ix))
                             .test_support()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::warm())
-                            .child("↗"),
+                            .flex()
+                            .items_center()
+                            .w(px(12.))
+                            .h(px(12.))
+                            .child(
+                                gpui_kit::svg()
+                                    .data(AFFILIATE_MINI_BADGE_SVG.as_bytes())
+                                    .size(px(12.))
+                                    .text_color(theme::warm()),
+                            ),
                     )
                 })
                 .child(
@@ -1194,4 +1413,43 @@ fn badge(label: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> Div {
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .child(label)
+}
+
+fn seed_mock_sparks_and_authorities() -> (ClientSparks, AuthoritySet, Option<String>) {
+    let mut wallet = ClientSparks::new(MOCK_SPARKS_SUBJECT);
+    let unlock_at_ms = MOCK_SERVER_TIME_MS + EARNED_HOLD_MS;
+    wallet
+        .apply_snapshot(&SparksWalletSnapshot {
+            subject_pubkey: MOCK_SPARKS_SUBJECT,
+            wallet: crate::api::sparks::SparksWallet {
+                purchased_sparks: 500,
+                earned_available_sparks: 200,
+                earned_pending_sparks: 1_000,
+                earned_pending_unlock_at_ms: unlock_at_ms,
+                sequence: 1,
+            },
+            server_time_ms: MOCK_SERVER_TIME_MS,
+        })
+        .expect("deterministic mock wallet snapshot");
+    wallet
+        .apply_delta(&SparksWalletDelta {
+            subject_pubkey: MOCK_SPARKS_SUBJECT,
+            sequence: 2,
+            purchased_delta: 250,
+            earned_available_delta: 0,
+            earned_pending_delta: 500,
+            earned_pending_unlock_at_ms: Some(unlock_at_ms),
+        })
+        .expect("deterministic mock wallet delta");
+
+    let mut authorities = AuthoritySet::with_builtin_hq();
+    let key_hex = crate::api::encode_hex(&MOCK_CUSTOM_AUTHORITY_KEY);
+    let warning = authorities
+        .add_custom(
+            AuthorityRole::DirectoryCurator,
+            MOCK_CUSTOM_AUTHORITY_KEY,
+            &key_hex,
+        )
+        .expect("deterministic mock custom authority");
+    (wallet, authorities, Some(warning))
 }

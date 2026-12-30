@@ -1175,3 +1175,81 @@ mod badges {
         assert_eq!(AD_SPONSORED_LABEL, "Ad / Sponsored");
     }
 }
+
+mod authority_config {
+    use toloo::client::paths::ClientPaths;
+    use toloo::config::{
+        AuthorityConfigError, add_custom_authority, load_authorities, remove_authority,
+    };
+    use toloo::protocol::authority::{AuthorityError, AuthorityRole, AuthoritySet};
+
+    #[test]
+    fn persisted_authority_keys_keep_builtins_and_warn_on_custom_role_keys() {
+        let dir = std::env::temp_dir().join(format!(
+            "toloo-authorities-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("authorities.json");
+
+        let seeded = load_authorities(&path).unwrap();
+        assert_eq!(seeded, AuthoritySet::with_builtin_hq());
+        for role in AuthorityRole::ALL {
+            assert_eq!(seeded.keys_for(role).count(), 1);
+            assert!(seeded.is_trusted(role, &role.builtin_key()));
+        }
+
+        let custom = [0x33u8; 32];
+        let custom_hex = toloo::api::encode_hex(&custom);
+        let warning =
+            add_custom_authority(&path, AuthorityRole::DirectoryCurator, &custom_hex).unwrap();
+        assert!(warning.contains("DirectoryCurator"));
+        assert!(warning.contains(&custom_hex));
+        assert!(warning.contains("built-in Toloo HQ authority"));
+
+        let loaded = load_authorities(&path).unwrap();
+        assert!(loaded.is_trusted(AuthorityRole::DirectoryCurator, &custom));
+        assert!(!loaded.is_trusted(AuthorityRole::Moderator, &custom));
+        assert_eq!(loaded.keys_for(AuthorityRole::DirectoryCurator).count(), 2);
+        assert!(matches!(
+            add_custom_authority(&path, AuthorityRole::DirectoryCurator, &custom_hex),
+            Err(AuthorityConfigError::Authority(AuthorityError::Duplicate))
+        ));
+        assert!(matches!(
+            add_custom_authority(&path, AuthorityRole::Moderator, "not-hex"),
+            Err(AuthorityConfigError::InvalidKeyHex)
+        ));
+        assert!(matches!(
+            remove_authority(
+                &path,
+                AuthorityRole::Moderator,
+                &toloo::api::encode_hex(&AuthorityRole::Moderator.builtin_key())
+            ),
+            Err(AuthorityConfigError::Authority(
+                AuthorityError::BuiltinCannotBeRemoved
+            ))
+        ));
+        remove_authority(&path, AuthorityRole::DirectoryCurator, &custom_hex).unwrap();
+        let reloaded = load_authorities(&path).unwrap();
+        assert!(!reloaded.is_trusted(AuthorityRole::DirectoryCurator, &custom));
+        assert_eq!(
+            reloaded.keys_for(AuthorityRole::DirectoryCurator).count(),
+            1
+        );
+
+        let home = dir.clone().into_os_string();
+        let paths = ClientPaths::discover_with(|key| match key {
+            "HOME" => Some(home.clone()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(paths.authorities_path().ends_with("authorities.json"));
+        assert!(paths.authorities_path().starts_with(&paths.config_dir));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

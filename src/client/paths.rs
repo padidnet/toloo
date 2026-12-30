@@ -155,6 +155,11 @@ impl ClientPaths {
         self.data_dir.join(DATABASE_FILE_NAME)
     }
 
+    /// Persisted authority trust configuration file.
+    pub fn authorities_path(&self) -> PathBuf {
+        self.config_dir.join(crate::config::AUTHORITIES_FILE)
+    }
+
     /// Create all configured directories with user-private permissions where
     /// supported.
     pub fn ensure_directories(&self) -> Result<(), PathError> {

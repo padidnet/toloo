@@ -56,3 +56,119 @@ pub const RELEASE_PROOF_FILE: &str = "release-head.sig";
 pub const UPSTREAM_URL_ENV: &str = "TOLOO_UPSTREAM_URL";
 /// Environment variable for a comma-separated mirror URL list at runtime.
 pub const MIRROR_URLS_ENV: &str = "TOLOO_MIRROR_URLS";
+
+pub use crate::protocol::authority::AuthoritySet;
+
+/// File name for persisted per-user/relay authority trust configuration.
+pub const AUTHORITIES_FILE: &str = "authorities.json";
+
+/// Errors loading or updating persisted authority configuration.
+#[derive(Debug)]
+pub enum AuthorityConfigError {
+    Io {
+        path: std::path::PathBuf,
+        error: std::io::Error,
+    },
+    Json(String),
+    InvalidKeyHex,
+    Authority(crate::protocol::authority::AuthorityError),
+}
+
+impl core::fmt::Display for AuthorityConfigError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Io { path, error } => {
+                write!(
+                    f,
+                    "cannot access authority config {}: {error}",
+                    path.display()
+                )
+            }
+            Self::Json(message) => write!(f, "invalid authority config JSON: {message}"),
+            Self::InvalidKeyHex => f.write_str("authority key must be 32 bytes of lowercase hex"),
+            Self::Authority(error) => write!(f, "authority config error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for AuthorityConfigError {}
+
+impl From<crate::protocol::authority::AuthorityError> for AuthorityConfigError {
+    fn from(error: crate::protocol::authority::AuthorityError) -> Self {
+        Self::Authority(error)
+    }
+}
+
+/// Load an [`AuthoritySet`] from `path`, seeding built-in HQ keys when absent.
+pub fn load_authorities(path: &std::path::Path) -> Result<AuthoritySet, AuthorityConfigError> {
+    if !path.exists() {
+        return Ok(AuthoritySet::with_builtin_hq());
+    }
+    let text = std::fs::read_to_string(path).map_err(|error| AuthorityConfigError::Io {
+        path: path.to_path_buf(),
+        error,
+    })?;
+    let mut authorities: AuthoritySet = serde_json::from_str(&text)
+        .map_err(|error| AuthorityConfigError::Json(error.to_string()))?;
+    authorities.normalize_builtins();
+    Ok(authorities)
+}
+
+/// Persist an [`AuthoritySet`] as pretty JSON.
+pub fn save_authorities(
+    path: &std::path::Path,
+    authorities: &AuthoritySet,
+) -> Result<(), AuthorityConfigError> {
+    let mut normalized = authorities.clone();
+    normalized.normalize_builtins();
+    let json = serde_json::to_string_pretty(&normalized)
+        .map_err(|error| AuthorityConfigError::Json(error.to_string()))?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|error| AuthorityConfigError::Io {
+            path: parent.to_path_buf(),
+            error,
+        })?;
+    }
+    std::fs::write(path, format!("{json}\n")).map_err(|error| AuthorityConfigError::Io {
+        path: path.to_path_buf(),
+        error,
+    })
+}
+
+/// Parse a 32-byte authority public key from strict lowercase hex.
+pub fn parse_authority_key(hex: &str) -> Result<[u8; 32], AuthorityConfigError> {
+    let bytes = crate::api::decode_hex(hex, "authority_public_key")
+        .map_err(|_| AuthorityConfigError::InvalidKeyHex)?;
+    bytes
+        .try_into()
+        .map_err(|_| AuthorityConfigError::InvalidKeyHex)
+}
+
+/// Add a custom third-party authority key to the config file, returning the
+/// explicit role-scoped warning string.
+pub fn add_custom_authority(
+    path: &std::path::Path,
+    role: crate::protocol::authority::AuthorityRole,
+    key_hex: &str,
+) -> Result<String, AuthorityConfigError> {
+    let public_key = parse_authority_key(key_hex)?;
+    let canonical = crate::api::encode_hex(&public_key);
+    let mut authorities = load_authorities(path)?;
+    let warning = authorities.add_custom(role, public_key, &canonical)?;
+    save_authorities(path, &authorities)?;
+    Ok(warning)
+}
+
+/// Remove a custom third-party authority key from the config file.
+pub fn remove_authority(
+    path: &std::path::Path,
+    role: crate::protocol::authority::AuthorityRole,
+    key_hex: &str,
+) -> Result<(), AuthorityConfigError> {
+    let public_key = parse_authority_key(key_hex)?;
+    let mut authorities = load_authorities(path)?;
+    authorities.remove(role, &public_key)?;
+    save_authorities(path, &authorities)
+}

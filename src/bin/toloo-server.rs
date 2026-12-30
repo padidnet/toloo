@@ -39,6 +39,7 @@ Options:
   --profile <server|router>          Device-slot profile (default: server)
   --max-devices-per-identity <n>     Override device-slot limit (default: 4 / 2)
   --allowed-pks <pks>                Comma-separated allowed public keys (private relay; filters flags & 0x20)
+  --authorities <path>               Authority trust JSON file (default: built-in HQ keys)
   --tui                              Show the ratatui operator dashboard
   --out <path>                       keygen output file (default: relay.key)
   -h, --help                         Show this help
@@ -55,6 +56,7 @@ struct Options {
     profile: RouterProfile,
     max_devices: Option<usize>,
     allowed_pks: Option<String>,
+    authorities: Option<PathBuf>,
     tui: bool,
     out: Option<PathBuf>,
 }
@@ -71,6 +73,7 @@ impl Default for Options {
             profile: RouterProfile::Server,
             max_devices: None,
             allowed_pks: None,
+            authorities: None,
             tui: false,
             out: None,
         }
@@ -186,6 +189,9 @@ fn parse_command() -> Result<Command, String> {
                 );
             }
             "--allowed-pks" => options.allowed_pks = Some(next_value(&mut iter, "--allowed-pks")?),
+            "--authorities" => {
+                options.authorities = Some(PathBuf::from(next_value(&mut iter, "--authorities")?));
+            }
             "--out" => options.out = Some(PathBuf::from(next_value(&mut iter, "--out")?)),
             other => return Err(format!("unknown option `{other}`")),
         }
@@ -247,13 +253,27 @@ fn run_daemon(options: Options) -> Result<(), String> {
 
     let registry_dir = options.pool.with_extension("registry");
     let quarantine_path = options.pool.with_extension("quarantine");
-    let broker = StorageBrokerHandle::open(
-        &options.pool,
-        options.capacity,
-        &registry_dir,
-        &quarantine_path,
-    )
-    .map_err(|error| error.to_string())?;
+    let broker = match &options.authorities {
+        Some(path) => {
+            let authorities =
+                toloo::config::load_authorities(path).map_err(|error| error.to_string())?;
+            StorageBrokerHandle::open_with_authorities(
+                &options.pool,
+                options.capacity,
+                &registry_dir,
+                &quarantine_path,
+                authorities,
+            )
+            .map_err(|error| error.to_string())?
+        }
+        None => StorageBrokerHandle::open(
+            &options.pool,
+            options.capacity,
+            &registry_dir,
+            &quarantine_path,
+        )
+        .map_err(|error| error.to_string())?,
+    };
     let broker_stats = broker.stats().map_err(|error| error.to_string())?;
     let router = Router::for_profile(options.profile, options.max_devices);
     let mut supervisor = Supervisor::new(30_000);

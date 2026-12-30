@@ -889,7 +889,7 @@ fn generate_room(room_id: usize, pack: &LanguagePack, variant: usize, kind: Room
         } else {
             IdentityKind::Standard
         };
-        let affiliate = room_id == 0 && index == 1;
+        let affiliate = room_id == 0 && index % 6 == 1;
         messages.push(Message {
             id: room_id as u64 * 1000 + index as u64 + 1,
             author: SharedString::from(author),

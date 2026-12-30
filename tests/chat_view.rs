@@ -730,3 +730,121 @@ fn sponsored_badge_renders_for_standard_and_hides_for_verified_identity(cx: &mut
         .unwrap();
     assert!(sponsored_hidden);
 }
+
+#[gpui_kit::test]
+fn mock_corpus_renders_svg_identity_and_affiliate_badges(cx: &mut TestAppContext) {
+    let (handle, _view) = mount(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            observed_rows(window, "identity-badge") >= 5,
+            "expected SVG identity badges for all visible non-standard kinds"
+        );
+        assert!(
+            observed_rows(window, "affiliate-badge") >= 1,
+            "expected the Depth-3 affiliate mini-badge on a visible message"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn mock_wallet_and_custom_authority_warning_render_and_update(cx: &mut TestAppContext) {
+    use toloo::api::sparks::{EARNED_HOLD_MS, SparksWalletDelta};
+    use toloo::protocol::authority::AuthorityRole;
+
+    let (handle, view) = mount(cx);
+    cx.update(|cx| {
+        let view = view.read(cx);
+        assert_eq!(view.wallet().wallet.purchased_sparks, 750);
+        assert_eq!(view.wallet().wallet.earned_available_sparks, 200);
+        assert_eq!(view.wallet().wallet.earned_pending_sparks, 1_500);
+        assert_eq!(
+            view.wallet().wallet.earned_pending_unlock_at_ms,
+            1_800_000_000_000 + EARNED_HOLD_MS
+        );
+        assert_eq!(view.wallet().wallet.sequence, 2);
+        assert_eq!(
+            view.authorities()
+                .keys_for(AuthorityRole::DirectoryCurator)
+                .count(),
+            2
+        );
+        let warning = view.authority_warning().expect("custom authority warning");
+        assert!(warning.contains("DirectoryCurator"));
+        assert!(warning.contains("verify the key fingerprint"));
+    });
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for id in [
+            "sparks-wallet",
+            "sparks-purchased",
+            "sparks-earned-available",
+            "sparks-earned-pending",
+            "sparks-pending-unlock",
+            "authority-warning",
+        ] {
+            assert!(window.find(id).visible(), "{id} should be visible");
+        }
+        let texts = gpui_kit::base::test_support::texts(window);
+        let visible = texts
+            .iter()
+            .filter(|snapshot| snapshot.visible())
+            .map(|snapshot| snapshot.text())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(visible.contains("750 purchased"), "{visible}");
+        assert!(visible.contains("200 avail"), "{visible}");
+        assert!(visible.contains("1500 pending"), "{visible}");
+        assert!(visible.contains("21-day hold"), "{visible}");
+        assert!(visible.contains("DirectoryCurator"), "{visible}");
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.apply_wallet_delta(
+                &SparksWalletDelta {
+                    subject_pubkey: [0x24; 32],
+                    sequence: 3,
+                    purchased_delta: -50,
+                    earned_available_delta: 25,
+                    earned_pending_delta: 0,
+                    earned_pending_unlock_at_ms: None,
+                },
+                cx,
+            )
+            .unwrap();
+            let key = [0x66; 32];
+            let key_hex = toloo::api::encode_hex(&key);
+            let warning = view
+                .add_custom_authority(AuthorityRole::Moderator, key, &key_hex, cx)
+                .unwrap();
+            assert!(warning.contains("Moderator"));
+            view.remove_custom_authority(AuthorityRole::Moderator, &key, cx)
+                .unwrap();
+            assert_eq!(view.authority_warning(), None);
+        });
+        let view = view.read(cx);
+        assert_eq!(view.wallet().wallet.purchased_sparks, 700);
+        assert_eq!(view.wallet().wallet.earned_available_sparks, 225);
+        assert_eq!(view.wallet().wallet.sequence, 3);
+    });
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("sparks-purchased").visible());
+        assert!(window.try_find("authority-warning").is_none());
+        let texts = gpui_kit::base::test_support::texts(window);
+        let visible = texts
+            .iter()
+            .filter(|snapshot| snapshot.visible())
+            .map(|snapshot| snapshot.text())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(visible.contains("700 purchased"), "{visible}");
+        assert!(visible.contains("225 avail"), "{visible}");
+    })
+    .unwrap();
+}
