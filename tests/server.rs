@@ -1261,7 +1261,8 @@ mod m5 {
                             room_or_tag: [0x99; 32],
                             ..Default::default()
                         };
-                        let payload = message_payload(&index.to_le_bytes());
+                        let label = index.to_string();
+                        let payload = message_payload(label.as_bytes());
                         let bytes =
                             build_depth1_envelope(&mut header, &payload, &worker_key, 0).unwrap();
                         core_ids.push(parse_envelope(&bytes).unwrap().id());
