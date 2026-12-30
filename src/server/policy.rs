@@ -57,6 +57,9 @@ impl PrivateRelayPolicy {
         }
         let type_id = u16::from_le_bytes([envelope[0], envelope[1]]);
         let class = EnvelopeClass::from_type_id(type_id);
+        let Some(allowed) = &self.allowed_pks else {
+            return true;
+        };
         if class == Some(EnvelopeClass::Event) {
             if envelope.len() < 4 {
                 return false;
@@ -66,9 +69,6 @@ impl PrivateRelayPolicy {
                 return false;
             }
         }
-        let Some(allowed) = &self.allowed_pks else {
-            return true;
-        };
         let signer = match class {
             Some(EnvelopeClass::Event) => {
                 envelope.get(EVENT_SENDER_OFFSET..EVENT_SENDER_OFFSET + 32)
