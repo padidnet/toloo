@@ -284,11 +284,12 @@ impl IdentityRecord {
         if org_pk_present != self.has_affiliation() {
             return Err(IdentityError::InvalidField("org presence"));
         }
-        if self.has_affiliation() {
-            if self.affiliate_expires_at_ms == 0 {
-                return Err(IdentityError::InvalidField("affiliate_expires_at_ms"));
-            }
-        } else if self.affiliate_slot != 0 || self.affiliate_expires_at_ms != 0 {
+        if self.has_affiliation() && self.affiliate_expires_at_ms == 0 {
+            return Err(IdentityError::InvalidField("affiliate_expires_at_ms"));
+        }
+        if !self.has_affiliation()
+            && (self.affiliate_slot != 0 || self.affiliate_expires_at_ms != 0)
+        {
             return Err(IdentityError::InvalidField(
                 "affiliate fields on unaffiliated identity",
             ));
