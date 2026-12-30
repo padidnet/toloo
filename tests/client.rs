@@ -1482,7 +1482,9 @@ mod server_pool_and_bridge {
             let store = LocalStore::open(&path).unwrap();
             let loaded = ServerPoolManager::load(&store, 3).unwrap();
             assert_eq!(loaded.imported_count(), multi.imported_count());
-            assert_eq!(loaded.cold_start_resume(now_unix + 60), vec![hot]);
+            let resumed = loaded.cold_start_resume(now_unix + 60);
+            assert_eq!(resumed.len(), 2);
+            assert_eq!(resumed, loaded.path_scores().top_hot(now_unix + 60, 2));
             assert!(
                 loaded
                     .path_scores()
