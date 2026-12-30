@@ -14,6 +14,7 @@ use crate::protocol::envelope::{Envelope, EnvelopeError};
 use crate::protocol::identity::IdentityError;
 use crate::protocol::registry::VerifiedRegistry;
 use crate::protocol::sequencing::{MergeEnvelope, RoomSequence, SequenceError, tail_first_slice};
+use crate::protocol::validation::parse_validated_envelope;
 
 /// Default per-room ring buffer capacity for sequenced sync records.
 pub const DEFAULT_SYNC_RING_CAPACITY: usize = 256;
