@@ -1354,7 +1354,7 @@ mod server_pool_and_bridge {
                 ],
                 s1: 15,
                 s2: 20,
-                junk_count: 1,
+                junk_count: 2,
                 junk_min: 64,
                 junk_max: 128,
                 mimic: MimicTemplate::Quic,
@@ -1626,7 +1626,7 @@ mod server_pool_and_bridge {
         assert_eq!(priorities[3], BridgePriority::Tail);
         assert_eq!(sorted[3].eid, tail_new.eid, "newest tail first");
         assert_eq!(sorted[4].eid, tail_old.eid);
-        assert!(sorted[0].timestamp_ms <= sorted[1].timestamp_ms);
+        assert!(sorted[0].timestamp_ms >= sorted[1].timestamp_ms);
 
         let plan = bridge.plan_refill([0x99; 32], &candidates).unwrap();
         assert_eq!(plan.selected_eids.len(), 5);
