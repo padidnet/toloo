@@ -1,8 +1,6 @@
 //! Tail-first sync slice, range/eid fetch, gap reset, refill batch, and
 //! partition-healing merge API message types.
 
-use serde::{Deserialize, Serialize};
-
 use crate::api::ApiError;
 use crate::api::transfer::{MAX_API_CHUNK_BYTES, decode_hex};
 use crate::protocol::MAX_REPORT_ENVELOPE_BYTES;
