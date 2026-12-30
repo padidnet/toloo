@@ -382,8 +382,10 @@ mod envelope {
             parse_event_envelope(&bytes[..EVENT_HEADER_BYTES - 1]).unwrap_err(),
             EnvelopeError::TooShort
         );
+        let mut too_long = vec![0u8; MAX_ENVELOPE_BYTES + 1];
+        too_long[..2].copy_from_slice(&TYPE_MESSAGE.to_le_bytes());
         assert_eq!(
-            parse_envelope(&vec![0u8; MAX_ENVELOPE_BYTES + 1]).unwrap_err(),
+            parse_envelope(&too_long).unwrap_err(),
             EnvelopeError::TooLong
         );
         let too_big_payload = vec![0u8; EVENT_MAX_PAYLOAD_BYTES + 1];
