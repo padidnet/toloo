@@ -46,6 +46,7 @@ Options:
   --hot-max-bytes <bytes>            Hot pool compaction threshold (default: 256 MiB)
   --no-archive                       Disable cold archive compaction (router profile does this)
   --no-push                          Disable stateless wake-up push gateway delivery
+  --metrics                          Enable per-operation server cost accounting
   --tui                              Show the ratatui operator dashboard
   --out <path>                       keygen output file (default: relay.key)
   -h, --help                         Show this help
@@ -69,6 +70,7 @@ struct Options {
     hot_retention_hours: Option<u64>,
     hot_max_bytes: Option<u64>,
     no_archive: bool,
+    metrics: bool,
     tui: bool,
     out: Option<PathBuf>,
 }
@@ -92,6 +94,7 @@ impl Default for Options {
             hot_retention_hours: None,
             hot_max_bytes: None,
             no_archive: false,
+            metrics: false,
             tui: false,
             out: None,
         }
@@ -179,6 +182,7 @@ fn parse_command() -> Result<Command, String> {
             "--tui" => options.tui = true,
             "--no-push" => options.no_push = true,
             "--no-archive" => options.no_archive = true,
+            "--metrics" => options.metrics = true,
             "--config" => {
                 options.config = PathBuf::from(next_value(&mut iter, "--config")?);
             }
@@ -307,6 +311,7 @@ fn run_daemon(options: Options) -> Result<(), String> {
     if options.no_archive || options.profile == RouterProfile::Router {
         tiered.enabled = false;
     }
+    tiered.metrics_enabled = options.metrics;
     let authorities = match &options.authorities {
         Some(path) => Some(toloo::config::load_authorities(path).map_err(|e| e.to_string())?),
         None => None,
@@ -409,6 +414,9 @@ fn run_daemon(options: Options) -> Result<(), String> {
             if compact_ticks >= 60 {
                 compact_ticks = 0;
                 let _ = maintenance_shared.broker.compact(now);
+                if let Ok(Some(counter)) = maintenance_shared.broker.metrics_snapshot() {
+                    eprintln!("toloo-server metrics: {}", counter.summary());
+                }
             }
         }
     });

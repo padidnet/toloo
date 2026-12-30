@@ -33,6 +33,7 @@ use crate::protocol::types::{
 };
 use crate::protocol::validation::{ValidationError, parse_validated_envelope};
 use crate::server::archive::{RoomHistoryCursor, TieredConfig};
+use crate::server::metrics::CostCounter;
 use crate::server::policy::{RoomSeedingError, RoomSeedingPolicy};
 use crate::server::pool::{CompactionReport, PoolError, StoragePool};
 use crate::server::push::{PushError, PushManager};
@@ -453,6 +454,15 @@ impl RelayEngine {
     /// Run tiered hot->archive compaction on the broker-owned pool.
     pub fn compact_storage(&mut self, now_ms: u64) -> Result<CompactionReport, RelayEngineError> {
         Ok(self.pool.compact(now_ms)?)
+    }
+
+    /// Cost-accounting snapshot when metrics are enabled.
+    pub fn metrics_snapshot(&self) -> Option<CostCounter> {
+        self.pool.metrics_snapshot()
+    }
+
+    pub fn reset_metrics(&self) {
+        self.pool.reset_metrics();
     }
 
     /// Ingest a sequenced room envelope into the sync ring and log.

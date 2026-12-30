@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::protocol::envelope::MAX_REPORT_ENVELOPE_BYTES;
 use crate::protocol::{compress_with_dictionary, decompress_with_dictionary};
+use crate::server::metrics::Metrics;
 
 /// Milliseconds in one UTC archive bucket day.
 pub const ARCHIVE_DAY_MS: u64 = 86_400_000;
@@ -76,6 +77,7 @@ impl Default for TieredConfig {
             chunk_target_bytes: DEFAULT_ARCHIVE_CHUNK_BYTES,
             compress: true,
             cache_bytes: DEFAULT_ARCHIVE_CACHE_BYTES,
+            metrics_enabled: false,
         }
     }
 }
@@ -92,6 +94,7 @@ impl TieredConfig {
             compress: true,
             cache_bytes: DEFAULT_ARCHIVE_CACHE_BYTES,
             archive_dir: None,
+            metrics_enabled: false,
         }
     }
 
@@ -491,10 +494,15 @@ pub struct ArchiveStore {
     manifest: ArchiveManifest,
     next_segment_id: u64,
     cache: Mutex<ArchiveCache>,
+    metrics: Option<Arc<Metrics>>,
 }
 
 impl ArchiveStore {
-    pub fn open(pool_path: &Path, config: &TieredConfig) -> Result<Self, ArchiveError> {
+    pub fn open(
+        pool_path: &Path,
+        config: &TieredConfig,
+        metrics: Option<Arc<Metrics>>,
+    ) -> Result<Self, ArchiveError> {
         let archive_dir = config.archive_dir_for(pool_path);
         let manifest_path = archive_dir.join("manifest.idx");
         let manifest = ArchiveManifest::load(&manifest_path)?;
@@ -511,6 +519,7 @@ impl ArchiveStore {
             manifest,
             next_segment_id,
             cache: Mutex::new(ArchiveCache::new(config.cache_bytes)),
+            metrics,
         })
     }
 
@@ -592,6 +601,7 @@ impl ArchiveStore {
                         segment_id,
                         bucket_day,
                         self.config.compress,
+                        self.metrics.clone(),
                     )?);
                 }
                 writer
@@ -748,10 +758,28 @@ impl ArchiveStore {
         let mut stored = vec![0u8; footer.stored_len as usize];
         file.read_exact(&mut stored)?;
         let raw_len = footer.raw_len as usize;
+        if let Some(metrics) = &self.metrics {
+            metrics.update(|counter| {
+                counter.requests = counter.requests.saturating_add(1);
+                counter.disk_read_bytes = counter
+                    .disk_read_bytes
+                    .saturating_add(footer.stored_len as u64);
+                counter.allocations = counter
+                    .allocations
+                    .saturating_add(footer.stored_len as u64 + raw_len as u64);
+                counter.syscalls = counter.syscalls.saturating_add(2);
+            });
+        }
         if raw_len == 0 || raw_len > 32 * 1024 * 1024 {
             return Err(ArchiveError::Corrupt("chunk raw length"));
         }
         let raw = if segment.flags & FLAG_COMPRESSED != 0 {
+            if let Some(metrics) = &self.metrics {
+                metrics.update(|counter| {
+                    counter.zstd_decompress_bytes =
+                        counter.zstd_decompress_bytes.saturating_add(raw_len as u64);
+                });
+            }
             decompress_with_dictionary(&stored, raw_len)
                 .map_err(|_| ArchiveError::Corrupt("chunk decompression"))?
         } else {
@@ -814,6 +842,7 @@ struct SegmentWriter {
     min_timestamp_ms: u64,
     max_timestamp_ms: u64,
     record_count: u64,
+    metrics: Option<Arc<Metrics>>,
 }
 
 impl SegmentWriter {
@@ -822,6 +851,7 @@ impl SegmentWriter {
         segment_id: u64,
         bucket_day: i64,
         compress: bool,
+        metrics: Option<Arc<Metrics>>,
     ) -> Result<Self, ArchiveError> {
         let file_name = format!("archive-{segment_id:012}.dat");
         let final_path = archive_dir.join(&file_name);
@@ -854,6 +884,7 @@ impl SegmentWriter {
             min_timestamp_ms: u64::MAX,
             max_timestamp_ms: 0,
             record_count: 0,
+            metrics,
         })
     }
 
@@ -895,6 +926,13 @@ impl SegmentWriter {
         }
         let raw_len = u32::try_from(raw.len()).map_err(|_| ArchiveError::Corrupt("chunk size"))?;
         let stored = if self.flags & FLAG_COMPRESSED != 0 {
+            if let Some(metrics) = &self.metrics {
+                metrics.update(|counter| {
+                    counter.zstd_compress_bytes =
+                        counter.zstd_compress_bytes.saturating_add(raw.len() as u64);
+                    counter.allocations = counter.allocations.saturating_add(raw.len() as u64);
+                });
+            }
             compress_with_dictionary(&raw)
                 .map_err(|_| ArchiveError::Corrupt("chunk compression"))?
         } else {

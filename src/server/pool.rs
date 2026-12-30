@@ -28,6 +28,7 @@ use crate::server::archive::{
     begin_compaction_transaction, commit_staged_manifest, finalize_compaction_transaction,
     recover_compaction, swap_compact_pool, write_manifest_staged,
 };
+use crate::server::metrics::{CostCounter, CostTimer, Metrics};
 
 const DEFAULT_CAPACITY: u64 = 64 * 1024 * 1024;
 const DEFAULT_CHECKPOINT_EVERY: u64 = 1024;
@@ -226,6 +227,7 @@ pub struct StoragePool {
     path: PathBuf,
     tiered: TieredConfig,
     archive: ArchiveStore,
+    metrics: Option<std::sync::Arc<Metrics>>,
 }
 
 impl StoragePool {
@@ -311,7 +313,10 @@ impl StoragePool {
             file.set_len(capacity)?;
         }
         let mmap = unsafe { MmapOptions::new().len(capacity as usize).map_mut(&file)? };
-        let archive = ArchiveStore::open(&path, &tiered)?;
+        let metrics = tiered
+            .metrics_enabled
+            .then(|| std::sync::Arc::new(Metrics::new()));
+        let archive = ArchiveStore::open(&path, &tiered, metrics.clone())?;
 
         let mut pool = Self {
             _file: file,
@@ -326,6 +331,7 @@ impl StoragePool {
             path,
             tiered,
             archive,
+            metrics,
         };
         if !pool.load_snapshot() {
             pool.rebuild_index_from_pool()?;
@@ -469,6 +475,20 @@ impl StoragePool {
         &self.tiered
     }
 
+    pub fn metrics(&self) -> Option<&std::sync::Arc<Metrics>> {
+        self.metrics.as_ref()
+    }
+
+    pub fn metrics_snapshot(&self) -> Option<CostCounter> {
+        self.metrics.as_ref().map(|metrics| metrics.snapshot())
+    }
+
+    pub fn reset_metrics(&self) {
+        if let Some(metrics) = &self.metrics {
+            metrics.reset();
+        }
+    }
+
     pub fn archive_manifest(&self) -> &[ArchiveManifestEntry] {
         self.archive.manifest()
     }
@@ -489,6 +509,18 @@ impl StoragePool {
     /// immutable archive segments. Random-date access only touches the matching
     /// day footer plus one compressed chunk per room segment.
     pub fn room_slice(
+        &self,
+        room_or_tag: &[u8; 32],
+        before: Option<RoomHistoryCursor>,
+        limit: usize,
+    ) -> Result<RoomHistoryPage, PoolError> {
+        let timer = CostTimer::start(self.metrics.as_ref());
+        let result = self.room_slice_inner(room_or_tag, before, limit);
+        timer.finish(result.is_err());
+        result
+    }
+
+    fn room_slice_inner(
         &self,
         room_or_tag: &[u8; 32],
         before: Option<RoomHistoryCursor>,
@@ -518,6 +550,13 @@ impl StoragePool {
         }
         let has_more = records.len() > limit;
         records.truncate(limit);
+        if let Some(metrics) = &self.metrics {
+            metrics.update(|counter| {
+                counter.envelope_rebuilds = counter
+                    .envelope_rebuilds
+                    .saturating_add(records.len() as u64);
+            });
+        }
         Ok(RoomHistoryPage { records, has_more })
     }
 
@@ -575,6 +614,29 @@ impl StoragePool {
 
     /// Compaction entry with optional crash-injection stage for recovery tests.
     pub fn compact_with_fault(
+        &mut self,
+        now_ms: u64,
+        fault: Option<CompactionFault>,
+    ) -> Result<CompactionReport, PoolError> {
+        let timer = CostTimer::start(self.metrics.as_ref());
+        let result = self.compact_with_fault_inner(now_ms, fault);
+        if let Some(metrics) = &self.metrics {
+            if let Ok(report) = &result {
+                metrics.update(|counter| {
+                    counter.disk_read_bytes = counter
+                        .disk_read_bytes
+                        .saturating_add(self.data_end.min(self.capacity));
+                    counter.disk_write_bytes = counter
+                        .disk_write_bytes
+                        .saturating_add(report.retained_hot_bytes);
+                });
+            }
+        }
+        timer.finish(result.is_err());
+        result
+    }
+
+    fn compact_with_fault_inner(
         &mut self,
         now_ms: u64,
         fault: Option<CompactionFault>,

@@ -2897,6 +2897,7 @@ mod tiered_storage {
             chunk_target_bytes: 4096,
             compress: true,
             cache_bytes: 1024 * 1024,
+            metrics_enabled: false,
         };
         let old1 = make_envelope(&author, room, old_ts, "old message one");
         let old2 = make_envelope(&author, room, old_ts + 1234, "old message two");
@@ -3030,6 +3031,7 @@ mod tiered_storage {
             chunk_target_bytes: 4096,
             compress: true,
             cache_bytes: 256 * 1024,
+            metrics_enabled: false,
         };
         let mut pool =
             StoragePool::open_tiered(&pool_path, 4 * 1024 * 1024, None, config.clone()).unwrap();
@@ -3103,6 +3105,7 @@ mod tiered_storage {
                 chunk_target_bytes: 4096,
                 compress: true,
                 cache_bytes: 128 * 1024,
+                metrics_enabled: false,
             };
             let mut pool =
                 StoragePool::open_tiered(&pool_path, 2 * 1024 * 1024, None, config.clone())
@@ -3171,6 +3174,7 @@ mod tiered_storage {
             chunk_target_bytes: 4096,
             compress: true,
             cache_bytes: 256 * 1024,
+            metrics_enabled: true,
         };
         let mut relay = RelayEngine::open_with_authorities_and_tiered(
             &pool_path,
@@ -3244,6 +3248,18 @@ mod tiered_storage {
             }
         }
         assert_eq!(bytes, old);
+        let metrics = relay.metrics_snapshot().expect("metrics enabled");
+        assert!(metrics.requests >= 2);
+        assert!(metrics.zstd_decompress_bytes > 0);
+        assert!(metrics.envelope_rebuilds >= 2);
+        assert!(metrics.hex_bytes > 0);
+        assert!(metrics.json_bytes >= metrics.hex_bytes);
+        assert!(metrics.allocations > 0);
+        assert!(metrics.disk_read_bytes > 0);
+        // Disabled-metrics path stays allocation/counter-free.
+        relay.reset_metrics();
+        let cleared = relay.metrics_snapshot().unwrap();
+        assert_eq!(cleared, toloo::server::CostCounter::default());
 
         drop(relay);
         let _ = std::fs::remove_dir_all(&dir);

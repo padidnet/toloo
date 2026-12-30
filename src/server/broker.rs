@@ -13,6 +13,7 @@ use crate::api::ApiMessage;
 use crate::protocol::authority::AuthoritySet;
 use crate::server::api::{EnvelopeDisposition, RelayEngine, RelayEngineError};
 use crate::server::archive::TieredConfig;
+use crate::server::metrics::CostCounter;
 use crate::server::pool::CompactionReport;
 use crate::server::pool::PoolStats;
 use crate::server::quarantine::QuarantineStats;
@@ -88,6 +89,9 @@ enum StorageCommand {
     Compact {
         now_ms: u64,
         reply: SyncSender<Result<CompactionReport, BrokerError>>,
+    },
+    Metrics {
+        reply: SyncSender<Option<CostCounter>>,
     },
     Shutdown {
         reply: SyncSender<()>,
@@ -284,6 +288,15 @@ impl StorageBrokerHandle {
             })
             .map_err(|_| BrokerError::Stopped)?;
         reply_rx.recv().map_err(|_| BrokerError::Stopped)?
+    }
+
+    /// Snapshot enabled cost counters from the broker thread.
+    pub fn metrics_snapshot(&self) -> Result<Option<CostCounter>, BrokerError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(StorageCommand::Metrics { reply: reply_tx })
+            .map_err(|_| BrokerError::Stopped)?;
+        reply_rx.recv().map_err(|_| BrokerError::Stopped)
     }
 
     /// Toggle stateless push delivery (`--no-push`) on the broker engine.

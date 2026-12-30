@@ -108,6 +108,14 @@ jobs:
           RANLIB_x86_64_unknown_linux_musl: ranlib
         run: cargo build --release --locked --no-default-features --features server --target x86_64-unknown-linux-musl --bin toloo-server
 
+      - name: Record pre-optimization server binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: toloo-server-linux-x86_64-musl-${{ github.sha }}
+          path: target/x86_64-unknown-linux-musl/release/toloo-server
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Smoke test server help and version
         run: |
           ./target/release/toloo-server --help > /tmp/server-help.txt

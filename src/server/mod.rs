@@ -4,6 +4,7 @@ pub mod api;
 pub mod archive;
 pub mod broker;
 pub mod mesh;
+pub mod metrics;
 pub mod path;
 pub mod policy;
 pub mod pool;
@@ -28,6 +29,7 @@ pub use mesh::{
     BloomEidSet, EidDedupSet, MESH_BLOOM_BITS, MESH_FANOUT_DEFAULT, MESH_FANOUT_MAX,
     MESH_FANOUT_MIN, MeshMode, ServerMesh,
 };
+pub use metrics::{CostCounter, CostTimer, Metrics};
 pub use path::{ServerPathError, ServerPathScoreStore};
 pub use policy::{
     DEFAULT_MAX_TOTAL_SEEDED_ROOMS, PrivateRelayPolicy, RoomSeedingError, RoomSeedingPolicy,
