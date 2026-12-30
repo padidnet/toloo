@@ -15,7 +15,7 @@ fn sparks_pricing_hold_and_two_sub_balances_are_usd_pegged() {
     assert_eq!(WEB_USD_MICROS_PER_SPARK, 15_000);
     assert_eq!(WITHDRAW_USD_MICROS_PER_SPARK, 13_000);
     assert_eq!(INTERNAL_SPEND_USD_MICROS_PER_SPARK, 15_000);
-    assert_eq!(iap_price_micros(1_000), 1_990_000_000 / 100);
+    assert_eq!(iap_price_micros(1_000), 19_900_000);
     assert_eq!(web_price_micros(1_000), 15_000_000);
     assert_eq!(withdraw_payout_micros(1_000), 13_000_000);
     assert_eq!(reinvest_value_micros(1_000), 15_000_000);
@@ -44,13 +44,13 @@ fn sparks_pricing_hold_and_two_sub_balances_are_usd_pegged() {
         wallet.debit_withdraw(350),
         Err(SparksError::WithdrawBelowMinimum)
     );
-    wallet.debit_withdraw(1_000).ok();
     assert_eq!(wallet.settle_pending(9_999), 0);
     assert_eq!(wallet.settle_pending(10_000), 1_000);
     assert_eq!(wallet.earned_available_sparks, 1_350);
     assert_eq!(wallet.earned_pending_sparks, 0);
     wallet.purchased_sparks = 100;
-    wallet.debit_withdraw(100).ok();
+    wallet.debit_withdraw(1_000).unwrap();
+    assert_eq!(wallet.earned_available_sparks, 350);
     assert_eq!(
         wallet.purchased_sparks, 100,
         "purchased Sparks are never withdrawable"

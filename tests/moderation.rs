@@ -382,7 +382,6 @@ fn authority_sets_are_role_scoped_and_directory_curator_issues_sponsored() {
     use toloo::protocol::directory::{
         DirectoryListing, ListingKind, can_display_sponsored, verify_directory_listing,
     };
-    use toloo::protocol::envelope::build_statement_envelope;
     use toloo::protocol::identity::IdentityKind;
     use toloo::protocol::types::TYPE_DIRECTORY_LISTING;
 

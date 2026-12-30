@@ -776,13 +776,6 @@ fn render_room_row(this: &mut ChatView, ix: usize, weak: &WeakEntity<ChatView>) 
     let unread = room.unread;
     let avatar_tone = room.avatar_tone;
     let sponsored = room.sponsored
-        && !matches!(
-            this.store.identity_kind(),
-            IdentityKind::Personal
-                | IdentityKind::Organization
-                | IdentityKind::Community
-                | IdentityKind::Government
-        )
         && crate::protocol::directory::can_display_sponsored(this.store.identity_kind());
 
     let weak = weak.clone();

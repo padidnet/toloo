@@ -4,6 +4,7 @@
 //! about Sparks. The central API authenticates every request via the user's
 //! Ed25519 subject key; WSS pushes snapshots/deltas, avoiding polling reads.
 
+use core::fmt;
 use std::collections::BTreeSet;
 
 use crate::api::sparks::{
@@ -13,6 +14,36 @@ use crate::api::sparks::{
 use crate::client::store::LocalStore;
 
 const WALLET_CACHE_BYTES: usize = 40;
+
+/// Client Sparks persistence error (boxed because `redb::Error` is large).
+#[derive(Debug)]
+pub enum ClientSparksError {
+    Sparks(SparksError),
+    Store(Box<redb::Error>),
+}
+
+impl fmt::Display for ClientSparksError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sparks(error) => error.fmt(f),
+            Self::Store(error) => write!(f, "Sparks wallet cache error: {}", error.as_ref()),
+        }
+    }
+}
+
+impl std::error::Error for ClientSparksError {}
+
+impl From<SparksError> for ClientSparksError {
+    fn from(error: SparksError) -> Self {
+        Self::Sparks(error)
+    }
+}
+
+impl From<redb::Error> for ClientSparksError {
+    fn from(error: redb::Error) -> Self {
+        Self::Store(Box::new(error))
+    }
+}
 
 /// Client Sparks state cached in memory and `toloo.redb`.
 #[derive(Debug, Default)]
@@ -70,7 +101,6 @@ impl ClientSparks {
         if self.active_wss_sessions >= max_sessions.max(2) {
             return Err(SparksError::SessionLimitReached);
         }
-        let _ = token.token;
         self.session = Some(token);
         self.active_wss_sessions = self.active_wss_sessions.saturating_add(1);
         Ok(())
@@ -100,12 +130,13 @@ impl ClientSparks {
     }
 
     /// Cache the wallet snapshot in `toloo.redb`.
-    pub fn cache(&self, store: &LocalStore) -> Result<(), redb::Error> {
-        store.put_sparks_wallet(&encode_wallet(&self.wallet))
+    pub fn cache(&self, store: &LocalStore) -> Result<(), ClientSparksError> {
+        store.put_sparks_wallet(&encode_wallet(&self.wallet))?;
+        Ok(())
     }
 
     /// Load cached wallet state from `toloo.redb`.
-    pub fn load_cached(&mut self, store: &LocalStore) -> Result<bool, redb::Error> {
+    pub fn load_cached(&mut self, store: &LocalStore) -> Result<bool, ClientSparksError> {
         let Some(bytes) = store.get_sparks_wallet()? else {
             return Ok(false);
         };

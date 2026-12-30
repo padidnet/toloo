@@ -5,7 +5,7 @@ use core::fmt;
 use crate::protocol::authority::{AuthorityError, AuthorityRole, AuthoritySet};
 use crate::protocol::envelope::StatementEnvelope;
 use crate::protocol::identity::IdentityKind;
-use crate::protocol::types::{TYPE_DIRECTORY_LISTING, TYPE_MODERATION_ACTION};
+use crate::protocol::types::TYPE_DIRECTORY_LISTING;
 
 /// Directory listing kinds; only DirectoryCurator may issue Sponsored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -144,18 +144,8 @@ pub fn verify_directory_listing(
         .verify()
         .map_err(|_| DirectoryError::Unauthorized)?;
     authorities.verify_role(AuthorityRole::DirectoryCurator, &statement.header.signer_pk)?;
-    let listing = DirectoryListing::parse(statement.payload)?;
-    if listing.listing_kind == ListingKind::Sponsored
-        && !authorities.is_trusted(AuthorityRole::DirectoryCurator, &statement.header.signer_pk)
-    {
-        return Err(DirectoryError::Unauthorized);
-    }
-    Ok(listing)
+    DirectoryListing::parse(statement.payload)
 }
-
-/// Moderation actions are kept out of this layer's type helper.
-pub const _DIRECTORY_LISTING_TYPE: u16 = TYPE_DIRECTORY_LISTING;
-const _: () = assert!(TYPE_DIRECTORY_LISTING != TYPE_MODERATION_ACTION);
 
 /// Only Standard (0x00) and Unofficial (0x05) profiles may see Sponsored
 /// DirectoryCurator placements; verified identities never see ads.
