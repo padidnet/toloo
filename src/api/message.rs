@@ -400,6 +400,15 @@ pub enum ApiMessage {
     PushAckCursor {
         ack: PushAckCursor,
     },
+    RoomHistoryRequest {
+        request: RoomHistoryRequest,
+    },
+    RoomHistoryRecord {
+        record: RoomHistoryRecord,
+    },
+    RoomHistoryStatus {
+        status: RoomHistoryStatus,
+    },
 }
 
 impl ApiMessage {
