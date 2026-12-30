@@ -2,7 +2,7 @@
 //! ingress connected to authoritative storage and bounded quarantine.
 
 use core::fmt;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use crate::api::{
@@ -14,8 +14,12 @@ use crate::api::{
 };
 use crate::protocol::envelope::{Envelope, EnvelopeError, FLAG_EPHEMERAL_NO_STORE};
 use crate::protocol::identity::{IdentityDirectory, IdentityError};
+use crate::protocol::moderation::{
+    ModerationAction, ModerationActionHint, ModerationCategory, ModerationError,
+    ModerationTargetKind, ModerationTier,
+};
 use crate::protocol::registry::verify_registry;
-use crate::protocol::types::{EnvelopeClass, TypeId};
+use crate::protocol::types::{EnvelopeClass, TYPE_MODERATION_ACTION, TypeId};
 use crate::protocol::validation::{ValidationError, parse_validated_envelope};
 use crate::server::pool::{PoolError, StoragePool};
 use crate::server::quarantine::{QuarantineError, QuarantineOutcome, QuarantineStore};
@@ -43,6 +47,7 @@ pub enum RelayEngineError {
     Quarantine(QuarantineError),
     RegistryStore(RegistryStoreError),
     Identity(IdentityError),
+    Moderation(ModerationError),
 }
 
 impl fmt::Display for RelayEngineError {
@@ -55,6 +60,7 @@ impl fmt::Display for RelayEngineError {
             Self::Quarantine(error) => write!(f, "quarantine error: {error}"),
             Self::RegistryStore(error) => write!(f, "registry store error: {error}"),
             Self::Identity(error) => write!(f, "identity validation error: {error}"),
+            Self::Moderation(error) => write!(f, "moderation error: {error}"),
         }
     }
 }
@@ -103,6 +109,12 @@ impl From<IdentityError> for RelayEngineError {
     }
 }
 
+impl From<ModerationError> for RelayEngineError {
+    fn from(error: ModerationError) -> Self {
+        Self::Moderation(error)
+    }
+}
+
 const MAX_CACHED_HEADS: usize = 16;
 const MAX_CACHED_ARTIFACTS: usize = 16;
 const MAX_PENDING_ASSEMBLIES: usize = 64;
@@ -143,6 +155,10 @@ pub struct RelayEngine {
     developer_identity: [u8; 32],
     identity_issuer: [u8; 32],
     identities: IdentityDirectory,
+    moderation_actions: Vec<ModerationAction>,
+    banned_pubkeys: BTreeSet<[u8; 32]>,
+    blocked_hashes: BTreeSet<[u8; 32]>,
+    purged_eids: BTreeSet<[u8; 32]>,
 }
 
 impl RelayEngine {
@@ -215,6 +231,10 @@ impl RelayEngine {
             developer_identity,
             identity_issuer,
             identities: IdentityDirectory::default(),
+            moderation_actions: Vec::new(),
+            banned_pubkeys: BTreeSet::new(),
+            blocked_hashes: BTreeSet::new(),
+            purged_eids: BTreeSet::new(),
         })
     }
 
@@ -246,6 +266,23 @@ impl RelayEngine {
     /// Offline verified Identity/affiliation directory.
     pub fn identities(&self) -> &IdentityDirectory {
         &self.identities
+    }
+
+    /// Applied Moderator-signed moderation actions.
+    pub fn moderation_actions(&self) -> &[ModerationAction] {
+        &self.moderation_actions
+    }
+
+    pub fn banned_pubkeys(&self) -> &BTreeSet<[u8; 32]> {
+        &self.banned_pubkeys
+    }
+
+    pub fn blocked_hashes(&self) -> &BTreeSet<[u8; 32]> {
+        &self.blocked_hashes
+    }
+
+    pub fn purged_eids(&self) -> &BTreeSet<[u8; 32]> {
+        &self.purged_eids
     }
 
     /// Build this relay's `Hello` message for the current registry state.
@@ -284,6 +321,9 @@ impl RelayEngine {
                 Envelope::Event(event) => {
                     event.validate(now_ms)?;
                     event.verify_depth1()?;
+                    if self.banned_pubkeys.contains(&event.header.sender_pk) {
+                        return Err(ModerationError::InvalidField("sender pubkey is banned").into());
+                    }
                     if event.header.sig_depth2 != [0; 64] {
                         event.verify_depth2()?;
                     }
@@ -298,6 +338,16 @@ impl RelayEngine {
                 Envelope::Statement(statement) => {
                     statement.validate(now_ms)?;
                     statement.verify()?;
+                    if statement.type_id == TYPE_MODERATION_ACTION {
+                        if statement.header.signer_pk != crate::config::MODERATOR {
+                            return Err(ModerationError::InvalidField(
+                                "moderation action not signed by Moderator",
+                            )
+                            .into());
+                        }
+                        let action = ModerationAction::parse(statement.payload)?;
+                        self.apply_moderation(action);
+                    }
                 }
                 Envelope::Report(report) => {
                     report.validate(now_ms)?;
@@ -309,6 +359,26 @@ impl RelayEngine {
         self.pool
             .append_envelope_with_registry(bytes, self.registry.current())?;
         Ok(EnvelopeDisposition::Authoritative { id })
+    }
+
+    fn apply_moderation(&mut self, action: ModerationAction) {
+        if action.category.tier() == ModerationTier::EmergencyPurge
+            && action.action == ModerationActionHint::HardBan
+        {
+            match action.target_kind {
+                ModerationTargetKind::Pubkey => {
+                    self.banned_pubkeys.insert(action.target);
+                }
+                ModerationTargetKind::AssetHash => {
+                    self.blocked_hashes.insert(action.target);
+                }
+                ModerationTargetKind::Eid => {
+                    self.purged_eids.insert(action.target);
+                }
+                ModerationTargetKind::RoomId => {}
+            }
+        }
+        self.moderation_actions.push(action);
     }
 
     /// Handle one decoded API message and return response messages in order.

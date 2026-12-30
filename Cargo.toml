@@ -99,6 +99,10 @@ name = "identity"
 path = "tests/identity.rs"
 
 [[test]]
+name = "moderation"
+path = "tests/moderation.rs"
+
+[[test]]
 name = "server"
 path = "tests/server.rs"
 required-features = ["server"]

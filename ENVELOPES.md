@@ -661,6 +661,30 @@ External curator list file (UTF-8 JSON, max 256 KiB):
 Clients fetch the list only when they choose to follow that curator. The raw
 file bytes MUST match `blake3_hash` before parsing.
 
+#### `0x0204` ModerationAction
+
+Moderator-signed semantic label/takedown action. Uses the signed statement
+profile (`signer_pk` MUST equal the hard-coded Moderator authority). Payload is
+exactly 38 bytes:
+
+```text
++0x00  1 B   target_kind    u8       1=eid, 2=room_id, 3=pubkey, 4=asset_hash
++0x01  32 B  target         [u8;32]
++0x21  1 B   action         u8       0=Label, 1=HardBan (Tier-1 only)
++0x22  2 B   category       u16 LE   0x0001..=0x000F (see moderation table)
++0x24  2 B   country_code   [u8;2]   ISO alpha-2 only for CourtOrder (0,0 = global)
+```
+
+Categories and tiers:
+
+- **Tier 1 EmergencyPurge (HardBan):** Csam, Terrorism, Ncii, Malware, SelfHarm,
+  Doxxing — globally purged/blocked; never region-overrideable.
+- **Tier 2 LegalTakedown (Label):** Copyright, CourtOrder, Impersonation.
+- **Tier 3 PolicyLabel (Label):** HateSpeech, UnconstitutionalSymbol, Nsfw,
+  GraphicViolence, Gambling, Spam — mapped to client rendering via the bundled
+  regional policy table (`DE/EU` vs `US/Global`) or DirectoryCurator-signed
+  policy updates (`BLAKE3("toloo-moderation-policy-v1" || canonical_payload)`).
+
 ### 5.3 ROOM (type range `0x0300..=0x03FF`)
 
 Authority: `signer_pk` is the room authority key (`room_pk`) or an explicitly

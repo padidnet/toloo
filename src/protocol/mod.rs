@@ -8,6 +8,7 @@ pub mod asset;
 pub mod budget;
 pub mod envelope;
 pub mod identity;
+pub mod moderation;
 pub mod payload;
 pub mod private;
 pub mod registry;
@@ -41,6 +42,11 @@ pub use identity::{
     IDENTITY_YEAR_MS, IdentityDirectory, IdentityError, IdentityKind, IdentityRecord,
     IdentityVerdict, MAX_IDENTITY_DISPLAY_NAME_BYTES, MAX_IDENTITY_HANDLE_BYTES,
 };
+pub use moderation::{
+    ClientEnforcement, ModerationAction, ModerationActionHint, ModerationCategory, ModerationError,
+    ModerationTargetKind, ModerationTier, POLICY_UPDATE_DOMAIN, PolicyRegion, default_enforcement,
+    policy_update_digest, sign_policy_update, verify_policy_update,
+};
 pub use payload::{PayloadError, validate_event_payload, validate_statement_payload};
 pub use private::{
     DM_TAG_EPOCH_MS, DecryptedPrivate, MAX_PRIVATE_INNER_BYTES, MAX_PRIVATE_PLAINTEXT_BYTES,
@@ -63,13 +69,13 @@ pub use types::{
     AccessMode, EnvelopeClass, FlagError, MAX_MEDIA_GROUP_ITEMS, MEDIA_KIND_AUDIO,
     MEDIA_KIND_DOCUMENT, MEDIA_KIND_PHOTO, MEDIA_KIND_VIDEO, MESSAGE_FRAMING_BYTES, MemberRole,
     RETENTION_LRU_MINS, TYPE_APP_MARKET, TYPE_ASSET_MARKET, TYPE_CALL_SIGNAL, TYPE_CONTACT_CARD,
-    TYPE_CURATOR_LIST, TYPE_IDENTITY, TYPE_LOCATION, TYPE_MESSAGE, TYPE_POLL, TYPE_POLL_VOTE,
-    TYPE_PRIVATE, TYPE_REACTION, TYPE_RELAY_ANNOUNCE, TYPE_REPORT_ABUSE, TYPE_REPORT_BUG,
-    TYPE_REPORT_FAULT, TYPE_REPORT_MANUAL, TYPE_REPORT_TELEMETRY, TYPE_ROOM_ANNOUNCE,
-    TYPE_ROOM_FORK, TYPE_ROOM_MEMBER, TYPE_ROOM_META, TYPE_ROOM_PIN, TYPE_ROOM_ROTATE,
-    TYPE_ROOM_RULES, TYPE_ROOM_STATE_CHECKPOINT, TYPE_STICKER, TYPE_TOMBSTONE, TYPE_TRUST_FLAG,
-    TYPE_TRUST_VOUCH, TYPE_USER_META, TYPE_USER_STATUS, TypeId, UNCOMMITTED_TTL_MS,
-    validate_unknown_event_flags,
+    TYPE_CURATOR_LIST, TYPE_IDENTITY, TYPE_LOCATION, TYPE_MESSAGE, TYPE_MODERATION_ACTION,
+    TYPE_POLL, TYPE_POLL_VOTE, TYPE_PRIVATE, TYPE_REACTION, TYPE_RELAY_ANNOUNCE, TYPE_REPORT_ABUSE,
+    TYPE_REPORT_BUG, TYPE_REPORT_FAULT, TYPE_REPORT_MANUAL, TYPE_REPORT_TELEMETRY,
+    TYPE_ROOM_ANNOUNCE, TYPE_ROOM_FORK, TYPE_ROOM_MEMBER, TYPE_ROOM_META, TYPE_ROOM_PIN,
+    TYPE_ROOM_ROTATE, TYPE_ROOM_RULES, TYPE_ROOM_STATE_CHECKPOINT, TYPE_STICKER, TYPE_TOMBSTONE,
+    TYPE_TRUST_FLAG, TYPE_TRUST_VOUCH, TYPE_USER_META, TYPE_USER_STATUS, TypeId,
+    UNCOMMITTED_TTL_MS, validate_unknown_event_flags,
 };
 pub use validation::{ValidationError, parse_validated_envelope};
 

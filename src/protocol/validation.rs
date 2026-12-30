@@ -8,13 +8,14 @@ use crate::protocol::envelope::{
 };
 use crate::protocol::payload::{PayloadError, validate_event_payload, validate_statement_payload};
 use crate::protocol::registry::{RegistryError, VerifiedRegistry};
-use crate::protocol::types::{EnvelopeClass, TYPE_IDENTITY, TypeId};
+use crate::protocol::types::{EnvelopeClass, TYPE_IDENTITY, TYPE_MODERATION_ACTION, TypeId};
 
 /// Error from the registry-aware envelope validation pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ValidationError {
     Envelope(EnvelopeError),
     Payload(PayloadError),
+    Moderation(ModerationError),
     Registry(RegistryError),
 }
 
@@ -23,6 +24,7 @@ impl fmt::Display for ValidationError {
         match self {
             Self::Envelope(error) => write!(f, "envelope validation failed: {error}"),
             Self::Payload(error) => write!(f, "core payload validation failed: {error}"),
+            Self::Moderation(error) => write!(f, "moderation payload validation failed: {error}"),
             Self::Registry(error) => write!(f, "dynamic payload validation failed: {error}"),
         }
     }
@@ -39,6 +41,12 @@ impl From<EnvelopeError> for ValidationError {
 impl From<PayloadError> for ValidationError {
     fn from(error: PayloadError) -> Self {
         Self::Payload(error)
+    }
+}
+
+impl From<ModerationError> for ValidationError {
+    fn from(error: ModerationError) -> Self {
+        Self::Moderation(error)
     }
 }
 
@@ -93,7 +101,11 @@ pub fn parse_validated_envelope<'a>(
             }
             let envelope = parse_statement_envelope(bytes)?;
             envelope.validate_static()?;
-            validate_statement_payload(type_id, envelope.payload)?;
+            if type_id == TYPE_MODERATION_ACTION {
+                ModerationAction::parse(envelope.payload)?;
+            } else {
+                validate_statement_payload(type_id, envelope.payload)?;
+            }
             Ok(Envelope::Statement(envelope))
         }
     }

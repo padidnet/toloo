@@ -59,6 +59,8 @@ pub const TYPE_TRUST_VOUCH: u16 = 0x0201;
 pub const TYPE_TRUST_FLAG: u16 = 0x0202;
 /// Trust: signed whitelist/blacklist feed pointer.
 pub const TYPE_CURATOR_LIST: u16 = 0x0203;
+/// Trust: Moderator-signed semantic moderation action (compact 38-byte payload).
+pub const TYPE_MODERATION_ACTION: u16 = 0x0204;
 
 /// Room: signed room metadata.
 pub const TYPE_ROOM_META: u16 = 0x0301;
@@ -158,6 +160,7 @@ pub enum TypeId {
     TrustVouch,
     TrustFlag,
     CuratorList,
+    ModerationAction,
     RoomMeta,
     RoomRules,
     RoomMember,
@@ -196,6 +199,7 @@ impl TypeId {
             TYPE_TRUST_VOUCH => Some(Self::TrustVouch),
             TYPE_TRUST_FLAG => Some(Self::TrustFlag),
             TYPE_CURATOR_LIST => Some(Self::CuratorList),
+            TYPE_MODERATION_ACTION => Some(Self::ModerationAction),
             TYPE_ROOM_META => Some(Self::RoomMeta),
             TYPE_ROOM_RULES => Some(Self::RoomRules),
             TYPE_ROOM_MEMBER => Some(Self::RoomMember),
@@ -235,6 +239,7 @@ impl TypeId {
             Self::TrustVouch => TYPE_TRUST_VOUCH,
             Self::TrustFlag => TYPE_TRUST_FLAG,
             Self::CuratorList => TYPE_CURATOR_LIST,
+            Self::ModerationAction => TYPE_MODERATION_ACTION,
             Self::RoomMeta => TYPE_ROOM_META,
             Self::RoomRules => TYPE_ROOM_RULES,
             Self::RoomMember => TYPE_ROOM_MEMBER,
@@ -268,7 +273,9 @@ impl TypeId {
             | Self::PollVote
             | Self::CallSignal => EnvelopeClass::Event,
             Self::UserMeta | Self::UserStatus | Self::Identity => EnvelopeClass::User,
-            Self::TrustVouch | Self::TrustFlag | Self::CuratorList => EnvelopeClass::Trust,
+            Self::TrustVouch | Self::TrustFlag | Self::CuratorList | Self::ModerationAction => {
+                EnvelopeClass::Trust
+            }
             Self::RoomMeta
             | Self::RoomRules
             | Self::RoomMember
