@@ -207,6 +207,7 @@ const QUARANTINE_TABLE: TableDefinition<&[u8; 32], &[u8]> =
     TableDefinition::new("quarantine_records");
 const SPARKS_WALLET_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("sparks_wallet");
 const PATH_SCORE_TABLE: TableDefinition<&[u8; 48], &[u8]> = TableDefinition::new("path_scores");
+const SERVER_POOL_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("server_pool");
 
 /// One persisted quarantine row: `(envelope_id, received_at_ms, raw_bytes)`.
 pub type QuarantineRow = ([u8; 32], u64, Vec<u8>);
