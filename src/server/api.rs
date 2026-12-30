@@ -1045,11 +1045,14 @@ impl RelayEngine {
             .pool
             .room_slice(&request.room_or_tag, cursor, request.limit as usize)?;
         let mut responses = Vec::new();
+        let mut hex_bytes = 0u64;
         for record in &page.records {
             let total_size = record.envelope.len() as u32;
             for (index, chunk) in record.envelope.chunks(MAX_API_CHUNK_BYTES).enumerate() {
                 let offset = (index * MAX_API_CHUNK_BYTES) as u32;
                 let end = offset as usize + chunk.len();
+                let data = encode_hex(chunk);
+                hex_bytes = hex_bytes.saturating_add(data.len() as u64);
                 responses.push(ApiMessage::RoomHistoryRecord {
                     record: RoomHistoryRecord {
                         request_id: request.request_id,
@@ -1058,11 +1061,20 @@ impl RelayEngine {
                         eid: record.eid,
                         total_size,
                         offset,
-                        data: encode_hex(chunk),
+                        data,
                         last: end == record.envelope.len(),
                     },
                 });
             }
+        }
+        if let Some(metrics) = self.pool.metrics() {
+            metrics.update(|counter| {
+                counter.json_bytes = counter.json_bytes.saturating_add(hex_bytes);
+                counter.hex_bytes = counter.hex_bytes.saturating_add(hex_bytes);
+                counter.allocations = counter
+                    .allocations
+                    .saturating_add(hex_bytes + page.records.len() as u64);
+            });
         }
         responses.push(ApiMessage::RoomHistoryStatus {
             status: RoomHistoryStatus {
