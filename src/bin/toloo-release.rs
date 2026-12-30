@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ed25519_dalek::SigningKey;
@@ -220,7 +220,7 @@ fn command_build_head(args: Vec<String>) -> Result<(), String> {
     }
 
     let previous = normalize_optional(previous);
-    let minimum_from = minimum_from.and_then(|value| normalize_optional(value));
+    let minimum_from = minimum_from.and_then(normalize_optional);
     let head = ReleaseHead {
         format: RELEASE_HEAD_FORMAT,
         kind,
@@ -403,7 +403,7 @@ fn command_sign_empty_registry(args: Vec<String>) -> Result<(), String> {
         protocol_version: 1,
         minimum_engine_version: SCHEMA_ENGINE_VERSION,
         epoch,
-        previous_epoch_blake3: previous.and_then(|value| normalize_optional(value)),
+        previous_epoch_blake3: previous.and_then(normalize_optional),
         types: Vec::new(),
     };
     let key = load_signing_key(&key_env)?;
@@ -426,7 +426,7 @@ fn normalize_optional(value: String) -> Option<String> {
     }
 }
 
-fn write_file(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
+fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {

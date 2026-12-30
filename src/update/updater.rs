@@ -685,15 +685,7 @@ fn install_staged_in(
         fs::remove_dir_all(&temp_dir)?;
     }
     fs::create_dir_all(&temp_dir)?;
-    let write_result = (|| -> Result<(), UpdaterError> {
-        write_file_sync(&temp_dir.join(INSTALLED_ARTIFACT_FILE), &bytes)?;
-        let manifest_bytes =
-            serde_json::to_vec(&manifest).map_err(|error| UpdaterError::Json(error.to_string()))?;
-        write_file_sync(&temp_dir.join(INSTALL_MANIFEST_FILE), &manifest_bytes)?;
-        fs::rename(&temp_dir, &final_dir)?;
-        Ok(())
-    })();
-    if let Err(error) = write_result {
+    if let Err(error) = write_staged_install(&temp_dir, &final_dir, &bytes, &manifest) {
         let _ = fs::remove_dir_all(&temp_dir);
         return Err(error);
     }
@@ -704,6 +696,20 @@ fn install_staged_in(
         directory: final_dir,
         manifest,
     })
+}
+
+fn write_staged_install(
+    temp_dir: &Path,
+    final_dir: &Path,
+    bytes: &[u8],
+    manifest: &InstalledManifest,
+) -> Result<(), UpdaterError> {
+    write_file_sync(&temp_dir.join(INSTALLED_ARTIFACT_FILE), bytes)?;
+    let manifest_bytes =
+        serde_json::to_vec(manifest).map_err(|error| UpdaterError::Json(error.to_string()))?;
+    write_file_sync(&temp_dir.join(INSTALL_MANIFEST_FILE), &manifest_bytes)?;
+    fs::rename(temp_dir, final_dir)?;
+    Ok(())
 }
 
 fn update_install_pointers(
