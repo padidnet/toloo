@@ -10,7 +10,7 @@ use crate::api::sync::{
     SyncSliceStatus,
 };
 use crate::api::transfer::MAX_API_CHUNK_BYTES;
-use crate::protocol::envelope::{Envelope, EnvelopeError, parse_validated_envelope};
+use crate::protocol::envelope::{Envelope, EnvelopeError};
 use crate::protocol::identity::IdentityError;
 use crate::protocol::registry::VerifiedRegistry;
 use crate::protocol::sequencing::{MergeEnvelope, RoomSequence, SequenceError, tail_first_slice};
