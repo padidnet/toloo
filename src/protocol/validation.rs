@@ -6,6 +6,7 @@ use crate::protocol::envelope::{
     Envelope, EnvelopeError, parse_event_envelope_any, parse_identity_envelope,
     parse_report_envelope, parse_statement_envelope,
 };
+use crate::protocol::moderation::{ModerationAction, ModerationError};
 use crate::protocol::payload::{PayloadError, validate_event_payload, validate_statement_payload};
 use crate::protocol::registry::{RegistryError, VerifiedRegistry};
 use crate::protocol::types::{EnvelopeClass, TYPE_IDENTITY, TYPE_MODERATION_ACTION, TypeId};
