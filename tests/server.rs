@@ -2860,7 +2860,11 @@ mod tiered_storage {
         payload.extend_from_slice(text.as_bytes());
         payload.push(0);
         payload.push(0);
-        build_depth1_envelope(&mut header, &payload, author, 0).unwrap()
+        sign_depth1(&mut header, &payload, author);
+        let mut bytes = Vec::with_capacity(EVENT_HEADER_BYTES + payload.len());
+        bytes.extend_from_slice(&header.encode());
+        bytes.extend_from_slice(&payload);
+        bytes
     }
 
     fn exact_by_eid(envelopes: &[Vec<u8>]) -> BTreeMap<[u8; 32], Vec<u8>> {
