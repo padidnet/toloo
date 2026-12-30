@@ -337,7 +337,7 @@ fn command_head_digest(args: Vec<String>) -> Result<(), String> {
     if args.len() != 1 {
         return Err("head-digest requires exactly one head path".to_owned());
     }
-    let bytes = fs::read(&args[0]).map_err(|error| format!("cannot read {}: {error}", &args[0]))?;
+    let bytes = fs::read(&args[0]).map_err(|error| format!("cannot read {}: {error}", args[0]))?;
     let digest = release_head_digest(&bytes);
     println!("{}", encode_hex(&digest));
     Ok(())
@@ -347,7 +347,7 @@ fn command_hash(args: Vec<String>) -> Result<(), String> {
     if args.len() != 1 {
         return Err("hash requires exactly one file path".to_owned());
     }
-    let bytes = fs::read(&args[0]).map_err(|error| format!("cannot read {}: {error}", &args[0]))?;
+    let bytes = fs::read(&args[0]).map_err(|error| format!("cannot read {}: {error}", args[0]))?;
     println!("{}", encode_hex(blake3::hash(&bytes).as_bytes()));
     Ok(())
 }
