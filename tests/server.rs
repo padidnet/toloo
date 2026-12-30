@@ -1489,18 +1489,17 @@ mod m6_peers {
         );
 
         // Peer A offers an artifact; relay verifies and serves chunks to peer B.
-        let offer = ArtifactOffer {
-            request_id: 41,
-            epoch: 1,
-            name: asset.name.clone(),
-            platform: asset.platform.clone(),
-            size: asset.size,
-            blake3: asset.blake3.clone(),
-        };
         let responses = relay
             .handle_api(
                 ApiMessage::ArtifactOffer {
-                    offer: offer.clone(),
+                    offer: ArtifactOffer {
+                        request_id: 41,
+                        epoch: 1,
+                        name: asset.name.clone(),
+                        platform: asset.platform.clone(),
+                        size: asset.size,
+                        blake3: asset.blake3.clone(),
+                    },
                 },
                 1_800_000_100_000,
             )
