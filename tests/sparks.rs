@@ -197,6 +197,7 @@ fn client_sparks_caches_wallet_session_and_serializes_per_subject_writes() {
     };
     state.register_session(token.clone(), 1_000, 2).unwrap();
     assert!(state.session_valid(1_000));
+    state.register_session(token.clone(), 1_000, 2).unwrap();
     assert_eq!(
         state.register_session(token.clone(), 1_000, 2),
         Err(SparksError::SessionLimitReached)
