@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::api::ApiMessage;
+use crate::api::sync::{RoomChunkHeader, RoomChunkRequest};
 use crate::protocol::authority::AuthoritySet;
 use crate::server::api::{EnvelopeDisposition, RelayEngine, RelayEngineError};
 use crate::server::archive::TieredConfig;
@@ -92,6 +93,10 @@ enum StorageCommand {
     },
     Metrics {
         reply: SyncSender<Option<CostCounter>>,
+    },
+    RawChunk {
+        request: RoomChunkRequest,
+        reply: SyncSender<Result<Option<(RoomChunkHeader, Vec<Vec<u8>>)>, BrokerError>>,
     },
     Shutdown {
         reply: SyncSender<()>,
@@ -299,6 +304,21 @@ impl StorageBrokerHandle {
         reply_rx.recv().map_err(|_| BrokerError::Stopped)
     }
 
+    /// Stream raw compressed archive chunk frames without decompression.
+    pub fn raw_chunk(
+        &self,
+        request: RoomChunkRequest,
+    ) -> Result<Option<(RoomChunkHeader, Vec<Vec<u8>>)>, BrokerError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(StorageCommand::RawChunk {
+                request,
+                reply: reply_tx,
+            })
+            .map_err(|_| BrokerError::Stopped)?;
+        reply_rx.recv().map_err(|_| BrokerError::Stopped)?
+    }
+
     /// Toggle stateless push delivery (`--no-push`) on the broker engine.
     pub fn set_push_enabled(&self, enabled: bool) -> Result<(), BrokerError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -403,6 +423,10 @@ fn broker_loop(mut engine: RelayEngine, rx: Receiver<StorageCommand>) {
             }
             StorageCommand::Metrics { reply } => {
                 let _ = reply.send(engine.metrics_snapshot());
+            }
+            StorageCommand::RawChunk { request, reply } => {
+                let result = engine.raw_chunk_frames(&request).map_err(BrokerError::from);
+                let _ = reply.send(result);
             }
             StorageCommand::Compact { now_ms, reply } => {
                 let result = engine.compact_storage(now_ms).map_err(BrokerError::from);

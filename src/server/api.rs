@@ -6,8 +6,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use crate::api::sync::{
-    FetchByEidRequest, FetchSeqRangeRequest, RefillBatch, RefillBatchAck, RoomHistoryRecord,
+    FetchByEidRequest, FetchSeqRangeRequest, MAX_RAW_CHUNK_FRAGMENT_BYTES, RawChunkFrameHeader,
+    RefillBatch, RefillBatchAck, RoomChunkHeader, RoomChunkRequest, RoomHistoryRecord,
     RoomHistoryRequest, RoomHistoryStatus, SyncSliceRequest, SyncSliceStatus,
+    encode_raw_chunk_frame,
 };
 use crate::api::{
     ApiError, ApiMessage, ArtifactChunk, ArtifactOffer, ArtifactRequest, ChunkAssembly, HeadOffer,
@@ -456,6 +458,68 @@ impl RelayEngine {
         Ok(self.pool.compact(now_ms)?)
     }
 
+    /// Build a raw compressed archive-chunk stream: no zstd decode, no hex, no
+    /// JSON bulk payload, and no envelope reconstruction on the server.
+    pub fn raw_chunk_frames(
+        &mut self,
+        request: &RoomChunkRequest,
+    ) -> Result<Option<(RoomChunkHeader, Vec<Vec<u8>>)>, RelayEngineError> {
+        request.validate()?;
+        let Some(chunk) = self
+            .pool
+            .latest_raw_chunk(&request.room_or_tag, request.before_timestamp_ms)?
+        else {
+            return Ok(None);
+        };
+        let footer = &chunk.footer;
+        let header = RoomChunkHeader {
+            request_id: request.request_id,
+            segment_id: chunk.segment_id,
+            bucket_day: chunk.bucket_day,
+            stream_id: footer.stream_id,
+            min_timestamp_ms: footer.min_timestamp_ms,
+            max_timestamp_ms: footer.max_timestamp_ms,
+            chunk_offset: footer.chunk_offset,
+            stored_len: footer.stored_len,
+            raw_len: footer.raw_len,
+            record_count: footer.record_count,
+            compressed: chunk.compressed,
+            stored_checksum: footer.stored_checksum,
+            merkle_root: footer.merkle_root,
+        };
+        header.validate()?;
+        let mut buffer = [0u8; MAX_RAW_CHUNK_FRAGMENT_BYTES];
+        let mut frames = Vec::new();
+        let mut offset = 0u64;
+        while offset < footer.stored_len as u64 {
+            let read = self.pool.read_raw_chunk_into(&chunk, offset, &mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            let frame_header = RawChunkFrameHeader {
+                request_id: request.request_id,
+                segment_id: header.segment_id,
+                chunk_offset: header.chunk_offset,
+                total_len: header.stored_len,
+                fragment_offset: offset as u32,
+                fragment_len: read as u32,
+                compressed: header.compressed,
+                stored_checksum: header.stored_checksum,
+            };
+            let frame = encode_raw_chunk_frame(&frame_header, &buffer[..read])?;
+            if let Some(metrics) = self.pool.metrics() {
+                metrics.update(|counter| {
+                    counter.net_tx_bytes = counter.net_tx_bytes.saturating_add(frame.len() as u64);
+                    counter.frames = counter.frames.saturating_add(1);
+                    counter.allocations = counter.allocations.saturating_add(frame.len() as u64);
+                });
+            }
+            frames.push(frame);
+            offset += read as u64;
+        }
+        Ok(Some((header, frames)))
+    }
+
     /// Cost-accounting snapshot when metrics are enabled.
     pub fn metrics_snapshot(&self) -> Option<CostCounter> {
         self.pool.metrics_snapshot()
@@ -704,6 +768,9 @@ impl RelayEngine {
             }
             ApiMessage::RoomHistoryRequest { request } => self.handle_room_history(request),
             ApiMessage::RoomHistoryRecord { .. } | ApiMessage::RoomHistoryStatus { .. } => {
+                Ok(Vec::new())
+            }
+            ApiMessage::RoomChunkRequest { .. } | ApiMessage::RoomChunkHeader { .. } => {
                 Ok(Vec::new())
             }
         }

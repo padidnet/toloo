@@ -26,7 +26,7 @@ pub const ARCHIVE_HEADER_BYTES: usize = 64;
 /// Fixed archive segment trailer size.
 pub const ARCHIVE_TRAILER_BYTES: usize = 84;
 /// Fixed footer entry size.
-pub const ARCHIVE_ENTRY_BYTES: usize = 72;
+pub const ARCHIVE_ENTRY_BYTES: usize = 136;
 /// Default archive chunk target (uncompressed bytes).
 pub const DEFAULT_ARCHIVE_CHUNK_BYTES: usize = 64 * 1024;
 /// Default archive segment target (uncompressed bytes).
@@ -167,6 +167,8 @@ pub struct ArchiveFooterEntry {
     pub stored_len: u32,
     pub raw_len: u32,
     pub record_count: u32,
+    pub stored_checksum: [u8; 32],
+    pub merkle_root: [u8; 32],
 }
 
 impl ArchiveFooterEntry {
@@ -179,6 +181,8 @@ impl ArchiveFooterEntry {
         out[56..60].copy_from_slice(&self.stored_len.to_le_bytes());
         out[60..64].copy_from_slice(&self.raw_len.to_le_bytes());
         out[64..68].copy_from_slice(&self.record_count.to_le_bytes());
+        out[72..104].copy_from_slice(&self.stored_checksum);
+        out[104..136].copy_from_slice(&self.merkle_root);
         out
     }
 
@@ -194,6 +198,8 @@ impl ArchiveFooterEntry {
             stored_len: u32::from_le_bytes(bytes[56..60].try_into().unwrap()),
             raw_len: u32::from_le_bytes(bytes[60..64].try_into().unwrap()),
             record_count: u32::from_le_bytes(bytes[64..68].try_into().unwrap()),
+            stored_checksum: bytes[72..104].try_into().unwrap(),
+            merkle_root: bytes[104..136].try_into().unwrap(),
         })
     }
 
@@ -800,6 +806,116 @@ impl ArchiveStore {
     }
 }
 
+fn archive_merkle_root(records: &[ArchiveWriteRecord<'_>]) -> [u8; 32] {
+    let mut level: Vec<[u8; 32]> = records
+        .iter()
+        .map(|record| {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"toloo-archive-leaf-v1:");
+            hasher.update(&record.timestamp_ms.to_le_bytes());
+            hasher.update(&record.eid);
+            hasher.update(record.envelope);
+            *hasher.finalize().as_bytes()
+        })
+        .collect();
+    if level.is_empty() {
+        return [0u8; 32];
+    }
+    while level.len() > 1 {
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        for pair in level.chunks(2) {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"toloo-archive-node-v1:");
+            hasher.update(&pair[0]);
+            hasher.update(pair.get(1).unwrap_or(&pair[0]));
+            next.push(*hasher.finalize().as_bytes());
+        }
+        level = next;
+    }
+    level[0]
+}
+
+/// Location/metadata for one raw compressed archive chunk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveRawChunk {
+    pub file_name: String,
+    pub bucket_day: i64,
+    pub segment_id: u64,
+    pub compressed: bool,
+    pub footer: ArchiveFooterEntry,
+}
+
+impl ArchiveStore {
+    /// Find the latest raw compressed chunk for a room without decoding it.
+    pub fn latest_raw_chunk(
+        &self,
+        stream_id: &[u8; 32],
+        before_timestamp_ms: Option<u64>,
+    ) -> Result<Option<ArchiveRawChunk>, ArchiveError> {
+        let max_day = before_timestamp_ms
+            .map(archive_bucket_day)
+            .unwrap_or(i64::MAX);
+        let mut best: Option<ArchiveRawChunk> = None;
+        for entry in self.manifest.entries.iter().rev() {
+            if entry.bucket_day > max_day {
+                continue;
+            }
+            if let Some(current) = &best
+                && entry.bucket_day < current.bucket_day
+            {
+                break;
+            }
+            let segment = ArchiveSegment::open(&self.archive_dir.join(&entry.file_name), entry)?;
+            for footer in segment.footer.iter().rev() {
+                if footer.stream_id != *stream_id {
+                    continue;
+                }
+                if before_timestamp_ms.is_some_and(|before| footer.min_timestamp_ms > before) {
+                    continue;
+                }
+                let candidate = ArchiveRawChunk {
+                    file_name: entry.file_name.clone(),
+                    bucket_day: entry.bucket_day,
+                    segment_id: entry.segment_id,
+                    compressed: segment.flags & FLAG_COMPRESSED != 0,
+                    footer: footer.clone(),
+                };
+                if best.as_ref().is_none_or(|current| {
+                    candidate.footer.max_timestamp_ms > current.footer.max_timestamp_ms
+                }) {
+                    best = Some(candidate);
+                }
+                break;
+            }
+        }
+        Ok(best)
+    }
+
+    /// Read raw stored chunk bytes into a caller-supplied buffer (no zstd,
+    /// no hex, no JSON, no envelope reconstruction inside the server).
+    pub fn read_raw_chunk_into(
+        &self,
+        chunk: &ArchiveRawChunk,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, ArchiveError> {
+        let remaining = (chunk.footer.stored_len as u64).saturating_sub(offset) as usize;
+        let len = out.len().min(remaining);
+        let mut file = File::open(self.archive_dir.join(&chunk.file_name))?;
+        file.seek(SeekFrom::Start(
+            chunk.footer.chunk_offset.saturating_add(offset),
+        ))?;
+        file.read_exact(&mut out[..len])?;
+        if let Some(metrics) = &self.metrics {
+            metrics.update(|counter| {
+                counter.disk_read_bytes = counter.disk_read_bytes.saturating_add(len as u64);
+                counter.syscalls = counter.syscalls.saturating_add(2);
+            });
+        }
+        Ok(len)
+    }
+}
+
 fn decode_chunk_records(
     raw: &[u8],
     expected_count: usize,
@@ -942,6 +1058,8 @@ impl SegmentWriter {
         };
         let stored_len =
             u32::try_from(stored.len()).map_err(|_| ArchiveError::Corrupt("chunk size"))?;
+        let stored_checksum = *blake3::hash(&stored).as_bytes();
+        let merkle_root = archive_merkle_root(records);
         self.file.write_all(&stored)?;
         self.pos += stored.len() as u64;
         self.footer.push(ArchiveFooterEntry {
@@ -952,6 +1070,8 @@ impl SegmentWriter {
             stored_len,
             raw_len,
             record_count: records.len() as u32,
+            stored_checksum,
+            merkle_root,
         });
         self.raw_total = self.raw_total.saturating_add(raw_len as u64);
         self.min_timestamp_ms = self.min_timestamp_ms.min(min_ts);

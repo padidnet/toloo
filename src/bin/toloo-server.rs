@@ -10,15 +10,15 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use snow::TransportState;
-use toloo::api::{API_STREAM_ID, decode_message, encode_message};
+use toloo::api::{API_STREAM_ID, ApiMessage, decode_message, encode_message};
 use toloo::server::{
     DashboardStats, PrivateRelayPolicy, Router, RouterProfile, StorageBrokerHandle, Supervisor,
     TieredConfig, run_dashboard,
 };
 use toloo::transport::{
-    FRAME_TYPE_DATA, FrameHeader, ProxyList, RelayConfig, ResumeBody, build_responder,
-    handshake_ephemeral_key, has_known_magic, read_data_packet, read_init_packet, read_tcp_packet,
-    tcp_length_mask, write_data_packet, write_response_packet, write_tcp_packet,
+    FRAME_TYPE_ARCHIVE_CHUNK, FRAME_TYPE_DATA, FrameHeader, ProxyList, RelayConfig, ResumeBody,
+    build_responder, handshake_ephemeral_key, has_known_magic, read_data_packet, read_init_packet,
+    read_tcp_packet, tcp_length_mask, write_data_packet, write_response_packet, write_tcp_packet,
 };
 
 const HELP: &str = "\
@@ -497,16 +497,32 @@ fn publish_stats(shared: &Shared) {
     stats.last_relay_timestamp = now_secs();
 }
 
-fn handle_api_payload(shared: &Shared, payload: &[u8]) -> Vec<Vec<u8>> {
+fn handle_api_payload(shared: &Shared, payload: &[u8]) -> Vec<(u8, Vec<u8>)> {
     let Ok(message) = decode_message(payload) else {
         return Vec::new();
     };
+    if let ApiMessage::RoomChunkRequest { request } = &message {
+        if let Ok(Some((header, frames))) = shared.broker.raw_chunk(request.clone()) {
+            let mut out = Vec::new();
+            if let Ok(encoded) = encode_message(&ApiMessage::RoomChunkHeader { header }) {
+                out.push((FRAME_TYPE_DATA, encoded));
+            }
+            for frame in frames {
+                out.push((FRAME_TYPE_ARCHIVE_CHUNK, frame));
+            }
+            return out;
+        }
+    }
     let Ok(responses) = shared.broker.handle_api(message, now_ms()) else {
         return Vec::new();
     };
     responses
         .iter()
-        .filter_map(|response| encode_message(response).ok())
+        .filter_map(|response| {
+            encode_message(response)
+                .ok()
+                .map(|bytes| (FRAME_TYPE_DATA, bytes))
+        })
         .collect()
 }
 
@@ -587,9 +603,9 @@ fn run_udp_loop(shared: Arc<Shared>, socket: UdpSocket) {
             }
             if header.stream_id == API_STREAM_ID {
                 let responses = handle_api_payload(&shared, &payload);
-                for response in responses {
+                for (frame_type, response) in responses {
                     let frame = FrameHeader {
-                        frame_type: FRAME_TYPE_DATA,
+                        frame_type,
                         stream_id: API_STREAM_ID,
                         payload_len: response.len() as u16,
                         flags: 0,
@@ -666,9 +682,9 @@ fn handle_tcp_connection(shared: Arc<Shared>, mut stream: TcpStream) {
                 }
                 if header.stream_id == API_STREAM_ID {
                     let responses = handle_api_payload(&shared, &payload);
-                    for response in responses {
+                    for (frame_type, response) in responses {
                         let frame = FrameHeader {
-                            frame_type: FRAME_TYPE_DATA,
+                            frame_type,
                             stream_id: API_STREAM_ID,
                             payload_len: response.len() as u16,
                             flags: 0,

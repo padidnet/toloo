@@ -20,7 +20,7 @@ pub use api::{EnvelopeDisposition, RelayEngine, RelayEngineError};
 pub use archive::{
     ARCHIVE_DAY_MS, ARCHIVE_ENTRY_BYTES, ARCHIVE_HEADER_BYTES, ARCHIVE_PAGE_SIZE,
     ARCHIVE_TRAILER_BYTES, ArchiveError, ArchiveFooterEntry, ArchiveManifest, ArchiveManifestEntry,
-    ArchiveRecord, ArchiveStore, ArchiveWriteRecord, DEFAULT_ARCHIVE_CACHE_BYTES,
+    ArchiveRawChunk, ArchiveRecord, ArchiveStore, ArchiveWriteRecord, DEFAULT_ARCHIVE_CACHE_BYTES,
     DEFAULT_ARCHIVE_CHUNK_BYTES, DEFAULT_ARCHIVE_SEGMENT_BYTES, DEFAULT_HOT_MAX_BYTES,
     DEFAULT_HOT_RETENTION_MS, RoomHistoryCursor, TieredConfig,
 };

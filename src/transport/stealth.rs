@@ -29,6 +29,8 @@ pub const SYNC_SLICE_LEN: usize = 40;
 pub const FRAME_TYPE_DATA: u8 = 0x01;
 pub const FRAME_TYPE_SYNC_SLICE: u8 = 0x02;
 pub const FRAME_TYPE_RESUME: u8 = 0x03;
+/// Raw immutable archive chunk fragment (does not go through JSON/hex APIs).
+pub const FRAME_TYPE_ARCHIVE_CHUNK: u8 = 0x04;
 pub const FRAME_FLAG_MASKED_LENGTH: u8 = 0x01;
 
 /// Benign first-packet template names accepted in `i1=`.

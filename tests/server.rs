@@ -2816,7 +2816,7 @@ mod tiered_storage {
 
     use ed25519_dalek::SigningKey;
     use toloo::api::ApiMessage;
-    use toloo::api::sync::RoomHistoryRequest;
+    use toloo::api::sync::{RoomChunkRequest, RoomHistoryRequest, decode_raw_chunk_frame};
     use toloo::protocol::authority::AuthoritySet;
     use toloo::protocol::envelope::{
         EVENT_HEADER_BYTES, EventHeader, parse_event_envelope_any, sign_depth1,
@@ -3260,6 +3260,44 @@ mod tiered_storage {
         relay.reset_metrics();
         let cleared = relay.metrics_snapshot().unwrap();
         assert_eq!(cleared, toloo::server::CostCounter::default());
+
+        // Raw archive streaming path: no zstd decompress, no envelope rebuild,
+        // no hex/JSON bulk payload; frames carry stored compressed bytes 1:1.
+        let request = RoomChunkRequest {
+            request_id: 79,
+            room_or_tag: room,
+            before_timestamp_ms: Some(old_ts + 1),
+            max_chunks: 1,
+        };
+        let (header, frames) = relay.raw_chunk_frames(&request).unwrap().unwrap();
+        assert!(header.compressed);
+        assert!(header.segment_id > 0);
+        assert!(!frames.is_empty());
+        let mut assembled = Vec::new();
+        let mut frames_checked = 0u64;
+        for frame in &frames {
+            let (frame_header, payload) = decode_raw_chunk_frame(frame).unwrap();
+            assert_eq!(frame_header.request_id, 79);
+            assert_eq!(frame_header.total_len, header.stored_len);
+            assert_eq!(frame_header.stored_checksum, header.stored_checksum);
+            assert_eq!(frame_header.fragment_offset as usize, assembled.len());
+            assembled.extend_from_slice(payload);
+            frames_checked += 1;
+        }
+        assert_eq!(assembled.len(), header.stored_len as usize);
+        assert_eq!(*blake3::hash(&assembled).as_bytes(), header.stored_checksum);
+        let raw_metrics = relay.metrics_snapshot().unwrap();
+        assert_eq!(raw_metrics.zstd_decompress_bytes, 0);
+        assert_eq!(raw_metrics.zstd_compress_bytes, 0);
+        assert_eq!(raw_metrics.envelope_rebuilds, 0);
+        assert_eq!(raw_metrics.hex_bytes, 0);
+        assert_eq!(raw_metrics.json_bytes, 0);
+        assert!(raw_metrics.net_tx_bytes >= u64::from(header.stored_len));
+        assert_eq!(raw_metrics.frames, frames_checked);
+        assert!(
+            raw_metrics.allocations
+                < u64::from(header.stored_len) + raw_metrics.net_tx_bytes + 1024
+        );
 
         drop(relay);
         let _ = std::fs::remove_dir_all(&dir);

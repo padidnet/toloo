@@ -8,8 +8,8 @@ use crate::api::hello::Hello;
 use crate::api::push::{PushAckCursor, PushDeviceRegistration};
 use crate::api::sync::{
     FetchByEidRequest, FetchSeqRangeRequest, GapReset, RefillBatch, RefillBatchAck,
-    RoomHistoryRecord, RoomHistoryRequest, RoomHistoryStatus, SyncSliceRecord, SyncSliceRequest,
-    SyncSliceStatus,
+    RoomChunkHeader, RoomChunkRequest, RoomHistoryRecord, RoomHistoryRequest, RoomHistoryStatus,
+    SyncSliceRecord, SyncSliceRequest, SyncSliceStatus,
 };
 use crate::api::transfer::{MAX_API_CHUNK_BYTES, decode_hex, validate_hash32};
 
@@ -409,6 +409,12 @@ pub enum ApiMessage {
     RoomHistoryStatus {
         status: RoomHistoryStatus,
     },
+    RoomChunkRequest {
+        request: RoomChunkRequest,
+    },
+    RoomChunkHeader {
+        header: RoomChunkHeader,
+    },
 }
 
 impl ApiMessage {
@@ -446,6 +452,8 @@ impl ApiMessage {
             Self::RoomHistoryRequest { request } => request.validate(),
             Self::RoomHistoryRecord { record } => record.validate(),
             Self::RoomHistoryStatus { status } => status.validate(),
+            Self::RoomChunkRequest { request } => request.validate(),
+            Self::RoomChunkHeader { header } => header.validate(),
         }
     }
 }

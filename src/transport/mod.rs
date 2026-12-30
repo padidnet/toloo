@@ -34,9 +34,10 @@ pub use proxy::{
     encode_http_connect_request, encode_socks5_ip_request, encode_socks5_remote_request,
 };
 pub use stealth::{
-    FRAME_HEADER_LEN, FRAME_TYPE_DATA, FRAME_TYPE_RESUME, FRAME_TYPE_SYNC_SLICE, FrameHeader,
-    MAGIC_DATA, MAGIC_HANDSHAKE_INIT, MAGIC_HANDSHAKE_RESPONSE, MAGIC_RESUME, MimicTemplate,
-    RESUME_BODY_LEN, RESUME_PACKET_LEN, RelayConfig, RelayUri, ReplayFilter, ResumeBody,
-    SYNC_SLICE_LEN, StealthConfig, StealthError, SyncSlice, decode_b64url, encode_b64url,
+    FRAME_HEADER_LEN, FRAME_TYPE_ARCHIVE_CHUNK, FRAME_TYPE_DATA, FRAME_TYPE_RESUME,
+    FRAME_TYPE_SYNC_SLICE, FrameHeader, MAGIC_DATA, MAGIC_HANDSHAKE_INIT, MAGIC_HANDSHAKE_RESPONSE,
+    MAGIC_RESUME, MimicTemplate, RESUME_BODY_LEN, RESUME_PACKET_LEN, RelayConfig, RelayUri,
+    ReplayFilter, ResumeBody, SYNC_SLICE_LEN, StealthConfig, StealthError, SyncSlice,
+    decode_b64url, encode_b64url,
 };
 pub use tcp::{MAX_TCP_PACKET_BYTES, read_tcp_packet, tcp_length_mask, write_tcp_packet};

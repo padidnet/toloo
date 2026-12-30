@@ -23,8 +23,8 @@ use crate::protocol::registry::VerifiedRegistry;
 use crate::protocol::types::EnvelopeClass;
 use crate::protocol::validation::parse_validated_envelope;
 use crate::server::archive::{
-    ArchiveError, ArchiveManifest, ArchiveManifestEntry, ArchiveRecord, ArchiveStore,
-    ArchiveWriteRecord, RoomHistoryCursor, TieredConfig, abort_before_transaction,
+    ArchiveError, ArchiveManifest, ArchiveManifestEntry, ArchiveRawChunk, ArchiveRecord,
+    ArchiveStore, ArchiveWriteRecord, RoomHistoryCursor, TieredConfig, abort_before_transaction,
     begin_compaction_transaction, commit_staged_manifest, finalize_compaction_transaction,
     recover_compaction, swap_compact_pool, write_manifest_staged,
 };
@@ -491,6 +491,28 @@ impl StoragePool {
 
     pub fn archive_manifest(&self) -> &[ArchiveManifestEntry] {
         self.archive.manifest()
+    }
+
+    pub fn latest_raw_chunk(
+        &self,
+        room_or_tag: &[u8; 32],
+        before_timestamp_ms: Option<u64>,
+    ) -> Result<Option<ArchiveRawChunk>, PoolError> {
+        if !self.tiered.enabled {
+            return Ok(None);
+        }
+        Ok(self
+            .archive
+            .latest_raw_chunk(room_or_tag, before_timestamp_ms)?)
+    }
+
+    pub fn read_raw_chunk_into(
+        &self,
+        chunk: &ArchiveRawChunk,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<usize, PoolError> {
+        Ok(self.archive.read_raw_chunk_into(chunk, offset, out)?)
     }
 
     pub fn tiered_stats(&self) -> TieredStats {

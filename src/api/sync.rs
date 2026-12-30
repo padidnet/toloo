@@ -412,3 +412,134 @@ pub fn decode_refill_entries(
     }
     Ok(entries)
 }
+
+use serde::{Deserialize, Serialize};
+
+/// Binary frame magic for raw compressed archive chunk fragments.
+pub const RAW_CHUNK_FRAME_MAGIC: &[u8; 8] = b"TLOORC01";
+/// Fixed raw chunk frame header size.
+pub const RAW_CHUNK_FRAME_HEADER_BYTES: usize = 92;
+/// Maximum raw chunk fragment bytes per transport frame.
+pub const MAX_RAW_CHUNK_FRAGMENT_BYTES: usize = 16 * 1024;
+/// Maximum raw archive chunks requested per request.
+pub const MAX_RAW_ROOM_CHUNKS: u16 = 8;
+
+/// Small control request for raw compressed archive chunks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomChunkRequest {
+    pub request_id: u32,
+    pub room_or_tag: [u8; 32],
+    pub before_timestamp_ms: Option<u64>,
+    pub max_chunks: u16,
+}
+
+impl RoomChunkRequest {
+    pub fn validate(&self) -> Result<(), ApiError> {
+        if self.room_or_tag == [0u8; 32] {
+            return Err(ApiError::InvalidField("room_or_tag"));
+        }
+        if self.max_chunks == 0 || self.max_chunks > MAX_RAW_ROOM_CHUNKS {
+            return Err(ApiError::InvalidField("max_chunks"));
+        }
+        Ok(())
+    }
+}
+
+/// Metadata sent before raw compressed chunk bytes. All integrity fields are
+/// computed once during compaction and served without rehashing/decompression.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomChunkHeader {
+    pub request_id: u32,
+    pub segment_id: u64,
+    pub bucket_day: i64,
+    pub stream_id: [u8; 32],
+    pub min_timestamp_ms: u64,
+    pub max_timestamp_ms: u64,
+    pub chunk_offset: u64,
+    pub stored_len: u32,
+    pub raw_len: u32,
+    pub record_count: u32,
+    pub compressed: bool,
+    pub stored_checksum: [u8; 32],
+    pub merkle_root: [u8; 32],
+}
+
+impl RoomChunkHeader {
+    pub fn validate(&self) -> Result<(), ApiError> {
+        if self.segment_id == 0
+            || self.stream_id == [0u8; 32]
+            || self.stored_len == 0
+            || self.raw_len == 0
+            || self.record_count == 0
+        {
+            return Err(ApiError::InvalidField("room chunk header"));
+        }
+        Ok(())
+    }
+}
+
+/// Binary raw chunk fragment header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawChunkFrameHeader {
+    pub request_id: u32,
+    pub segment_id: u64,
+    pub chunk_offset: u64,
+    pub total_len: u32,
+    pub fragment_offset: u32,
+    pub fragment_len: u32,
+    pub compressed: bool,
+    pub stored_checksum: [u8; 32],
+}
+
+pub fn encode_raw_chunk_frame(
+    header: &RawChunkFrameHeader,
+    bytes: &[u8],
+) -> Result<Vec<u8>, ApiError> {
+    if bytes.is_empty()
+        || bytes.len() > MAX_RAW_CHUNK_FRAGMENT_BYTES
+        || bytes.len() != header.fragment_len as usize
+        || header.fragment_offset.saturating_add(header.fragment_len) > header.total_len
+    {
+        return Err(ApiError::InvalidChunk("raw chunk fragment"));
+    }
+    let mut out = Vec::with_capacity(RAW_CHUNK_FRAME_HEADER_BYTES + bytes.len());
+    out.extend_from_slice(RAW_CHUNK_FRAME_MAGIC);
+    out.extend_from_slice(&header.request_id.to_le_bytes());
+    out.extend_from_slice(&header.segment_id.to_le_bytes());
+    out.extend_from_slice(&header.chunk_offset.to_le_bytes());
+    out.extend_from_slice(&header.total_len.to_le_bytes());
+    out.extend_from_slice(&header.fragment_offset.to_le_bytes());
+    out.extend_from_slice(&header.fragment_len.to_le_bytes());
+    out.push(u8::from(header.compressed));
+    out.extend_from_slice(&[0u8; 3]);
+    out.extend_from_slice(&header.stored_checksum);
+    out.extend_from_slice(bytes);
+    Ok(out)
+}
+
+pub fn decode_raw_chunk_frame(bytes: &[u8]) -> Result<(RawChunkFrameHeader, &[u8]), ApiError> {
+    if bytes.len() < RAW_CHUNK_FRAME_HEADER_BYTES || &bytes[..8] != RAW_CHUNK_FRAME_MAGIC {
+        return Err(ApiError::InvalidChunk("raw chunk frame header"));
+    }
+    let header = RawChunkFrameHeader {
+        request_id: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+        segment_id: u64::from_le_bytes(bytes[12..20].try_into().unwrap()),
+        chunk_offset: u64::from_le_bytes(bytes[20..28].try_into().unwrap()),
+        total_len: u32::from_le_bytes(bytes[28..32].try_into().unwrap()),
+        fragment_offset: u32::from_le_bytes(bytes[32..36].try_into().unwrap()),
+        fragment_len: u32::from_le_bytes(bytes[36..40].try_into().unwrap()),
+        compressed: bytes[40] != 0,
+        stored_checksum: bytes[44..76].try_into().unwrap(),
+    };
+    let payload = &bytes[RAW_CHUNK_FRAME_HEADER_BYTES..];
+    if payload.len() != header.fragment_len as usize
+        || payload.is_empty()
+        || payload.len() > MAX_RAW_CHUNK_FRAGMENT_BYTES
+        || header.fragment_offset.saturating_add(header.fragment_len) > header.total_len
+    {
+        return Err(ApiError::InvalidChunk("raw chunk frame payload"));
+    }
+    Ok((header, payload))
+}
