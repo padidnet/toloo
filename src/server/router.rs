@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
-use crate::net::ReplayFilter;
+use crate::transport::ReplayFilter;
 
 /// Default server relay allows four devices per identity.
 pub const SERVER_MAX_DEVICES_PER_IDENTITY: usize = 4;

@@ -4,12 +4,12 @@ use core::fmt;
 
 use snow::{HandshakeState, TransportState};
 
-use crate::net::stealth::{
+use crate::transport::stealth::{
     FRAME_HEADER_LEN, FrameHeader, MAGIC_DATA, MAGIC_HANDSHAKE_INIT, MAGIC_HANDSHAKE_RESPONSE,
     StealthConfig,
 };
 
-/// Noise cipher suite used by Toloo v3.
+/// Noise cipher suite used by Toloo Stealth Transport.
 pub const NOISE_PATTERN: &str = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
 /// Maximum Noise transport overhead for ChaChaPoly/BLAKE2s IK (16-byte tag).
 pub const NOISE_TAG_LEN: usize = 16;
@@ -17,14 +17,14 @@ pub const NOISE_TAG_LEN: usize = 16;
 const HANDSHAKE_BUF_LEN: usize = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NetError {
+pub enum TransportError {
     Noise(String),
     InvalidMagic,
     Truncated,
     InvalidHandshake(&'static str),
 }
 
-impl fmt::Display for NetError {
+impl fmt::Display for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Noise(message) => write!(f, "Noise protocol error: {message}"),
@@ -35,9 +35,9 @@ impl fmt::Display for NetError {
     }
 }
 
-impl std::error::Error for NetError {}
+impl std::error::Error for TransportError {}
 
-impl From<snow::Error> for NetError {
+impl From<snow::Error> for TransportError {
     fn from(error: snow::Error) -> Self {
         Self::Noise(error.to_string())
     }
@@ -48,11 +48,11 @@ pub fn build_initiator(
     local_private_key: &[u8; 32],
     remote_public_key: &[u8; 32],
     psk: &[u8; 32],
-) -> Result<HandshakeState, NetError> {
+) -> Result<HandshakeState, TransportError> {
     Ok(snow::Builder::new(
         NOISE_PATTERN
             .parse()
-            .map_err(|error| NetError::Noise(format!("{error:?}")))?,
+            .map_err(|error| TransportError::Noise(format!("{error:?}")))?,
     )
     .local_private_key(local_private_key)
     .remote_public_key(remote_public_key)
@@ -64,11 +64,11 @@ pub fn build_initiator(
 pub fn build_responder(
     local_private_key: &[u8; 32],
     psk: &[u8; 32],
-) -> Result<HandshakeState, NetError> {
+) -> Result<HandshakeState, TransportError> {
     Ok(snow::Builder::new(
         NOISE_PATTERN
             .parse()
-            .map_err(|error| NetError::Noise(format!("{error:?}")))?,
+            .map_err(|error| TransportError::Noise(format!("{error:?}")))?,
     )
     .local_private_key(local_private_key)
     .psk(2, psk)
@@ -80,12 +80,12 @@ pub fn write_init_packet(
     config: &StealthConfig,
     handshake: &mut HandshakeState,
     device_id: u64,
-) -> Result<Vec<u8>, NetError> {
+) -> Result<Vec<u8>, TransportError> {
     let mut noise = [0u8; HANDSHAKE_BUF_LEN];
     let len = handshake.write_message(&device_id.to_le_bytes(), &mut noise)?;
     let junk = config
         .random_junk(config.s1 as usize)
-        .map_err(|error| NetError::Noise(error.to_string()))?;
+        .map_err(|error| TransportError::Noise(error.to_string()))?;
     let mut packet = Vec::with_capacity(4 + junk.len() + len);
     packet.extend_from_slice(&config.magic[MAGIC_HANDSHAKE_INIT].to_le_bytes());
     packet.extend_from_slice(&junk);
@@ -98,7 +98,7 @@ pub fn read_init_packet(
     config: &StealthConfig,
     handshake: &mut HandshakeState,
     packet: &[u8],
-) -> Result<u64, NetError> {
+) -> Result<u64, TransportError> {
     let body = strip_packet(
         packet,
         config.magic[MAGIC_HANDSHAKE_INIT],
@@ -107,7 +107,7 @@ pub fn read_init_packet(
     let mut payload = [0u8; HANDSHAKE_BUF_LEN];
     let len = handshake.read_message(body, &mut payload)?;
     if len < 8 {
-        return Err(NetError::InvalidHandshake("missing device_id"));
+        return Err(TransportError::InvalidHandshake("missing device_id"));
     }
     Ok(u64::from_le_bytes(payload[..8].try_into().unwrap()))
 }
@@ -117,12 +117,12 @@ pub fn write_response_packet(
     config: &StealthConfig,
     handshake: &mut HandshakeState,
     relay_timestamp: u64,
-) -> Result<Vec<u8>, NetError> {
+) -> Result<Vec<u8>, TransportError> {
     let mut noise = [0u8; HANDSHAKE_BUF_LEN];
     let len = handshake.write_message(&relay_timestamp.to_le_bytes(), &mut noise)?;
     let junk = config
         .random_junk(config.s2 as usize)
-        .map_err(|error| NetError::Noise(error.to_string()))?;
+        .map_err(|error| TransportError::Noise(error.to_string()))?;
     let mut packet = Vec::with_capacity(4 + junk.len() + len);
     packet.extend_from_slice(&config.magic[MAGIC_HANDSHAKE_RESPONSE].to_le_bytes());
     packet.extend_from_slice(&junk);
@@ -135,7 +135,7 @@ pub fn read_response_packet(
     config: &StealthConfig,
     handshake: &mut HandshakeState,
     packet: &[u8],
-) -> Result<u64, NetError> {
+) -> Result<u64, TransportError> {
     let body = strip_packet(
         packet,
         config.magic[MAGIC_HANDSHAKE_RESPONSE],
@@ -144,7 +144,7 @@ pub fn read_response_packet(
     let mut payload = [0u8; HANDSHAKE_BUF_LEN];
     let len = handshake.read_message(body, &mut payload)?;
     if len < 8 {
-        return Err(NetError::InvalidHandshake("missing relay timestamp"));
+        return Err(TransportError::InvalidHandshake("missing relay timestamp"));
     }
     Ok(u64::from_le_bytes(payload[..8].try_into().unwrap()))
 }
@@ -155,7 +155,7 @@ pub fn write_data_packet(
     transport: &mut TransportState,
     header: &FrameHeader,
     payload: &[u8],
-) -> Result<Vec<u8>, NetError> {
+) -> Result<Vec<u8>, TransportError> {
     let mut plain = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
     plain.extend_from_slice(&header.encode_tcp_masked());
     plain.extend_from_slice(payload);
@@ -173,37 +173,37 @@ pub fn read_data_packet(
     config: &StealthConfig,
     transport: &mut TransportState,
     packet: &[u8],
-) -> Result<(FrameHeader, Vec<u8>), NetError> {
+) -> Result<(FrameHeader, Vec<u8>), TransportError> {
     if packet.len() < 4
         || u32::from_le_bytes(packet[..4].try_into().unwrap()) != config.magic[MAGIC_DATA]
     {
-        return Err(NetError::InvalidMagic);
+        return Err(TransportError::InvalidMagic);
     }
     let ciphertext = &packet[4..];
     let mut plain = vec![0u8; ciphertext.len()];
     let len = transport.read_message(ciphertext, &mut plain)?;
     plain.truncate(len);
     if plain.len() < FRAME_HEADER_LEN {
-        return Err(NetError::Truncated);
+        return Err(TransportError::Truncated);
     }
     let header = FrameHeader::decode_tcp_masked(&plain[..FRAME_HEADER_LEN])
-        .map_err(|_| NetError::Truncated)?;
+        .map_err(|_| TransportError::Truncated)?;
     let payload = plain[FRAME_HEADER_LEN..].to_vec();
     if payload.len() != header.payload_len as usize {
-        return Err(NetError::Truncated);
+        return Err(TransportError::Truncated);
     }
     Ok((header, payload))
 }
 
-fn strip_packet(packet: &[u8], magic: u32, padding_len: usize) -> Result<&[u8], NetError> {
+fn strip_packet(packet: &[u8], magic: u32, padding_len: usize) -> Result<&[u8], TransportError> {
     if packet.len() < 4 {
-        return Err(NetError::Truncated);
+        return Err(TransportError::Truncated);
     }
     if u32::from_le_bytes(packet[..4].try_into().unwrap()) != magic {
-        return Err(NetError::InvalidMagic);
+        return Err(TransportError::InvalidMagic);
     }
     if packet.len() < 4 + padding_len {
-        return Err(NetError::Truncated);
+        return Err(TransportError::Truncated);
     }
     Ok(&packet[4 + padding_len..])
 }

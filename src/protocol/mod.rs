@@ -1,8 +1,9 @@
-//! Frozen shared protocol core.
+//! Toloo data protocol layer.
 //!
-//! This module is always compiled (including in server-only builds) and has no
-//! OS or GUI dependencies. The 296-byte envelope layout is intentionally
-//! frozen; see [`envelope::EnvelopeHeader`] for the field offsets.
+//! This module owns envelopes, the global type registry, IDs, signatures,
+//! encryption, and payload primitives. It is always compiled (including in
+//! server-only builds), has no OS or GUI dependencies, and does not depend on
+//! the transport or relay API layers.
 
 pub mod asset;
 pub mod budget;

@@ -1,8 +1,8 @@
 mod envelope {
     use ed25519_dalek::SigningKey;
-    use toloo::proto::envelope::*;
-    use toloo::proto::events::FlagError;
-    use toloo::proto::events::{
+    use toloo::protocol::envelope::*;
+    use toloo::protocol::events::FlagError;
+    use toloo::protocol::events::{
         EVENT_TYPE_CALL_SIGNAL, EVENT_TYPE_MESSAGE, EVENT_TYPE_PRIVATE, EVENT_TYPE_REACTION,
     };
     use zerocopy::IntoBytes;
@@ -424,11 +424,11 @@ mod envelope {
 }
 
 mod private {
-    use toloo::proto::envelope::{FLAG_BURN_AFTER_READ, FLAG_HAS_REPLY, FLAG_RESERVED_MASK};
-    use toloo::proto::events::{
+    use toloo::protocol::envelope::{FLAG_BURN_AFTER_READ, FLAG_HAS_REPLY, FLAG_RESERVED_MASK};
+    use toloo::protocol::events::{
         EVENT_TYPE_CALL_SIGNAL, EVENT_TYPE_MESSAGE, EVENT_TYPE_PRIVATE, FlagError,
     };
-    use toloo::proto::private::*;
+    use toloo::protocol::private::*;
 
     const ALICE_PRIV: [u8; 32] = [0x11; 32];
     const BOB_PRIV: [u8; 32] = [0x22; 32];
@@ -622,7 +622,7 @@ mod private {
 }
 
 mod budget {
-    use toloo::proto::budget::*;
+    use toloo::protocol::budget::*;
 
     #[test]
     fn golden_public_budget_vectors() {
@@ -695,7 +695,7 @@ mod budget {
 }
 
 mod asset {
-    use toloo::proto::asset::*;
+    use toloo::protocol::asset::*;
 
     fn source(urls: &[&str]) -> AssetSource {
         AssetSource::new(urls.iter().map(|url| (*url).to_owned()).collect()).unwrap()
@@ -1086,7 +1086,7 @@ mod asset {
 }
 
 mod dictionary {
-    use toloo::proto::{
+    use toloo::protocol::{
         ZSTD_DICTIONARY, ZSTD_DICTIONARY_SIZE, compress_with_dictionary, decompress_with_dictionary,
     };
 
@@ -1103,7 +1103,7 @@ mod dictionary {
 }
 
 mod stealth {
-    use toloo::net::stealth::*;
+    use toloo::transport::stealth::*;
 
     #[test]
     fn generated_config_roundtrips_through_invite_uri_and_key_file() {
@@ -1202,9 +1202,23 @@ mod stealth {
     }
 }
 
+mod layers {
+    #[test]
+    fn protocol_api_and_transport_layers_expose_independent_versions() {
+        assert_eq!(
+            toloo::transport::TOLOO_TRANSPORT_NAME,
+            "Toloo Stealth Transport"
+        );
+        assert_eq!(toloo::transport::TOLOO_TRANSPORT_VERSION, 1);
+        assert_eq!(toloo::api::TOLOO_API_NAME, "Toloo Relay API");
+        assert_eq!(toloo::api::TOLOO_API_VERSION, 1);
+        assert_eq!(toloo::protocol::PROTOCOL_VERSION, 0x03);
+    }
+}
+
 mod noise {
-    use toloo::net::noise::*;
-    use toloo::net::stealth::{FRAME_TYPE_DATA, FrameHeader, RelayConfig};
+    use toloo::transport::noise::*;
+    use toloo::transport::stealth::{FRAME_TYPE_DATA, FrameHeader, RelayConfig};
 
     fn relay_config() -> RelayConfig {
         RelayConfig::generate("localhost", 443).unwrap()

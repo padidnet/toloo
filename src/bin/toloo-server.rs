@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,11 +10,12 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use snow::TransportState;
-use toloo::net::{
-    FRAME_TYPE_DATA, RelayConfig, ResumeBody, build_responder, handshake_ephemeral_key,
-    has_known_magic, read_data_packet, read_init_packet, write_response_packet,
-};
 use toloo::server::{DashboardStats, Router, RouterProfile, StoragePool, run_dashboard};
+use toloo::transport::{
+    FRAME_TYPE_DATA, RelayConfig, ResumeBody, build_responder, handshake_ephemeral_key,
+    has_known_magic, read_data_packet, read_init_packet, read_tcp_packet, tcp_length_mask,
+    write_response_packet, write_tcp_packet,
+};
 
 const HELP: &str = "\
 toloo-server — Paddi.net relay daemon
@@ -264,7 +264,7 @@ fn run_daemon(options: Options) -> Result<(), String> {
     let udp = UdpSocket::bind(&bind).map_err(|error| format!("cannot bind UDP {bind}: {error}"))?;
     let tcp =
         TcpListener::bind(&bind).map_err(|error| format!("cannot bind TCP {bind}: {error}"))?;
-    let tcp_mask = (config.stealth.magic[0] as u16) ^ 0x5a3c;
+    let tcp_mask = tcp_length_mask(&config.stealth);
     let shared = Arc::new(Shared {
         config,
         state: Mutex::new(DaemonState { pool, router }),
@@ -542,36 +542,4 @@ fn increment_dropped(shared: &Shared) {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     stats.dropped_scanners += 1;
-}
-
-fn read_tcp_packet(stream: &mut TcpStream, mask: u16) -> io::Result<Option<Vec<u8>>> {
-    let mut length_bytes = [0u8; 2];
-    match stream.read_exact(&mut length_bytes) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error),
-    }
-    let length = u16::from_le_bytes(length_bytes) ^ mask;
-    if length == 0 || length > 8192 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid TCP frame length",
-        ));
-    }
-    let mut packet = vec![0u8; length as usize];
-    stream.read_exact(&mut packet)?;
-    Ok(Some(packet))
-}
-
-fn write_tcp_packet(stream: &mut TcpStream, packet: &[u8], mask: u16) -> io::Result<()> {
-    if packet.len() > u16::MAX as usize {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "TCP frame too large",
-        ));
-    }
-    let masked = (packet.len() as u16) ^ mask;
-    stream.write_all(&masked.to_le_bytes())?;
-    stream.write_all(packet)?;
-    stream.flush()
 }

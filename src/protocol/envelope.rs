@@ -13,7 +13,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use zerocopy::byteorder::little_endian::{U16, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-use crate::proto::events::{EVENT_TYPE_MESSAGE, EventType, FlagError, validate_flags};
+use crate::protocol::events::{EVENT_TYPE_MESSAGE, EventType, FlagError, validate_flags};
 
 /// Protocol version stored at byte `0x0000`.
 pub const PROTOCOL_VERSION: u8 = 0x03;
@@ -360,7 +360,7 @@ impl<'a> Envelope<'a> {
         if self.header.sig_depth2 == [0; 64] {
             return Err(EnvelopeError::MissingDepth2Signature);
         }
-        if self.header.event_type.get() == crate::proto::events::EVENT_TYPE_PRIVATE {
+        if self.header.event_type.get() == crate::protocol::events::EVENT_TYPE_PRIVATE {
             return Err(EnvelopeError::InvalidDepth);
         }
         let verifying_key = VerifyingKey::from_bytes(&self.header.room_or_tag)

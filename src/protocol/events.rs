@@ -2,7 +2,7 @@
 
 use core::fmt;
 
-use crate::proto::envelope::{
+use crate::protocol::envelope::{
     FLAG_BURN_AFTER_READ, FLAG_EPHEMERAL_NO_STORE, FLAG_HAS_REPLY, FLAG_RESERVED_MASK,
     FLAG_SPONSORED,
 };

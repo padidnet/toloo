@@ -1329,13 +1329,13 @@ Maximum total sizes: 4,096 bytes for EVENT, USER, TRUST, ROOM, and DIRECTORY;
 Toloo is organized into independently versioned layers. A change in one layer
 must not require changing the wire format or stored data of another layer.
 
-| Layer | Responsibility | Independence rule |
-| --- | --- | --- |
-| **Data/envelope** (this document) | Envelope shell, global types, payload schemas, signatures, IDs, class semantics | Versioned as the data protocol; changes to existing definitions require a new protocol major; new features use new type IDs |
-| **Request/API** | Client↔relay requests: submit/fetch envelopes, sync ranges, subscriptions, report submission, capabilities | Versioned/negotiated independently; request formats are not envelopes |
-| **Transport/wire** | Noise_IKpsk2 handshake, stealth headers, UDP/TCP framing, padding, mutex streams, compression, resume/replay protection | Versioned independently; carries opaque envelope slices and API messages; never parses envelope types or payloads |
-| **File/URI serialization** | `.toloo` 4-byte record framing, `toloo://` compressed encoding, QR pagination | Versioned independently as outer serialization; carries opaque envelope bytes |
-| **Application release** | Client/server binaries and UI | Independent of all wire/data protocol versions |
+| Layer | Code module | Responsibility | Independence rule |
+| --- | --- | --- | --- |
+| **Data/envelope** (this document) | `src/protocol/` | Envelope shell, global types, payload schemas, signatures, IDs, class semantics | Versioned as the data protocol; changes to existing definitions require a new protocol major; new features use new type IDs |
+| **Request/API** | `src/api/` | Client↔relay requests: submit/fetch envelopes, sync ranges, subscriptions, report submission, capabilities | Versioned/negotiated independently; request formats are not envelopes |
+| **Transport/wire** | `src/transport/` — **Toloo Stealth Transport** | Noise_IKpsk2 handshake, stealth headers, UDP/TCP framing, padding, muxed streams, compression, resume/replay protection | Versioned independently as Toloo Stealth Transport; carries opaque envelope slices and API messages; never parses envelope types or payloads |
+| **File/URI serialization** | envelope serialization helpers | `.toloo` 4-byte record framing, `toloo://` compressed encoding, QR pagination | Versioned independently as outer serialization; carries opaque envelope bytes |
+| **Application release** | client/server binaries | Client/server binaries and UI | Independent of all wire/data protocol versions |
 
 ### 12.1 Boundary rules
 
@@ -1357,8 +1357,9 @@ must not require changing the wire format or stored data of another layer.
 
 ### 12.2 Version negotiation
 
-- The transport handshake negotiates **transport version** and advertises
-  supported **data protocol version(s)** and **API capabilities**.
+- The Toloo Stealth Transport handshake negotiates **transport version**
+  (`TOLOO_TRANSPORT_VERSION`) and advertises supported **data protocol
+  version(s)** and **API capabilities** (`TOLOO_API_VERSION`).
 - Data protocol versions describe envelope/type semantics. Type IDs remain
   globally unique and are never reused across data protocol majors.
 - API capability flags negotiate request features (for example sync slicing,

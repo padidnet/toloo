@@ -2,7 +2,7 @@
 
 Toloo is a fresh, text-first chat client built with [GPUI](https://gpui.rs) through [`gpui-kit`](https://gpui-kit.com). It is designed around one priority: text chat should open rooms and scroll through history without the UI getting in the way.
 
-The crate now has two binary targets from day one: the GPUI desktop client (`toloo`) behind the default `client` feature, and the bare-metal Linux/OpenWrt relay (`toloo-server`) behind the optional `server` feature. The shared protocol core lives in `src/proto/` and stays free of GUI and OS dependencies. No old client code is imported.
+The crate now has two binary targets from day one: the GPUI desktop client (`toloo`) behind the default `client` feature, and the bare-metal Linux/OpenWrt relay (`toloo-server`) behind the optional `server` feature. The codebase is split into independently versioned layers: the data protocol in `src/protocol/`, the relay request/API layer in `src/api/`, and the Toloo Stealth Transport in `src/transport/`. No old client code is imported.
 
 The client starts with no data by default; pass `--mock` to launch the standalone deterministic in-memory mock corpus for UI/hardware testing.
 
@@ -16,8 +16,8 @@ The client starts with no data by default; pass `--mock` to launch the standalon
 - **Live byte-budget ring.** The composer shows a circular budget indicator above **Send**. It counts UTF-8 bytes (3,796 B plaintext + 4 B Message framing per public message; 3,711 B plaintext + 4 B Message framing + 5 B Private inner header + 80 B crypto overhead per encrypted DM), turns amber above 88%, turns red when a message needs multiple parts, and reports the part count.
 - **Local redb storage backend.** `LocalStore` persists identity keys, cached X25519 pair keys, TOFU pins, room message rows, and byte-offset sync cursors in a 4 KiB page-aligned redb B-tree.
 - **Relay storage and routing core.** `StoragePool` pre-allocates and maps `pool.dat` with `fallocate`/`mmap2`, appends fixed-header envelopes, upgrades Depth 2/3 signatures in-place, and maintains a flat `Box<[u64]>` Struct-of-Arrays index with `index.snap` checkpoints. `Router` enforces device-slot limits (4 per identity for `--profile server`, 2 for `--profile router`), LRU eviction, global u32 room/peer aliases, and a 60-second Bloom replay filter.
-- **Stealth relay transport.** `toloo-server keygen` creates per-relay magic headers H1..H4, S1/S2 padding lengths, junk packet settings, and a benign mimic template embedded in a `toloo://relay/...` invite URI. `toloo-server uri` reprints the URI from a key file. The transport implements Noise_IKpsk2, junk pre-packets, silent scanner drops, handshake response timestamps, multiplexed frame headers with masked TCP lengths, RESUME/SYNC_SLICE codecs, UDP + TCP listeners, and an optional `--tui` ratatui dashboard.
-- **Frozen v3 protocol core.** `src/proto/` implements the 296-byte zerocopy envelope header (`channel_id`, frozen flags, zeroed reserved bytes), the full event type registry, BLAKE3 eid/PoW, Ed25519 Depth 1/2/3 signatures with batch verification, the Private (`0x0001`) X25519/ChaCha20-Poly1305 wrapper with its 5-byte inner header, `AssetSource` and `Text` entity codecs/validation, and live budget math.
+- **Toloo Stealth Transport.** The transport layer lives in `src/transport/` with its own name and version (`TOLOO_TRANSPORT_NAME`, `TOLOO_TRANSPORT_VERSION`), independent from the data protocol. `toloo-server keygen` creates per-relay magic headers H1..H4, S1/S2 padding lengths, junk packet settings, and a benign mimic template embedded in a `toloo://relay/...` invite URI. `toloo-server uri` reprints the URI from a key file. The transport implements Noise_IKpsk2, junk pre-packets, silent scanner drops, handshake response timestamps, multiplexed frame headers with masked TCP lengths, RESUME/SYNC_SLICE codecs, UDP + TCP listeners, and an optional `--tui` ratatui dashboard.
+- **Data protocol core.** `src/protocol/` implements the envelope header, event/type registry, BLAKE3 eid/PoW, Ed25519 Depth 1/2/3 signatures with batch verification, the Private (`0x0001`) X25519/ChaCha20-Poly1305 wrapper with its 5-byte inner header, `AssetSource` and `Text` entity codecs/validation, and live budget math. It has no dependency on the transport or API layers.
 - **Selectable message text.** Message bodies use native GPUI text selection, so dragging selects partial text inside a message (or across visible messages) and copies it with the platform copy shortcut.
 - **Message multi-selection.** Click messages to toggle selection, Shift-click to select a contiguous range, or hover a row to reveal its checkbox. Selected messages show a highlighted row/bubble and a selection toolbar with **Cancel**, **Copy**, and **Delete** actions.
 - **Message actions and shortcuts.** Right-click any message for a context menu with copy, select/deselect, and bulk-selection actions. `Escape` clears selection, `Delete`/`Backspace` deletes selected messages, and the platform copy shortcut copies selected messages.
@@ -94,12 +94,14 @@ The test suite covers:
 
 ```text
 src/
-├── lib.rs                  # Exports proto, net, and feature-gated client/server modules
-├── proto/                  # Shared core: envelope, event registry, Private wrapper, AssetSource/Text, budget math
-├── net/                    # Noise_IKpsk2, stealth URI/framing, RESUME/SYNC_SLICE, replay filter
+├── lib.rs                  # Exports protocol, api, transport, and feature-gated client/server modules
+├── protocol/               # Data layer: envelope, event registry, Private wrapper, AssetSource/Text, budget math
+├── api/                    # Relay request/response API layer (not envelopes), independently versioned
+├── transport/              # Toloo Stealth Transport: Noise_IKpsk2, stealth framing, TCP/UDP framing, replay filter
 │   ├── mod.rs
 │   ├── stealth.rs
-│   └── noise.rs
+│   ├── noise.rs
+│   └── tcp.rs
 ├── bin/
 │   ├── toloo.rs            # GPUI client binary (required-features = ["client"])
 │   └── toloo-server.rs     # Relay daemon with keygen/uri subcommands and --tui
@@ -119,13 +121,14 @@ src/
 
 | Path | Role |
 | --- | --- |
-| `src/lib.rs` | Crate facade with `proto`, `net`, `#[cfg(feature = "client")] client`, and `#[cfg(feature = "server")] server`. |
+| `src/lib.rs` | Crate facade with `protocol`, `api`, `transport`, `#[cfg(feature = "client")] client`, and `#[cfg(feature = "server")] server`. |
 | `src/bin/toloo.rs` | Desktop entry point; supports `--mock` and `--help`. |
 | `src/bin/toloo-server.rs` | Relay daemon entry point; `keygen`, `uri`, headless UDP/TCP listeners, `--tui`, `--profile`. |
 | `src/client/ui.rs` | `ChatView`: sidebar, selection toolbar, virtualized message list, message actions, budget ring, composer. |
 | `src/client/store.rs` | `ChatStore` mock/empty state and `LocalStore` redb persistence backend. |
-| `src/proto/` | Frozen v3 envelope, event registry, PoW/eid/signatures, Private encryption/decryption, AssetSource/Text codecs, live budget math, 4 KiB zstd dictionary. |
-| `src/net/` | Stealth invite URI, Noise_IKpsk2 handshake/data helpers, masked frames, RESUME/SYNC_SLICE, replay Bloom filter. |
+| `src/protocol/` | Data protocol: envelope, event registry, PoW/eid/signatures, Private encryption/decryption, AssetSource/Text codecs, live budget math, 4 KiB zstd dictionary. |
+| `src/api/` | Relay request/response and capability layer (not envelopes), versioned independently. |
+| `src/transport/` | Toloo Stealth Transport: invite URI, Noise_IKpsk2 handshake/data helpers, masked frames, RESUME/SYNC_SLICE, TCP packet framing, replay Bloom filter. |
 | `src/server/` | Zero-copy storage pool, device-slot router/aliases, ratatui dashboard. |
 | `tests/client.rs` | Bidi, mock corpus, theme, `ChatStore`, and redb `LocalStore` tests. |
 | `tests/protocol.rs` | Envelope/flag/depth/PoW/signature vectors, Private wrapper cold-decrypt, AssetSource/Text validation, budget limits, dictionary, stealth URI/framing, and Noise handshake tests. |
@@ -136,7 +139,7 @@ src/
 ## Design notes
 
 - **Feature-gated UI:** `gpui-kit` is optional and only compiled for the default `client` feature. A server-only build pulls in neither GPUI nor X11/Wayland/OpenGL libraries.
-- **Shared protocol core:** `proto` and `net` are always compiled and contain no OS/GUI dependencies, so client and bare-metal server validate the same wire rules.
+- **Independent layers:** `protocol`, `api`, and `transport` are always compiled and have no OS/GUI dependencies. The protocol layer does not depend on transport; transport carries opaque envelope/API payloads; each layer is versioned separately so a transport upgrade does not require a data-protocol upgrade and vice versa.
 - **Fixed-height room rows:** each sidebar row is exactly `78px` high, which keeps `uniform_list` layout O(visible rows).
 - **Variable-height message rows:** bubbles wrap naturally, and `ListState` measures only the visible range plus a small overdraw.
 - **Incremental updates:** sending a message splices exactly one item into `ListState` (`splice(old..old, 1)`) and re-engages tail following instead of resetting the entire list. Switching rooms resets the list with a uniform height hint and tail-follows the newest message.
@@ -178,6 +181,6 @@ The `sync-arch-package` job calls `.github/workflows/update-arch-package.yml` wi
 
 ## Roadmap
 
-1. **Foundation milestone (this repo state):** dual binary targets, frozen v3 protocol envelope, event registry, Private wrapper and AssetSource/Text primitives, live budget ring, redb local storage, stealth Noise_IKpsk2 transport, zero-copy relay pool, device-slot router, keygen/uri CLI, and optional TUI.
+1. **Foundation milestone (this repo state):** dual binary targets, independent protocol/api/transport layers, data protocol envelope and type registry, Private wrapper and AssetSource/Text primitives, live budget ring, redb local storage, Toloo Stealth Transport (Noise_IKpsk2), zero-copy relay pool, device-slot router, keygen/uri CLI, and optional TUI.
 2. **Transport + relay follow-up:** wire the client sync path into incremental `ListState::splice` updates, complete 0-RTT state handoff on resume, and add Linux io_uring/SO_ZEROCOPY with ephemeral epoll fallback.
 3. **Mobile + web:** validate GPUI's IME, RTL shaping, and frame pacing on Android/iOS, and evaluate the mini-app web renderer separately before committing to a single mobile stack.

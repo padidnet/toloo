@@ -2,8 +2,8 @@ mod pool {
     use std::path::PathBuf;
 
     use ed25519_dalek::SigningKey;
-    use toloo::proto::envelope::{EnvelopeHeader, build_depth1_envelope, parse_envelope};
-    use toloo::proto::events::EVENT_TYPE_MESSAGE;
+    use toloo::protocol::envelope::{EnvelopeHeader, build_depth1_envelope, parse_envelope};
+    use toloo::protocol::events::EVENT_TYPE_MESSAGE;
     use toloo::server::pool::*;
     use zerocopy::byteorder::little_endian::{U16, U64};
 

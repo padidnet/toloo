@@ -14,7 +14,7 @@ use std::sync::atomic::{Ordering, fence};
 use memmap2::{MmapMut, MmapOptions};
 use zerocopy::FromBytes;
 
-use crate::proto::envelope::{
+use crate::protocol::envelope::{
     EnvelopeHeader, HEADER_LEN, MAX_ENVELOPE_BYTES, compute_eid, parse_envelope,
 };
 
@@ -394,8 +394,8 @@ impl StoragePool {
                 break;
             };
             let payload_len = header.payload_len();
-            if header.version != crate::proto::PROTOCOL_VERSION
-                || payload_len > crate::proto::MAX_PAYLOAD_BYTES
+            if header.version != crate::protocol::PROTOCOL_VERSION
+                || payload_len > crate::protocol::MAX_PAYLOAD_BYTES
             {
                 break;
             }

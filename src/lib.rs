@@ -1,11 +1,19 @@
 //! Toloo — shared protocol, transport, client, and relay crates.
 //!
-//! The protocol and transport modules are always compiled and stay free of
-//! GUI and OS-specific dependencies. The GPUI client lives behind the default
-//! `client` feature, while the bare-metal relay lives behind `server`.
+//! Layers are compiled and versioned independently:
+//! - [`protocol`]: Toloo data protocol (envelopes, types, IDs, signing,
+//!   encryption, budgets). It does not depend on transport or GUI code.
+//! - [`api`]: relay request/response and capability messages; not envelopes.
+//! - [`transport`]: Toloo Stealth Transport (Noise_IKpsk2, stealth framing,
+//!   resumable multiplexed sessions, replay filtering). It does not parse
+//!   envelopes or depend on the data protocol.
+//!
+//! The GPUI client lives behind the default `client` feature, while the
+//! bare-metal relay lives behind `server`.
 
-pub mod net;
-pub mod proto;
+pub mod api;
+pub mod protocol;
+pub mod transport;
 
 #[cfg(feature = "client")]
 pub mod client;

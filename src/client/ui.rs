@@ -21,7 +21,7 @@ use gpui_kit::{
 
 use crate::client::store::ChatStore;
 use crate::client::theme;
-use crate::proto::{BudgetStatus, ChatMode, measure_message_budget};
+use crate::protocol::{BudgetStatus, ChatMode, measure_message_budget};
 
 const SIDEBAR_WIDTH: f32 = 312.0;
 const ROOM_ROW_HEIGHT: f32 = 78.0;

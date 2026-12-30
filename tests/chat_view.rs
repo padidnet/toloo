@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 use toloo::client::bidi::Direction;
 use toloo::client::ui::{ChatView, ClientOptions};
-use toloo::proto::ChatMode;
+use toloo::protocol::ChatMode;
 
 fn mount(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<ChatView>) {
     cx.update(gpui_kit::init);
