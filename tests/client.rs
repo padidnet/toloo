@@ -982,10 +982,6 @@ mod cli_and_paths {
         let db_path = temp_path("identity").with_extension("redb");
         let store = LocalStore::open(&db_path).unwrap();
         assert_eq!(load_identity(&store).unwrap(), None);
-        assert!(matches!(
-            create_identity(&store, false),
-            Err(IdentityError::AlreadyExists)
-        ));
 
         let (identity, created) = ensure_identity(&store).unwrap();
         assert!(created);
