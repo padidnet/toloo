@@ -33,6 +33,8 @@ pub const CAP_REFILL_BATCH: u64 = 1 << 12;
 pub const CAP_SERVER_MESH: u64 = 1 << 13;
 /// Peer supports stateless wake-up push registrations and cursor acks.
 pub const CAP_PUSH_WAKEUP: u64 = 1 << 14;
+/// Peer supports tiered hot/archive RoomHistory random-date pagination.
+pub const CAP_ROOM_HISTORY: u64 = 1 << 15;
 /// Mask of all capability bits defined by API version 1.
 pub const CAP_KNOWN_MASK: u64 = CAP_OPAQUE_SYNC_CACHE
     | CAP_REGISTRY_FETCH_APPLY
@@ -47,7 +49,8 @@ pub const CAP_KNOWN_MASK: u64 = CAP_OPAQUE_SYNC_CACHE
     | CAP_SYNC_SLICE
     | CAP_REFILL_BATCH
     | CAP_SERVER_MESH
-    | CAP_PUSH_WAKEUP;
+    | CAP_PUSH_WAKEUP
+    | CAP_ROOM_HISTORY;
 
 /// Capability bitset exchanged in [`Hello`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -100,7 +103,8 @@ impl Capabilities {
                 | CAP_SYNC_SLICE
                 | CAP_REFILL_BATCH
                 | CAP_SERVER_MESH
-                | CAP_PUSH_WAKEUP,
+                | CAP_PUSH_WAKEUP
+                | CAP_ROOM_HISTORY,
         )
     }
 }

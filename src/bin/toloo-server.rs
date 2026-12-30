@@ -13,7 +13,7 @@ use snow::TransportState;
 use toloo::api::{API_STREAM_ID, decode_message, encode_message};
 use toloo::server::{
     DashboardStats, PrivateRelayPolicy, Router, RouterProfile, StorageBrokerHandle, Supervisor,
-    run_dashboard,
+    TieredConfig, run_dashboard,
 };
 use toloo::transport::{
     FRAME_TYPE_DATA, FrameHeader, ProxyList, RelayConfig, ResumeBody, build_responder,
@@ -41,6 +41,10 @@ Options:
   --allowed-pks <pks>                Comma-separated allowed public keys (private relay; filters flags & 0x20)
   --authorities <path>               Authority trust JSON file (default: built-in HQ keys)
   --proxy-list <path>                Multi-proxy list (direct/socks5/socks5h/http)
+  --archive-dir <path>               Cold archive directory (default: <pool>.archive)
+  --hot-retention-hours <hours>      Hot pool retention window (default: 72)
+  --hot-max-bytes <bytes>            Hot pool compaction threshold (default: 256 MiB)
+  --no-archive                       Disable cold archive compaction (router profile does this)
   --no-push                          Disable stateless wake-up push gateway delivery
   --tui                              Show the ratatui operator dashboard
   --out <path>                       keygen output file (default: relay.key)
@@ -61,6 +65,10 @@ struct Options {
     authorities: Option<PathBuf>,
     proxy_list: Option<PathBuf>,
     no_push: bool,
+    archive_dir: Option<PathBuf>,
+    hot_retention_hours: Option<u64>,
+    hot_max_bytes: Option<u64>,
+    no_archive: bool,
     tui: bool,
     out: Option<PathBuf>,
 }
@@ -80,6 +88,10 @@ impl Default for Options {
             authorities: None,
             proxy_list: None,
             no_push: false,
+            archive_dir: None,
+            hot_retention_hours: None,
+            hot_max_bytes: None,
+            no_archive: false,
             tui: false,
             out: None,
         }
@@ -166,6 +178,7 @@ fn parse_command() -> Result<Command, String> {
             "-V" | "--version" => return Ok(Command::Version),
             "--tui" => options.tui = true,
             "--no-push" => options.no_push = true,
+            "--no-archive" => options.no_archive = true,
             "--config" => {
                 options.config = PathBuf::from(next_value(&mut iter, "--config")?);
             }
@@ -202,6 +215,23 @@ fn parse_command() -> Result<Command, String> {
             }
             "--proxy-list" => {
                 options.proxy_list = Some(PathBuf::from(next_value(&mut iter, "--proxy-list")?));
+            }
+            "--archive-dir" => {
+                options.archive_dir = Some(PathBuf::from(next_value(&mut iter, "--archive-dir")?));
+            }
+            "--hot-retention-hours" => {
+                options.hot_retention_hours = Some(
+                    next_value(&mut iter, "--hot-retention-hours")?
+                        .parse()
+                        .map_err(|_| "invalid --hot-retention-hours".to_string())?,
+                );
+            }
+            "--hot-max-bytes" => {
+                options.hot_max_bytes = Some(
+                    next_value(&mut iter, "--hot-max-bytes")?
+                        .parse()
+                        .map_err(|_| "invalid --hot-max-bytes".to_string())?,
+                );
             }
             "--out" => options.out = Some(PathBuf::from(next_value(&mut iter, "--out")?)),
             other => return Err(format!("unknown option `{other}`")),
@@ -264,27 +294,32 @@ fn run_daemon(options: Options) -> Result<(), String> {
 
     let registry_dir = options.pool.with_extension("registry");
     let quarantine_path = options.pool.with_extension("quarantine");
-    let broker = match &options.authorities {
-        Some(path) => {
-            let authorities =
-                toloo::config::load_authorities(path).map_err(|error| error.to_string())?;
-            StorageBrokerHandle::open_with_authorities(
-                &options.pool,
-                options.capacity,
-                &registry_dir,
-                &quarantine_path,
-                authorities,
-            )
-            .map_err(|error| error.to_string())?
-        }
-        None => StorageBrokerHandle::open(
-            &options.pool,
-            options.capacity,
-            &registry_dir,
-            &quarantine_path,
-        )
-        .map_err(|error| error.to_string())?,
+    let mut tiered = TieredConfig::default();
+    if let Some(dir) = &options.archive_dir {
+        tiered.archive_dir = Some(dir.clone());
+    }
+    if let Some(hours) = options.hot_retention_hours {
+        tiered.hot_retention_ms = hours.saturating_mul(60 * 60 * 1000).max(1);
+    }
+    if let Some(bytes) = options.hot_max_bytes {
+        tiered.hot_max_bytes = bytes.max(1);
+    }
+    if options.no_archive || options.profile == RouterProfile::Router {
+        tiered.enabled = false;
+    }
+    let authorities = match &options.authorities {
+        Some(path) => Some(toloo::config::load_authorities(path).map_err(|e| e.to_string())?),
+        None => None,
     };
+    let broker = StorageBrokerHandle::open_with_config(
+        &options.pool,
+        options.capacity,
+        &registry_dir,
+        &quarantine_path,
+        authorities,
+        tiered,
+    )
+    .map_err(|error| error.to_string())?;
     if options.no_push {
         broker
             .set_push_enabled(false)
@@ -361,13 +396,20 @@ fn run_daemon(options: Options) -> Result<(), String> {
     thread::spawn(move || run_tcp_loop(tcp_shared, tcp));
     let maintenance_shared = shared.clone();
     thread::spawn(move || {
+        let mut compact_ticks = 0u32;
         loop {
             thread::sleep(Duration::from_secs(1));
+            let now = now_ms();
             maintenance_shared
                 .supervisor
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .expire_drains(now_ms());
+                .expire_drains(now);
+            compact_ticks = compact_ticks.wrapping_add(1);
+            if compact_ticks >= 60 {
+                compact_ticks = 0;
+                let _ = maintenance_shared.broker.compact(now);
+            }
         }
     });
 

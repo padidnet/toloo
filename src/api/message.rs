@@ -8,7 +8,8 @@ use crate::api::hello::Hello;
 use crate::api::push::{PushAckCursor, PushDeviceRegistration};
 use crate::api::sync::{
     FetchByEidRequest, FetchSeqRangeRequest, GapReset, RefillBatch, RefillBatchAck,
-    SyncSliceRecord, SyncSliceRequest, SyncSliceStatus,
+    RoomHistoryRecord, RoomHistoryRequest, RoomHistoryStatus, SyncSliceRecord, SyncSliceRequest,
+    SyncSliceStatus,
 };
 use crate::api::transfer::{MAX_API_CHUNK_BYTES, decode_hex, validate_hash32};
 
@@ -433,6 +434,9 @@ impl ApiMessage {
                 .map_err(|_| ApiError::InvalidField("merge envelope signature")),
             Self::PushRegister { registration } => registration.validate(),
             Self::PushAckCursor { ack } => ack.validate(),
+            Self::RoomHistoryRequest { request } => request.validate(),
+            Self::RoomHistoryRecord { record } => record.validate(),
+            Self::RoomHistoryStatus { status } => status.validate(),
         }
     }
 }

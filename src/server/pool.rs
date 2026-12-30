@@ -5,6 +5,7 @@
 //! `[record_len: u32 LE][envelope bytes]`. EVENT lifecycle signatures are
 //! upgraded in-place through the mutable mapping.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -14,12 +15,19 @@ use std::sync::atomic::{Ordering, fence};
 
 use memmap2::{MmapMut, MmapOptions};
 
+use crate::protocol::Envelope;
 use crate::protocol::envelope::{
-    EVENT_HEADER_BYTES, MAX_ENVELOPE_BYTES, MAX_REPORT_ENVELOPE_BYTES,
+    EVENT_HEADER_BYTES, EventHeader, MAX_ENVELOPE_BYTES, MAX_REPORT_ENVELOPE_BYTES, compute_eid,
 };
 use crate::protocol::registry::VerifiedRegistry;
 use crate::protocol::types::EnvelopeClass;
 use crate::protocol::validation::parse_validated_envelope;
+use crate::server::archive::{
+    ArchiveError, ArchiveManifest, ArchiveManifestEntry, ArchiveRecord, ArchiveStore,
+    ArchiveWriteRecord, RoomHistoryCursor, TieredConfig, abort_before_transaction,
+    begin_compaction_transaction, commit_staged_manifest, finalize_compaction_transaction,
+    recover_compaction, swap_compact_pool, write_manifest_staged,
+};
 
 const DEFAULT_CAPACITY: u64 = 64 * 1024 * 1024;
 const DEFAULT_CHECKPOINT_EVERY: u64 = 1024;
@@ -37,6 +45,7 @@ pub enum PoolError {
     Full,
     OffsetOutOfBounds,
     IndexSnapshot(&'static str),
+    Archive(ArchiveError),
 }
 
 impl fmt::Display for PoolError {
@@ -47,6 +56,7 @@ impl fmt::Display for PoolError {
             Self::Full => f.write_str("storage pool is full"),
             Self::OffsetOutOfBounds => f.write_str("storage offset is out of bounds"),
             Self::IndexSnapshot(message) => write!(f, "invalid index snapshot: {message}"),
+            Self::Archive(error) => write!(f, "archive storage error: {error}"),
         }
     }
 }
@@ -57,6 +67,49 @@ impl From<std::io::Error> for PoolError {
     fn from(error: std::io::Error) -> Self {
         Self::Io(error)
     }
+}
+
+impl From<ArchiveError> for PoolError {
+    fn from(error: ArchiveError) -> Self {
+        Self::Archive(error)
+    }
+}
+
+/// Compaction fault-injection stages for crash-recovery tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactionFault {
+    AfterArchiveStaging,
+    AfterTransactionMarker,
+    AfterManifestCommit,
+    AfterPoolBackup,
+}
+
+/// Result counters for one tiered compaction cutover.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompactionReport {
+    pub archived_records: u64,
+    pub archived_bytes: u64,
+    pub segments_created: u64,
+    pub retained_hot_records: u64,
+    pub retained_hot_bytes: u64,
+}
+
+/// One reconstructed room-history page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomHistoryPage {
+    pub records: Vec<ArchiveRecord>,
+    pub has_more: bool,
+}
+
+/// Tiered storage statistics exposed for dashboards and tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TieredStats {
+    pub hot_records: usize,
+    pub hot_bytes: u64,
+    pub archive_segments: usize,
+    pub archive_records: u64,
+    pub archive_bytes: u64,
+    pub cache_bytes: usize,
 }
 
 /// Flat Struct-of-Arrays open-addressed hash table.
@@ -170,6 +223,9 @@ pub struct StoragePool {
     checkpoint_every: u64,
     appended_since_checkpoint: u64,
     registry: Option<VerifiedRegistry>,
+    path: PathBuf,
+    tiered: TieredConfig,
+    archive: ArchiveStore,
 }
 
 impl StoragePool {
@@ -204,14 +260,46 @@ impl StoragePool {
         capacity: u64,
         registry: Option<VerifiedRegistry>,
     ) -> Result<Self, PoolError> {
+        Self::open_tiered_with_snapshot(
+            path,
+            snapshot_path,
+            capacity,
+            registry,
+            TieredConfig::disabled(),
+        )
+    }
+
+    /// Open a tiered pool with the default snapshot path.
+    pub fn open_tiered(
+        path: impl AsRef<Path>,
+        capacity: u64,
+        registry: Option<VerifiedRegistry>,
+        tiered: TieredConfig,
+    ) -> Result<Self, PoolError> {
         let path = path.as_ref();
+        let snapshot_path = path.with_extension("snap");
+        Self::open_tiered_with_snapshot(path, snapshot_path, capacity, registry, tiered)
+    }
+
+    /// Open a tiered pool with an explicit snapshot path and archive config.
+    pub fn open_tiered_with_snapshot(
+        path: impl AsRef<Path>,
+        snapshot_path: impl AsRef<Path>,
+        capacity: u64,
+        registry: Option<VerifiedRegistry>,
+        tiered: TieredConfig,
+    ) -> Result<Self, PoolError> {
+        let path = path.as_ref().to_path_buf();
         let snapshot_path = snapshot_path.as_ref().to_path_buf();
+        if tiered.enabled {
+            recover_compaction(&path, &snapshot_path, &tiered)?;
+        }
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(path)?;
+            .open(&path)?;
         let existing_len = file.metadata()?.len();
         let capacity = capacity
             .max(existing_len)
@@ -223,6 +311,7 @@ impl StoragePool {
             file.set_len(capacity)?;
         }
         let mmap = unsafe { MmapOptions::new().len(capacity as usize).map_mut(&file)? };
+        let archive = ArchiveStore::open(&path, &tiered)?;
 
         let mut pool = Self {
             _file: file,
@@ -234,6 +323,9 @@ impl StoragePool {
             checkpoint_every: DEFAULT_CHECKPOINT_EVERY,
             appended_since_checkpoint: 0,
             registry,
+            path,
+            tiered,
+            archive,
         };
         if !pool.load_snapshot() {
             pool.rebuild_index_from_pool()?;
@@ -373,6 +465,337 @@ impl StoragePool {
         Ok(())
     }
 
+    pub fn tiered_config(&self) -> &TieredConfig {
+        &self.tiered
+    }
+
+    pub fn archive_manifest(&self) -> &[ArchiveManifestEntry] {
+        self.archive.manifest()
+    }
+
+    pub fn tiered_stats(&self) -> TieredStats {
+        let entries = self.archive.manifest();
+        TieredStats {
+            hot_records: self.index.len,
+            hot_bytes: self.data_end,
+            archive_segments: entries.len(),
+            archive_records: entries.iter().map(|entry| entry.record_count).sum(),
+            archive_bytes: entries.iter().map(|entry| entry.file_size).sum(),
+            cache_bytes: self.archive.cache_bytes(),
+        }
+    }
+
+    /// Tail-first room history page spanning live hot `pool.dat` and all
+    /// immutable archive segments. Random-date access only touches the matching
+    /// day footer plus one compressed chunk per room segment.
+    pub fn room_slice(
+        &self,
+        room_or_tag: &[u8; 32],
+        before: Option<RoomHistoryCursor>,
+        limit: usize,
+    ) -> Result<RoomHistoryPage, PoolError> {
+        if limit == 0 {
+            return Ok(RoomHistoryPage {
+                records: Vec::new(),
+                has_more: false,
+            });
+        }
+        let query_limit = limit.saturating_add(1);
+        let mut candidates = if self.tiered.enabled {
+            self.archive
+                .room_records(room_or_tag, before, query_limit)?
+        } else {
+            Vec::new()
+        };
+        candidates.extend(self.hot_room_records(room_or_tag, before, query_limit)?);
+        candidates.sort_by_key(|record| std::cmp::Reverse((record.timestamp_ms, record.eid)));
+        let mut seen = HashSet::with_capacity(candidates.len());
+        let mut records = Vec::with_capacity(limit.min(candidates.len()));
+        for record in candidates {
+            if seen.insert(record.eid) {
+                records.push(record);
+            }
+        }
+        let has_more = records.len() > limit;
+        records.truncate(limit);
+        Ok(RoomHistoryPage { records, has_more })
+    }
+
+    fn hot_room_records(
+        &self,
+        room_or_tag: &[u8; 32],
+        before: Option<RoomHistoryCursor>,
+        limit: usize,
+    ) -> Result<Vec<ArchiveRecord>, PoolError> {
+        let mut records = Vec::new();
+        let mut offset = 0u64;
+        while offset + RECORD_HEADER_LEN as u64 <= self.data_end {
+            let start = offset as usize;
+            let len = u32::from_le_bytes(
+                self.mmap[start..start + RECORD_HEADER_LEN]
+                    .try_into()
+                    .unwrap(),
+            ) as u64;
+            if len == 0 || len > MAX_REPORT_ENVELOPE_BYTES as u64 {
+                return Err(PoolError::InvalidEnvelope);
+            }
+            let data_start = offset + RECORD_HEADER_LEN as u64;
+            let end = data_start
+                .checked_add(len)
+                .ok_or(PoolError::InvalidEnvelope)?;
+            if end > self.data_end {
+                return Err(PoolError::InvalidEnvelope);
+            }
+            let bytes = &self.mmap[data_start as usize..end as usize];
+            if let Some((timestamp_ms, stream_id, eid)) = event_record_meta(bytes)
+                && stream_id == *room_or_tag
+            {
+                let cursor_allows = before
+                    .is_none_or(|cursor| (timestamp_ms, eid) < (cursor.timestamp_ms, cursor.eid));
+                if cursor_allows {
+                    records.push(ArchiveRecord {
+                        timestamp_ms,
+                        eid,
+                        envelope: bytes.to_vec(),
+                    });
+                }
+            }
+            offset = end;
+        }
+        records.sort_by_key(|record| std::cmp::Reverse((record.timestamp_ms, record.eid)));
+        records.truncate(limit);
+        Ok(records)
+    }
+
+    /// Compact cold hot-tier records into immutable archive segments and
+    /// atomically swap in the retained hot tail.
+    pub fn compact(&mut self, now_ms: u64) -> Result<CompactionReport, PoolError> {
+        self.compact_with_fault(now_ms, None)
+    }
+
+    /// Compaction entry with optional crash-injection stage for recovery tests.
+    pub fn compact_with_fault(
+        &mut self,
+        now_ms: u64,
+        fault: Option<CompactionFault>,
+    ) -> Result<CompactionReport, PoolError> {
+        if !self.tiered.enabled {
+            return Ok(CompactionReport::default());
+        }
+        let mut metas: Vec<HotRecordMeta> = Vec::new();
+        let mut offset = 0u64;
+        while offset + RECORD_HEADER_LEN as u64 <= self.data_end {
+            let start = offset as usize;
+            let len = u32::from_le_bytes(
+                self.mmap[start..start + RECORD_HEADER_LEN]
+                    .try_into()
+                    .unwrap(),
+            ) as u64;
+            if len == 0 || len > MAX_REPORT_ENVELOPE_BYTES as u64 {
+                return Err(PoolError::InvalidEnvelope);
+            }
+            let data_start = offset + RECORD_HEADER_LEN as u64;
+            let end = data_start
+                .checked_add(len)
+                .ok_or(PoolError::InvalidEnvelope)?;
+            if end > self.data_end {
+                return Err(PoolError::InvalidEnvelope);
+            }
+            let bytes = &self.mmap[data_start as usize..end as usize];
+            let (timestamp_ms, stream_id, eid) = record_meta(bytes, self.registry.as_ref())?;
+            metas.push(HotRecordMeta {
+                offset,
+                len: len as u32,
+                timestamp_ms,
+                stream_id,
+                eid,
+            });
+            offset = end;
+        }
+        if metas.is_empty() {
+            return Ok(CompactionReport::default());
+        }
+        let cutoff = if now_ms == 0 {
+            0
+        } else {
+            now_ms.saturating_sub(self.tiered.hot_retention_ms)
+        };
+        let mut eligible = vec![false; metas.len()];
+        let mut archived_bytes = 0u64;
+        for (index, meta) in metas.iter().enumerate() {
+            if meta.timestamp_ms <= cutoff {
+                eligible[index] = true;
+                archived_bytes = archived_bytes.saturating_add(meta.len as u64 + 4);
+            }
+        }
+        let mut remaining_bytes = self.data_end.saturating_sub(archived_bytes);
+        if self.data_end > self.tiered.hot_max_bytes && remaining_bytes > self.tiered.hot_max_bytes
+        {
+            let target = self
+                .tiered
+                .hot_max_bytes
+                .saturating_mul(3)
+                .checked_div(4)
+                .unwrap_or(self.tiered.hot_max_bytes);
+            let mut order: Vec<usize> = metas
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !eligible[*index])
+                .map(|(index, _)| index)
+                .collect();
+            order.sort_by_key(|index| {
+                (
+                    metas[*index].timestamp_ms,
+                    metas[*index].eid,
+                    metas[*index].offset,
+                )
+            });
+            for index in order {
+                if remaining_bytes <= target {
+                    break;
+                }
+                eligible[index] = true;
+                archived_bytes = archived_bytes.saturating_add(metas[index].len as u64 + 4);
+                remaining_bytes = remaining_bytes.saturating_sub(metas[index].len as u64 + 4);
+            }
+        }
+        if !eligible.iter().any(|value| *value) {
+            return Ok(CompactionReport::default());
+        }
+
+        let mut days: std::collections::BTreeMap<i64, Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (index, meta) in metas.iter().enumerate() {
+            if eligible[index] {
+                days.entry(crate::server::archive::archive_bucket_day(
+                    meta.timestamp_ms,
+                ))
+                .or_default()
+                .push(index);
+            }
+        }
+        let mut archived_entries = Vec::new();
+        let mut archived_records = 0u64;
+        for (bucket_day, mut indices) in days {
+            indices.sort_by_key(|index| {
+                (
+                    metas[*index].stream_id,
+                    metas[*index].timestamp_ms,
+                    metas[*index].eid,
+                    metas[*index].offset,
+                )
+            });
+            let mut records: Vec<ArchiveWriteRecord<'_>> = Vec::with_capacity(indices.len());
+            for index in &indices {
+                let meta = &metas[*index];
+                let start = (meta.offset + RECORD_HEADER_LEN as u64) as usize;
+                let end = start + meta.len as usize;
+                records.push(ArchiveWriteRecord {
+                    stream_id: meta.stream_id,
+                    timestamp_ms: meta.timestamp_ms,
+                    eid: meta.eid,
+                    envelope: &self.mmap[start..end],
+                });
+            }
+            let mut entries = self.archive.write_bucket_day(bucket_day, &records)?;
+            archived_records += records.len() as u64;
+            archived_entries.append(&mut entries);
+        }
+        let segments_created = archived_entries.len() as u64;
+        let mut new_manifest = ArchiveManifest {
+            entries: self.archive.manifest().to_vec(),
+        };
+        new_manifest.upsert(archived_entries.clone());
+
+        // Stage the new hot pool and the new manifest without touching the
+        // active pool or manifest.
+        let compact_path = self.path.with_extension("compact");
+        let mut staged_pool = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&compact_path)?;
+        let retained_count = metas.len().saturating_sub(archived_records as usize);
+        let mut new_index = FlatIndex::with_capacity_power_of_two((retained_count * 3).max(16));
+        let mut new_data_end = 0u64;
+        let mut retained_records = 0u64;
+        for (index, meta) in metas.iter().enumerate() {
+            if eligible[index] {
+                continue;
+            }
+            let start = (meta.offset + RECORD_HEADER_LEN as u64) as usize;
+            let end = start + meta.len as usize;
+            let bytes = &self.mmap[start..end];
+            staged_pool.write_all(&meta.len.to_le_bytes())?;
+            staged_pool.write_all(bytes)?;
+            new_index.insert(FlatIndex::fingerprint(&meta.eid), new_data_end);
+            new_data_end = new_data_end.saturating_add(meta.len as u64 + 4);
+            retained_records += 1;
+        }
+        staged_pool.sync_all()?;
+        drop(staged_pool);
+        if new_data_end > self.capacity {
+            abort_before_transaction(&self.path)?;
+            return Err(PoolError::Full);
+        }
+        let archive_dir = self.archive.archive_dir().to_path_buf();
+        let staged_manifest_path = archive_dir.join("manifest.idx.new");
+        write_manifest_staged(&staged_manifest_path, &new_manifest)?;
+        if fault == Some(CompactionFault::AfterArchiveStaging) {
+            return Err(ArchiveError::Interrupted("after archive staging").into());
+        }
+        let segment_ids: Vec<u64> = archived_entries
+            .iter()
+            .map(|entry| entry.segment_id)
+            .collect();
+        begin_compaction_transaction(&self.path, &segment_ids)?;
+        if fault == Some(CompactionFault::AfterTransactionMarker) {
+            return Err(ArchiveError::Interrupted("after transaction marker").into());
+        }
+        commit_staged_manifest(&archive_dir)?;
+        if fault == Some(CompactionFault::AfterManifestCommit) {
+            return Err(ArchiveError::Interrupted("after manifest commit").into());
+        }
+        let backup_path = self.path.with_extension("old");
+        if self.path.exists() {
+            std::fs::rename(&self.path, &backup_path)?;
+        }
+        if fault == Some(CompactionFault::AfterPoolBackup) {
+            return Err(ArchiveError::Interrupted("after pool backup").into());
+        }
+        swap_compact_pool(&self.path, &backup_path)?;
+        finalize_compaction_transaction(&self.path, &self.snapshot_path, &self.tiered)?;
+
+        // Re-open the active hot file with the retained tail and rebuild the
+        // live mmap/index in memory.
+        let file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        let fd = file.as_raw_fd();
+        let ret = unsafe { libc::fallocate(fd, 0, 0, self.capacity as libc::off_t) };
+        if ret != 0 {
+            file.set_len(self.capacity)?;
+        }
+        let mmap = unsafe {
+            MmapOptions::new()
+                .len(self.capacity as usize)
+                .map_mut(&file)?
+        };
+        self._file = file;
+        self.mmap = mmap;
+        self.data_end = new_data_end;
+        self.index = new_index;
+        self.appended_since_checkpoint = 0;
+        self.archive.set_manifest(new_manifest);
+        self.checkpoint()?;
+
+        Ok(CompactionReport {
+            archived_records,
+            archived_bytes,
+            segments_created,
+            retained_hot_records: retained_records,
+            retained_hot_bytes: new_data_end,
+        })
+    }
+
     /// Write an atomic `index.snap` checkpoint next to the pool file.
     pub fn checkpoint(&mut self) -> Result<(), PoolError> {
         let tmp_path = self.snapshot_path.with_extension("snap.tmp");
@@ -470,6 +893,57 @@ impl StoragePool {
             self.checkpoint()?;
         }
         Ok(())
+    }
+}
+
+struct HotRecordMeta {
+    offset: u64,
+    len: u32,
+    timestamp_ms: u64,
+    stream_id: [u8; 32],
+    eid: [u8; 32],
+}
+
+fn event_record_meta(bytes: &[u8]) -> Option<(u64, [u8; 32], [u8; 32])> {
+    if bytes.len() < EVENT_HEADER_BYTES {
+        return None;
+    }
+    let type_id = u16::from_le_bytes([bytes[0], bytes[1]]);
+    if EnvelopeClass::from_type_id(type_id) != Some(EnvelopeClass::Event) {
+        return None;
+    }
+    let header = EventHeader::decode(&bytes[..EVENT_HEADER_BYTES]).ok()?;
+    let eid = compute_eid(&bytes[..EVENT_HEADER_BYTES], &bytes[EVENT_HEADER_BYTES..]);
+    Some((header.timestamp_ms, header.room_or_tag, eid))
+}
+
+fn statement_stream_id(signer_pk: [u8; 32], type_id: u16) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"toloo-statement-stream-v1:");
+    hasher.update(&type_id.to_le_bytes());
+    hasher.update(&signer_pk);
+    *hasher.finalize().as_bytes()
+}
+
+fn record_meta(
+    bytes: &[u8],
+    registry: Option<&VerifiedRegistry>,
+) -> Result<(u64, [u8; 32], [u8; 32]), PoolError> {
+    if let Some(event) = event_record_meta(bytes) {
+        return Ok(event);
+    }
+    let envelope =
+        parse_validated_envelope(bytes, registry).map_err(|_| PoolError::InvalidEnvelope)?;
+    let eid = envelope.id();
+    match envelope {
+        Envelope::Statement(statement) => Ok((
+            statement.header.timestamp_ms,
+            statement_stream_id(statement.header.signer_pk, statement.type_id),
+            eid,
+        )),
+        Envelope::Identity(record) => Ok((record.issued_at_ms, record.subject_pk, eid)),
+        Envelope::Report(report) => Ok((report.created_at_ms, report.issuer_pk, eid)),
+        Envelope::Event(event) => Ok((event.header.timestamp_ms, event.header.room_or_tag, eid)),
     }
 }
 

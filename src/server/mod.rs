@@ -1,6 +1,7 @@
 //! Bare-metal Linux / OpenWrt relay daemon support modules.
 
 pub mod api;
+pub mod archive;
 pub mod broker;
 pub mod mesh;
 pub mod path;
@@ -15,6 +16,13 @@ pub mod tui;
 pub mod update;
 
 pub use api::{EnvelopeDisposition, RelayEngine, RelayEngineError};
+pub use archive::{
+    ARCHIVE_DAY_MS, ARCHIVE_ENTRY_BYTES, ARCHIVE_HEADER_BYTES, ARCHIVE_PAGE_SIZE,
+    ARCHIVE_TRAILER_BYTES, ArchiveError, ArchiveFooterEntry, ArchiveManifest, ArchiveManifestEntry,
+    ArchiveRecord, ArchiveStore, ArchiveWriteRecord, DEFAULT_ARCHIVE_CACHE_BYTES,
+    DEFAULT_ARCHIVE_CHUNK_BYTES, DEFAULT_ARCHIVE_SEGMENT_BYTES, DEFAULT_HOT_MAX_BYTES,
+    DEFAULT_HOT_RETENTION_MS, RoomHistoryCursor, TieredConfig,
+};
 pub use broker::{BrokerError, BrokerStats, StorageBrokerHandle};
 pub use mesh::{
     BloomEidSet, EidDedupSet, MESH_BLOOM_BITS, MESH_FANOUT_DEFAULT, MESH_FANOUT_MAX,
@@ -25,7 +33,10 @@ pub use policy::{
     DEFAULT_MAX_TOTAL_SEEDED_ROOMS, PrivateRelayPolicy, RoomSeedingError, RoomSeedingPolicy,
     room_seeding_quota,
 };
-pub use pool::{PoolError, PoolStats, StoragePool};
+pub use pool::{
+    CompactionFault, CompactionReport, PoolError, PoolStats, RoomHistoryPage, StoragePool,
+    TieredStats,
+};
 pub use push::{PushDecision, PushDeviceKey, PushDeviceState, PushError, PushManager};
 pub use quarantine::{
     PromotionReport, QuarantineConfig, QuarantineError, QuarantineOutcome, QuarantineRecord,

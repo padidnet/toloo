@@ -9,6 +9,8 @@ use crate::protocol::MAX_REPORT_ENVELOPE_BYTES;
 
 /// Maximum entries requested in one SYNC_SLICE.
 pub const MAX_SYNC_SLICE_LIMIT: u16 = 64;
+/// Maximum messages returned in one random-date/tail-first RoomHistory page.
+pub const MAX_ROOM_HISTORY_LIMIT: u16 = 200;
 /// Maximum sequence range requested in one FetchSeqRange.
 pub const MAX_FETCH_SEQ_RANGE: u64 = 4096;
 /// Maximum compressed RefillBatch bytes before hex encoding.
@@ -41,6 +43,88 @@ impl SyncSliceRequest {
         }
         if self.limit == 0 || self.limit > MAX_SYNC_SLICE_LIMIT {
             return Err(ApiError::InvalidField("limit"));
+        }
+        Ok(())
+    }
+}
+
+/// Tail-first room-history request supporting random-date / offline backfill
+/// across hot `pool.dat` and immutable archive segments.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomHistoryRequest {
+    pub request_id: u32,
+    pub room_or_tag: [u8; 32],
+    pub before_timestamp_ms: Option<u64>,
+    pub limit: u16,
+}
+
+impl RoomHistoryRequest {
+    pub fn validate(&self) -> Result<(), ApiError> {
+        if self.room_or_tag == [0u8; 32] {
+            return Err(ApiError::InvalidField("room_or_tag"));
+        }
+        if self.limit == 0 || self.limit > MAX_ROOM_HISTORY_LIMIT {
+            return Err(ApiError::InvalidField("limit"));
+        }
+        Ok(())
+    }
+}
+
+/// One chunk of an exact wire envelope returned by RoomHistory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomHistoryRecord {
+    pub request_id: u32,
+    pub room_or_tag: [u8; 32],
+    pub timestamp_ms: u64,
+    pub eid: [u8; 32],
+    pub total_size: u32,
+    pub offset: u32,
+    pub data: String,
+    pub last: bool,
+}
+
+impl RoomHistoryRecord {
+    pub fn validate(&self) -> Result<(), ApiError> {
+        if self.room_or_tag == [0u8; 32] || self.eid == [0u8; 32] {
+            return Err(ApiError::InvalidField("room history ids"));
+        }
+        let bytes = decode_hex(&self.data, "data")?;
+        if bytes.is_empty() || bytes.len() > MAX_API_CHUNK_BYTES {
+            return Err(ApiError::InvalidChunk("chunk length"));
+        }
+        if self.total_size == 0 || self.total_size as usize > MAX_REPORT_ENVELOPE_BYTES {
+            return Err(ApiError::InvalidChunk("total size"));
+        }
+        let end = self
+            .offset
+            .checked_add(bytes.len() as u32)
+            .ok_or(ApiError::InvalidChunk("offset overflow"))?;
+        if end > self.total_size {
+            return Err(ApiError::InvalidChunk("exceeds total size"));
+        }
+        if self.last != (end == self.total_size) {
+            return Err(ApiError::InvalidChunk("last flag"));
+        }
+        Ok(())
+    }
+}
+
+/// Completion status for one RoomHistory page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomHistoryStatus {
+    pub request_id: u32,
+    pub room_or_tag: [u8; 32],
+    pub returned: u16,
+    pub has_more: bool,
+}
+
+impl RoomHistoryStatus {
+    pub fn validate(&self) -> Result<(), ApiError> {
+        if self.room_or_tag == [0u8; 32] {
+            return Err(ApiError::InvalidField("room_or_tag"));
         }
         Ok(())
     }

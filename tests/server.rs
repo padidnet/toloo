@@ -2809,3 +2809,437 @@ mod multi_server_features {
         let _ = std::fs::remove_file(base);
     }
 }
+
+mod tiered_storage {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    use ed25519_dalek::SigningKey;
+    use toloo::api::ApiMessage;
+    use toloo::api::sync::RoomHistoryRequest;
+    use toloo::protocol::authority::AuthoritySet;
+    use toloo::protocol::envelope::{EventHeader, build_depth1_envelope, parse_event_envelope_any};
+    use toloo::protocol::types::TYPE_MESSAGE;
+    use toloo::server::archive::{
+        ARCHIVE_DAY_MS, RoomHistoryCursor, TieredConfig, archive_bucket_day,
+    };
+    use toloo::server::{CompactionFault, RelayEngine, StoragePool};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "toloo-tiered-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn make_envelope(
+        author: &SigningKey,
+        room: [u8; 32],
+        timestamp_ms: u64,
+        text: &str,
+    ) -> Vec<u8> {
+        let mut header = EventHeader {
+            event_type: TYPE_MESSAGE,
+            timestamp_ms,
+            pow_nonce: 0x1234_5678_9abc_def0,
+            room_or_tag: room,
+            ..Default::default()
+        };
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        payload.extend_from_slice(text.as_bytes());
+        payload.push(0);
+        payload.push(0);
+        build_depth1_envelope(&mut header, &payload, author, 0).unwrap()
+    }
+
+    fn exact_by_eid(envelopes: &[Vec<u8>]) -> BTreeMap<[u8; 32], Vec<u8>> {
+        let mut map = BTreeMap::new();
+        for bytes in envelopes {
+            let envelope = parse_event_envelope_any(bytes).unwrap();
+            map.insert(envelope.eid(), bytes.clone());
+        }
+        map
+    }
+
+    #[test]
+    fn compacted_archive_reconstructs_exact_wire_envelopes_and_random_date_slices() {
+        let dir = temp_dir("exact");
+        let pool_path = dir.join("pool.dat");
+        let room = [0x44; 32];
+        let other_room = [0x55; 32];
+        let author = key(11);
+        let old_ts = 1_862_000_000_000u64;
+        let mid_ts = old_ts + 20 * ARCHIVE_DAY_MS;
+        let hot_ts = mid_ts + 10 * ARCHIVE_DAY_MS;
+        let config = TieredConfig {
+            enabled: true,
+            archive_dir: Some(dir.join("archive")),
+            hot_retention_ms: 5 * ARCHIVE_DAY_MS,
+            hot_max_bytes: 1024 * 1024 * 1024,
+            segment_max_bytes: 64 * 1024,
+            chunk_target_bytes: 4096,
+            compress: true,
+            cache_bytes: 1024 * 1024,
+        };
+        let old1 = make_envelope(&author, room, old_ts, "old message one");
+        let old2 = make_envelope(&author, room, old_ts + 1234, "old message two");
+        let old_other = make_envelope(&author, other_room, old_ts + 500, "other room old");
+        let mid = make_envelope(&author, room, mid_ts, "mid message");
+        let hot = make_envelope(&author, room, hot_ts, "hot message");
+        let originals = exact_by_eid(&[
+            old1.clone(),
+            old2.clone(),
+            old_other.clone(),
+            mid.clone(),
+            hot.clone(),
+        ]);
+
+        let mut pool =
+            StoragePool::open_tiered(&pool_path, 4 * 1024 * 1024, None, config.clone()).unwrap();
+        for envelope in [&old1, &old2, &old_other, &mid, &hot] {
+            pool.append_envelope(envelope).unwrap();
+        }
+        let report = pool.compact(mid_ts + 3 * ARCHIVE_DAY_MS).unwrap();
+        assert_eq!(report.archived_records, 3);
+        assert_eq!(report.retained_hot_records, 2);
+        assert!(!pool.archive_manifest().is_empty());
+        assert_eq!(pool.tiered_stats().archive_records, 3);
+        assert_eq!(pool.tiered_stats().hot_records, 2);
+        assert!(
+            pool.archive_manifest()
+                .iter()
+                .all(|entry| entry.min_timestamp_ms >= old_ts)
+        );
+        // Random-date query for the old archive bucket: fast direct footer/chunk read.
+        let random_date = pool
+            .room_slice(
+                &room,
+                Some(RoomHistoryCursor::through_timestamp(old_ts + 1_000)),
+                10,
+            )
+            .unwrap();
+        assert_eq!(random_date.records.len(), 2);
+        let retrieved: Vec<[u8; 32]> = random_date.records.iter().map(|r| r.eid).collect();
+        for record in &random_date.records {
+            assert_eq!(
+                some_original(&originals, &record.eid),
+                Some(&record.envelope)
+            );
+            let parsed = parse_event_envelope_any(&record.envelope).unwrap();
+            assert_eq!(parsed.eid(), record.eid);
+            assert_eq!(parsed.header.timestamp_ms, record.timestamp_ms);
+            parsed.verify_depth1().unwrap();
+            assert!(parsed.verify_pow(0));
+            assert_eq!(parsed.header.pow_nonce, 0x1234_5678_9abc_def0);
+        }
+        assert!(retrieved.contains(&parse_event_envelope_any(&old1).unwrap().eid()));
+        assert!(retrieved.contains(&parse_event_envelope_any(&old2).unwrap().eid()));
+        // Other room has a separate archive block and does not leak into this room.
+        let other_page = pool.room_slice(&other_room, None, 10).unwrap();
+        assert_eq!(other_page.records.len(), 1);
+        assert_eq!(other_page.records[0].envelope, old_other);
+
+        // Slice spanning immutable archive and live hot pool.dat.
+        let newest = make_envelope(&author, room, hot_ts + ARCHIVE_DAY_MS, "newest hot message");
+        pool.append_envelope(&newest).unwrap();
+        let page = pool.room_slice(&room, None, 3).unwrap();
+        assert_eq!(page.records.len(), 3);
+        assert!(page.records[0].timestamp_ms > page.records[1].timestamp_ms);
+        assert_eq!(page.records[0].envelope, newest);
+        assert_eq!(page.records[1].envelope, hot);
+        assert_eq!(page.records[2].envelope, mid);
+        let page2 = pool
+            .room_slice(
+                &room,
+                Some(RoomHistoryCursor {
+                    timestamp_ms: page.records[2].timestamp_ms,
+                    eid: page.records[2].eid,
+                }),
+                5,
+            )
+            .unwrap();
+        assert_eq!(page2.records.len(), 2);
+        assert!(
+            page2
+                .records
+                .iter()
+                .all(|r| r.envelope == old1 || r.envelope == old2)
+        );
+
+        // Reopen with the manifest and archive store intact.
+        drop(pool);
+        let pool = StoragePool::open_tiered(&pool_path, 4 * 1024 * 1024, None, config).unwrap();
+        let all = pool.room_slice(&room, None, 20).unwrap();
+        assert_eq!(all.records.len(), 5);
+        assert_eq!(all.records[0].envelope, newest);
+        let buckets: Vec<i64> = pool
+            .archive_manifest()
+            .iter()
+            .map(|entry| entry.bucket_day)
+            .collect();
+        assert!(buckets.contains(&archive_bucket_day(old_ts)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn some_original<'a>(
+        map: &'a BTreeMap<[u8; 32], Vec<u8>>,
+        eid: &[u8; 32],
+    ) -> Option<&'a Vec<u8>> {
+        map.get(eid)
+    }
+
+    #[test]
+    fn size_watermark_compacts_oldest_hot_records_and_router_mode_disables_archive() {
+        let dir = temp_dir("size");
+        let pool_path = dir.join("pool.dat");
+        let room = [0x66; 32];
+        let author = key(21);
+        let base_ts = 1_800_000_000_000u64;
+        let mut envelopes = Vec::new();
+        for index in 0..24u64 {
+            envelopes.push(make_envelope(
+                &author,
+                room,
+                base_ts + index * 1000,
+                &format!("message payload number {index} with filler data"),
+            ));
+        }
+        let config = TieredConfig {
+            enabled: true,
+            archive_dir: Some(dir.join("archive")),
+            hot_retention_ms: 365 * ARCHIVE_DAY_MS,
+            hot_max_bytes: 4096,
+            segment_max_bytes: 64 * 1024,
+            chunk_target_bytes: 4096,
+            compress: true,
+            cache_bytes: 256 * 1024,
+        };
+        let mut pool =
+            StoragePool::open_tiered(&pool_path, 4 * 1024 * 1024, None, config.clone()).unwrap();
+        for envelope in &envelopes {
+            pool.append_envelope(envelope).unwrap();
+        }
+        assert!(pool.tiered_stats().hot_bytes > config.hot_max_bytes);
+        let report = pool.compact(base_ts + 1_000_000).unwrap();
+        assert!(report.archived_records > 0);
+        assert!(report.retained_hot_records > 0);
+        assert!(report.retained_hot_bytes <= config.hot_max_bytes);
+        assert!(!pool.archive_manifest().is_empty());
+        let all = pool.room_slice(&room, None, 40).unwrap();
+        assert_eq!(all.records.len(), envelopes.len());
+        assert_eq!(all.records.len(), 24);
+        let exact = exact_by_eid(&envelopes);
+        for record in &all.records {
+            assert_eq!(exact.get(&record.eid), Some(&record.envelope));
+        }
+        drop(pool);
+
+        // Router gate: archive compaction disabled, hot pool keeps all records.
+        let router_pool_path = dir.join("router.dat");
+        let mut router_config = config;
+        router_config.enabled = false;
+        router_config.archive_dir = Some(dir.join("router-archive"));
+        let mut router =
+            StoragePool::open_tiered(&router_pool_path, 4 * 1024 * 1024, None, router_config)
+                .unwrap();
+        for envelope in &envelopes {
+            router.append_envelope(envelope).unwrap();
+        }
+        let no_archive = router.compact(base_ts + 10 * ARCHIVE_DAY_MS).unwrap();
+        assert_eq!(no_archive, Default::default());
+        assert!(router.archive_manifest().is_empty());
+        assert_eq!(router.tiered_stats().hot_records, envelopes.len());
+        assert!(!dir.join("router-archive").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_crash_recovery_handles_rollback_and_forward_stages() {
+        let stages = [
+            CompactionFault::AfterArchiveStaging,
+            CompactionFault::AfterTransactionMarker,
+            CompactionFault::AfterManifestCommit,
+            CompactionFault::AfterPoolBackup,
+        ];
+        for stage in stages {
+            let dir = temp_dir(&format!("crash-{stage:?}"));
+            let pool_path = dir.join("pool.dat");
+            let room = [0x77; 32];
+            let author = key(31);
+            let base_ts = 1_800_000_000_000u64;
+            let envelopes: Vec<Vec<u8>> = (0..3u64)
+                .map(|index| {
+                    make_envelope(
+                        &author,
+                        room,
+                        base_ts + index * 1000,
+                        &format!("recovery message {index}"),
+                    )
+                })
+                .collect();
+            let config = TieredConfig {
+                enabled: true,
+                archive_dir: Some(dir.join("archive")),
+                hot_retention_ms: 1000,
+                hot_max_bytes: 1024 * 1024,
+                segment_max_bytes: 64 * 1024,
+                chunk_target_bytes: 4096,
+                compress: true,
+                cache_bytes: 128 * 1024,
+            };
+            let mut pool =
+                StoragePool::open_tiered(&pool_path, 2 * 1024 * 1024, None, config.clone())
+                    .unwrap();
+            for envelope in &envelopes {
+                pool.append_envelope(envelope).unwrap();
+            }
+            let err = pool.compact_with_fault(base_ts + 10_000, Some(stage));
+            assert!(
+                err.is_err(),
+                "fault stage {stage:?} should interrupt compaction"
+            );
+            drop(pool);
+
+            let reopened =
+                StoragePool::open_tiered(&pool_path, 2 * 1024 * 1024, None, config).unwrap();
+            let page = reopened.room_slice(&room, None, 10).unwrap();
+            assert_eq!(
+                page.records.len(),
+                3,
+                "stage {stage:?} lost or duplicated records"
+            );
+            let exact = exact_by_eid(&envelopes);
+            for record in &page.records {
+                assert_eq!(exact.get(&record.eid), Some(&record.envelope));
+            }
+            let rollback = matches!(
+                stage,
+                CompactionFault::AfterArchiveStaging | CompactionFault::AfterTransactionMarker
+            );
+            if rollback {
+                assert!(
+                    reopened.archive_manifest().is_empty(),
+                    "stage {stage:?} should roll back"
+                );
+                assert_eq!(reopened.tiered_stats().hot_records, 3);
+            } else {
+                assert!(
+                    !reopened.archive_manifest().is_empty(),
+                    "stage {stage:?} should commit forward"
+                );
+                assert_eq!(reopened.tiered_stats().hot_records, 0);
+                assert_eq!(reopened.tiered_stats().archive_records, 3);
+            }
+            drop(reopened);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn room_history_api_serves_random_date_and_hot_tail_across_tiers() {
+        let dir = temp_dir("history-api");
+        let pool_path = dir.join("pool.dat");
+        let registry_dir = dir.join("registry");
+        let quarantine_path = dir.join("quarantine");
+        let room = [0x88; 32];
+        let author = key(41);
+        let old_ts = 1_862_000_000_000u64;
+        let hot_ts = old_ts + 40 * ARCHIVE_DAY_MS;
+        let config = TieredConfig {
+            enabled: true,
+            archive_dir: Some(dir.join("archive")),
+            hot_retention_ms: 2 * ARCHIVE_DAY_MS,
+            hot_max_bytes: 1024 * 1024,
+            segment_max_bytes: 64 * 1024,
+            chunk_target_bytes: 4096,
+            compress: true,
+            cache_bytes: 256 * 1024,
+        };
+        let mut relay = RelayEngine::open_with_authorities_and_tiered(
+            &pool_path,
+            2 * 1024 * 1024,
+            &registry_dir,
+            &quarantine_path,
+            crate::TEST_IDENTITY,
+            toloo::config::IDENTITY_ISSUER,
+            AuthoritySet::with_builtin_hq(),
+            config,
+        )
+        .unwrap();
+        let old = make_envelope(&author, room, old_ts, "2029 historical message");
+        let hot = make_envelope(&author, room, hot_ts, "latest live message");
+        relay.accept_envelope(&old, old_ts + 10).unwrap();
+        let report = relay.compact_storage(old_ts + 10 * ARCHIVE_DAY_MS).unwrap();
+        assert_eq!(report.archived_records, 1);
+        relay.accept_envelope(&hot, hot_ts + 10).unwrap();
+        let responses = relay
+            .handle_api(
+                ApiMessage::RoomHistoryRequest {
+                    request: RoomHistoryRequest {
+                        request_id: 77,
+                        room_or_tag: room,
+                        before_timestamp_ms: None,
+                        limit: 10,
+                    },
+                },
+                hot_ts + 100,
+            )
+            .unwrap();
+        let mut reconstructed: Vec<Vec<u8>> = Vec::new();
+        let mut current: Vec<u8> = Vec::new();
+        for message in &responses {
+            if let ApiMessage::RoomHistoryRecord { record } = message {
+                assert_eq!(record.request_id, 77);
+                if record.offset == 0 {
+                    current.clear();
+                }
+                current.extend_from_slice(&toloo::api::decode_hex(&record.data, "data").unwrap());
+                if record.last {
+                    reconstructed.push(std::mem::take(&mut current));
+                }
+            }
+        }
+        assert_eq!(reconstructed.len(), 2);
+        assert_eq!(reconstructed[0], hot);
+        assert_eq!(reconstructed[1], old);
+        assert!(responses.iter().any(|message| matches!(
+            message,
+            ApiMessage::RoomHistoryStatus { status } if status.request_id == 77 && status.returned == 2
+        )) );
+
+        let old_only = relay
+            .handle_api(
+                ApiMessage::RoomHistoryRequest {
+                    request: RoomHistoryRequest {
+                        request_id: 78,
+                        room_or_tag: room,
+                        before_timestamp_ms: Some(old_ts + 1),
+                        limit: 10,
+                    },
+                },
+                hot_ts + 100,
+            )
+            .unwrap();
+        let mut bytes = Vec::new();
+        for message in &old_only {
+            if let ApiMessage::RoomHistoryRecord { record } = message {
+                bytes.extend_from_slice(&toloo::api::decode_hex(&record.data, "data").unwrap());
+            }
+        }
+        assert_eq!(bytes, old);
+
+        drop(relay);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

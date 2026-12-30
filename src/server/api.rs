@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use crate::api::sync::{
-    FetchByEidRequest, FetchSeqRangeRequest, RefillBatch, RefillBatchAck, SyncSliceRequest,
-    SyncSliceStatus,
+    FetchByEidRequest, FetchSeqRangeRequest, RefillBatch, RefillBatchAck, RoomHistoryRecord,
+    RoomHistoryRequest, RoomHistoryStatus, SyncSliceRequest, SyncSliceStatus,
 };
 use crate::api::{
     ApiError, ApiMessage, ArtifactChunk, ArtifactOffer, ArtifactRequest, ChunkAssembly, HeadOffer,
@@ -32,8 +32,9 @@ use crate::protocol::types::{
     TYPE_ROOM_MERGE, TYPE_ROOM_SEQUENCER_CERT, TypeId,
 };
 use crate::protocol::validation::{ValidationError, parse_validated_envelope};
+use crate::server::archive::{RoomHistoryCursor, TieredConfig};
 use crate::server::policy::{RoomSeedingError, RoomSeedingPolicy};
-use crate::server::pool::{PoolError, StoragePool};
+use crate::server::pool::{CompactionReport, PoolError, StoragePool};
 use crate::server::push::{PushError, PushManager};
 use crate::server::quarantine::{QuarantineError, QuarantineOutcome, QuarantineStore};
 use crate::server::sync::{RoomSyncStore, SequencedRecord, SyncStoreError};
@@ -311,14 +312,39 @@ impl RelayEngine {
         identity_issuer: [u8; 32],
         authorities: AuthoritySet,
     ) -> Result<Self, RelayEngineError> {
+        Self::open_with_authorities_and_tiered(
+            pool_path,
+            capacity,
+            registry_dir,
+            quarantine_path,
+            developer_identity,
+            identity_issuer,
+            authorities,
+            TieredConfig::default(),
+        )
+    }
+
+    /// Open a relay engine with explicit authorities and hot/archive tiering.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_authorities_and_tiered(
+        pool_path: impl AsRef<Path>,
+        capacity: u64,
+        registry_dir: impl AsRef<Path>,
+        quarantine_path: impl AsRef<Path>,
+        developer_identity: [u8; 32],
+        identity_issuer: [u8; 32],
+        authorities: AuthoritySet,
+        tiered: TieredConfig,
+    ) -> Result<Self, RelayEngineError> {
         let registry = RegistryStore::open_with_identity(registry_dir, &developer_identity)?;
         let pool_path = pool_path.as_ref();
         let snapshot_path = pool_path.with_extension("snap");
-        let pool = StoragePool::open_with_registry(
+        let pool = StoragePool::open_tiered_with_snapshot(
             pool_path,
             snapshot_path,
             capacity,
             Some(registry.current().clone()),
+            tiered,
         )?;
         let quarantine = QuarantineStore::open(quarantine_path)?;
         Ok(Self {
@@ -422,6 +448,11 @@ impl RelayEngine {
     /// Disable push delivery (`--no-push`).
     pub fn set_push_enabled(&mut self, enabled: bool) {
         self.push.set_enabled(enabled);
+    }
+
+    /// Run tiered hot->archive compaction on the broker-owned pool.
+    pub fn compact_storage(&mut self, now_ms: u64) -> Result<CompactionReport, RelayEngineError> {
+        Ok(self.pool.compact(now_ms)?)
     }
 
     /// Ingest a sequenced room envelope into the sync ring and log.
@@ -659,6 +690,10 @@ impl RelayEngine {
             }
             ApiMessage::PushAckCursor { ack } => {
                 self.push.ack_cursor(&ack, now_ms)?;
+                Ok(Vec::new())
+            }
+            ApiMessage::RoomHistoryRequest { request } => self.handle_room_history(request),
+            ApiMessage::RoomHistoryRecord { .. } | ApiMessage::RoomHistoryStatus { .. } => {
                 Ok(Vec::new())
             }
         }
@@ -986,6 +1021,48 @@ impl RelayEngine {
             last: end == bytes.len(),
         };
         Ok(vec![ApiMessage::ArtifactChunk { chunk }])
+    }
+
+    fn handle_room_history(
+        &self,
+        request: RoomHistoryRequest,
+    ) -> Result<Vec<ApiMessage>, RelayEngineError> {
+        request.validate()?;
+        let cursor = request
+            .before_timestamp_ms
+            .map(RoomHistoryCursor::through_timestamp);
+        let page = self
+            .pool
+            .room_slice(&request.room_or_tag, cursor, request.limit as usize)?;
+        let mut responses = Vec::new();
+        for record in &page.records {
+            let total_size = record.envelope.len() as u32;
+            for (index, chunk) in record.envelope.chunks(MAX_API_CHUNK_BYTES).enumerate() {
+                let offset = (index * MAX_API_CHUNK_BYTES) as u32;
+                let end = offset as usize + chunk.len();
+                responses.push(ApiMessage::RoomHistoryRecord {
+                    record: RoomHistoryRecord {
+                        request_id: request.request_id,
+                        room_or_tag: request.room_or_tag,
+                        timestamp_ms: record.timestamp_ms,
+                        eid: record.eid,
+                        total_size,
+                        offset,
+                        data: encode_hex(chunk),
+                        last: end == record.envelope.len(),
+                    },
+                });
+            }
+        }
+        responses.push(ApiMessage::RoomHistoryStatus {
+            status: RoomHistoryStatus {
+                request_id: request.request_id,
+                room_or_tag: request.room_or_tag,
+                returned: page.records.len() as u16,
+                has_more: page.has_more,
+            },
+        });
+        Ok(responses)
     }
 
     fn handle_sync_slice(

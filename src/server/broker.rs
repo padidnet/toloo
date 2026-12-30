@@ -12,6 +12,8 @@ use std::thread::{self, JoinHandle};
 use crate::api::ApiMessage;
 use crate::protocol::authority::AuthoritySet;
 use crate::server::api::{EnvelopeDisposition, RelayEngine, RelayEngineError};
+use crate::server::archive::TieredConfig;
+use crate::server::pool::CompactionReport;
 use crate::server::pool::PoolStats;
 use crate::server::quarantine::QuarantineStats;
 
@@ -82,6 +84,10 @@ enum StorageCommand {
     SetPushEnabled {
         enabled: bool,
         reply: SyncSender<()>,
+    },
+    Compact {
+        now_ms: u64,
+        reply: SyncSender<Result<CompactionReport, BrokerError>>,
     },
     Shutdown {
         reply: SyncSender<()>,
@@ -244,6 +250,42 @@ impl StorageBrokerHandle {
         reply_rx.recv().map_err(|_| BrokerError::Stopped)?
     }
 
+    /// Open persistent storage with an optional authority set and tiered
+    /// hot/archive configuration.
+    pub fn open_with_config(
+        pool_path: impl AsRef<std::path::Path>,
+        capacity: u64,
+        registry_dir: impl AsRef<std::path::Path>,
+        quarantine_path: impl AsRef<std::path::Path>,
+        authorities: Option<AuthoritySet>,
+        tiered: TieredConfig,
+    ) -> Result<Self, BrokerError> {
+        let authorities = authorities.unwrap_or_else(AuthoritySet::with_builtin_hq);
+        let engine = RelayEngine::open_with_authorities_and_tiered(
+            pool_path,
+            capacity,
+            registry_dir,
+            quarantine_path,
+            crate::config::RELEASE_SIGNER,
+            crate::config::IDENTITY_ISSUER,
+            authorities,
+            tiered,
+        )?;
+        Self::start(engine)
+    }
+
+    /// Trigger a synchronous tiered compaction pass on the broker thread.
+    pub fn compact(&self, now_ms: u64) -> Result<CompactionReport, BrokerError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(StorageCommand::Compact {
+                now_ms,
+                reply: reply_tx,
+            })
+            .map_err(|_| BrokerError::Stopped)?;
+        reply_rx.recv().map_err(|_| BrokerError::Stopped)?
+    }
+
     /// Toggle stateless push delivery (`--no-push`) on the broker engine.
     pub fn set_push_enabled(&self, enabled: bool) -> Result<(), BrokerError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -345,6 +387,10 @@ fn broker_loop(mut engine: RelayEngine, rx: Receiver<StorageCommand>) {
             StorageCommand::SetPushEnabled { enabled, reply } => {
                 engine.set_push_enabled(enabled);
                 let _ = reply.send(());
+            }
+            StorageCommand::Compact { now_ms, reply } => {
+                let result = engine.compact_storage(now_ms).map_err(BrokerError::from);
+                let _ = reply.send(result);
             }
             StorageCommand::Shutdown { reply } => {
                 let _ = engine.pool_mut().flush();
