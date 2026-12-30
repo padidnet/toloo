@@ -77,6 +77,10 @@ name = "registry"
 path = "tests/registry.rs"
 
 [[test]]
+name = "api"
+path = "tests/api.rs"
+
+[[test]]
 name = "server"
 path = "tests/server.rs"
 required-features = ["server"]
