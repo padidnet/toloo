@@ -416,7 +416,7 @@ use serde::{Deserialize, Serialize};
 /// Binary frame magic for raw compressed archive chunk fragments.
 pub const RAW_CHUNK_FRAME_MAGIC: &[u8; 8] = b"TLOORC01";
 /// Fixed raw chunk frame header size.
-pub const RAW_CHUNK_FRAME_HEADER_BYTES: usize = 92;
+pub const RAW_CHUNK_FRAME_HEADER_BYTES: usize = 76;
 /// Maximum raw chunk fragment bytes per transport frame.
 pub const MAX_RAW_CHUNK_FRAGMENT_BYTES: usize = 16 * 1024;
 /// Maximum raw archive chunks requested per request.
