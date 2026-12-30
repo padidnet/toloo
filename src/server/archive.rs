@@ -288,7 +288,7 @@ impl ArchiveManifest {
         }
         let body_len = bytes.len() - 32;
         let expected = blake3::hash(&bytes[..body_len]);
-        if expected.as_bytes() != &bytes[body_len..] {
+        if expected.as_bytes().as_slice() != &bytes[body_len..] {
             return Err(ArchiveError::Corrupt("manifest checksum"));
         }
         let version = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
@@ -427,7 +427,8 @@ impl ArchiveSegment {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&header);
         hasher.update(&footer_bytes);
-        if hasher.finalize().as_bytes() != &trailer[52..84] {
+        let checksum = hasher.finalize();
+        if checksum.as_bytes().as_slice() != &trailer[52..84] {
             return Err(ArchiveError::Corrupt("segment checksum"));
         }
         let mut footer = Vec::with_capacity(entry_count);
