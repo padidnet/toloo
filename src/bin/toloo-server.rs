@@ -16,7 +16,7 @@ use toloo::server::{
     run_dashboard,
 };
 use toloo::transport::{
-    FRAME_TYPE_DATA, FrameHeader, RelayConfig, ResumeBody, build_responder,
+    FRAME_TYPE_DATA, FrameHeader, ProxyList, RelayConfig, ResumeBody, build_responder,
     handshake_ephemeral_key, has_known_magic, read_data_packet, read_init_packet, read_tcp_packet,
     tcp_length_mask, write_data_packet, write_response_packet, write_tcp_packet,
 };
@@ -40,6 +40,8 @@ Options:
   --max-devices-per-identity <n>     Override device-slot limit (default: 4 / 2)
   --allowed-pks <pks>                Comma-separated allowed public keys (private relay; filters flags & 0x20)
   --authorities <path>               Authority trust JSON file (default: built-in HQ keys)
+  --proxy-list <path>                Multi-proxy list (direct/socks5/socks5h/http)
+  --no-push                          Disable stateless wake-up push gateway delivery
   --tui                              Show the ratatui operator dashboard
   --out <path>                       keygen output file (default: relay.key)
   -h, --help                         Show this help
@@ -57,6 +59,8 @@ struct Options {
     max_devices: Option<usize>,
     allowed_pks: Option<String>,
     authorities: Option<PathBuf>,
+    proxy_list: Option<PathBuf>,
+    no_push: bool,
     tui: bool,
     out: Option<PathBuf>,
 }
@@ -74,6 +78,8 @@ impl Default for Options {
             max_devices: None,
             allowed_pks: None,
             authorities: None,
+            proxy_list: None,
+            no_push: false,
             tui: false,
             out: None,
         }
@@ -97,6 +103,7 @@ struct Shared {
     session_counter: AtomicU64,
     tcp_mask: u16,
     policy: PrivateRelayPolicy,
+    proxy_list: ProxyList,
 }
 
 struct UdpSession {
@@ -158,6 +165,7 @@ fn parse_command() -> Result<Command, String> {
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
             "--tui" => options.tui = true,
+            "--no-push" => options.no_push = true,
             "--config" => {
                 options.config = PathBuf::from(next_value(&mut iter, "--config")?);
             }
@@ -191,6 +199,9 @@ fn parse_command() -> Result<Command, String> {
             "--allowed-pks" => options.allowed_pks = Some(next_value(&mut iter, "--allowed-pks")?),
             "--authorities" => {
                 options.authorities = Some(PathBuf::from(next_value(&mut iter, "--authorities")?));
+            }
+            "--proxy-list" => {
+                options.proxy_list = Some(PathBuf::from(next_value(&mut iter, "--proxy-list")?));
             }
             "--out" => options.out = Some(PathBuf::from(next_value(&mut iter, "--out")?)),
             other => return Err(format!("unknown option `{other}`")),
@@ -274,6 +285,16 @@ fn run_daemon(options: Options) -> Result<(), String> {
         )
         .map_err(|error| error.to_string())?,
     };
+    if options.no_push {
+        broker
+            .set_push_enabled(false)
+            .map_err(|error| error.to_string())?;
+    }
+    let proxy_list = match &options.proxy_list {
+        Some(path) => ProxyList::load(path)
+            .map_err(|error| format!("cannot load proxy list {}: {error}", path.display()))?,
+        None => ProxyList::default(),
+    };
     let broker_stats = broker.stats().map_err(|error| error.to_string())?;
     let router = Router::for_profile(options.profile, options.max_devices);
     let mut supervisor = Supervisor::new(30_000);
@@ -325,7 +346,14 @@ fn run_daemon(options: Options) -> Result<(), String> {
         session_counter: AtomicU64::new(1),
         tcp_mask,
         policy,
+        proxy_list,
     });
+    if !shared.proxy_list.is_empty() {
+        eprintln!(
+            "toloo-server: loaded {} proxy endpoints",
+            shared.proxy_list.len()
+        );
+    }
 
     let udp_shared = shared.clone();
     thread::spawn(move || run_udp_loop(udp_shared, udp));

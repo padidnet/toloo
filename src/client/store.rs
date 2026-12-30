@@ -242,6 +242,7 @@ impl LocalStore {
             write.open_table(QUARANTINE_TABLE)?;
             write.open_table(SPARKS_WALLET_TABLE)?;
             write.open_table(PATH_SCORE_TABLE)?;
+            write.open_table(SERVER_POOL_TABLE)?;
         }
         write.commit()?;
         Ok(())
@@ -509,6 +510,61 @@ impl LocalStore {
                 let encoded_key = key.encode();
                 let encoded_entry = entry.encode();
                 table.insert(&encoded_key, encoded_entry.as_slice())?;
+            }
+        }
+        write.commit()?;
+        Ok(())
+    }
+
+    /// Persist one imported ServerPool row keyed by server public key.
+    pub fn put_server_pool_row(
+        &self,
+        server_pubkey: &[u8; 32],
+        bytes: &[u8],
+    ) -> Result<(), redb::Error> {
+        let write = self.db.begin_write()?;
+        {
+            let mut table = write.open_table(SERVER_POOL_TABLE)?;
+            table.insert(server_pubkey, bytes)?;
+        }
+        write.commit()?;
+        Ok(())
+    }
+
+    /// List all persisted ServerPool rows.
+    pub fn server_pool_rows(&self) -> Result<Vec<([u8; 32], Vec<u8>)>, redb::Error> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(SERVER_POOL_TABLE)?;
+        let mut rows = Vec::new();
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            rows.push((*key.value(), value.value().to_vec()));
+        }
+        rows.sort_by_key(|(key, _)| *key);
+        Ok(rows)
+    }
+
+    /// Replace all persisted ServerPool rows in one transaction.
+    pub fn replace_server_pool_rows(
+        &self,
+        rows: &[([u8; 32], Vec<u8>)],
+    ) -> Result<(), redb::Error> {
+        let write = self.db.begin_write()?;
+        {
+            let mut table = write.open_table(SERVER_POOL_TABLE)?;
+            let existing: Vec<[u8; 32]> = {
+                let mut keys = Vec::new();
+                for entry in table.iter()? {
+                    let (key, _) = entry?;
+                    keys.push(*key.value());
+                }
+                keys
+            };
+            for key in existing {
+                table.remove(&key)?;
+            }
+            for (key, bytes) in rows {
+                table.insert(key, bytes.as_slice())?;
             }
         }
         write.commit()?;

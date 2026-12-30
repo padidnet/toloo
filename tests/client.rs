@@ -1322,3 +1322,364 @@ mod path_score_storage {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+mod server_pool_and_bridge {
+    use toloo::client::bridge::{BridgeCandidate, BridgeMode, BridgePriority};
+    use toloo::client::server_pool::{
+        ConnectionState, FailoverOutcome, SILENT_GRACE_MS, ServerPoolManager, ServerTier,
+    };
+    use toloo::client::store::LocalStore;
+    use toloo::protocol::identity::IdentityKind;
+    use toloo::protocol::types::{TYPE_MESSAGE, TYPE_MODERATION_ACTION, TYPE_PRIVATE};
+    use toloo::transport::path::{PathKey, PathScoreEntry};
+    use toloo::transport::proxy::ProxyEndpoint;
+    use toloo::transport::stealth::{MimicTemplate, RelayUri, StealthConfig};
+
+    fn server_uri(seed: u16) -> (String, [u8; 32]) {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"toloo-test-server-pubkey:");
+        hasher.update(&seed.to_le_bytes());
+        let public_key = *hasher.finalize().as_bytes();
+        let uri = RelayUri {
+            host: format!("s{seed}.example"),
+            port: 443,
+            public_key,
+            psk: [0x5a; 32],
+            stealth: StealthConfig {
+                magic: [
+                    1 + u32::from(seed),
+                    2 + u32::from(seed),
+                    3 + u32::from(seed),
+                    4 + u32::from(seed),
+                ],
+                s1: 15,
+                s2: 20,
+                junk_count: 1,
+                junk_min: 64,
+                junk_max: 128,
+                mimic: MimicTemplate::Quic,
+            },
+        };
+        (uri.invite_uri(), public_key)
+    }
+
+    #[test]
+    fn server_pool_manages_active_warm_cold_tiers_and_lazy_lifecycle() {
+        let uris: Vec<String> = (0..100u16).map(|seed| server_uri(seed).0).collect();
+        let mut manager = ServerPoolManager::new(3);
+        manager
+            .import_uris(uris.iter().map(String::as_str))
+            .unwrap();
+        assert_eq!(manager.imported_count(), 100);
+        let (active, warm, cold) = manager.tier_counts();
+        assert_eq!(active, 3);
+        assert_eq!(warm, 30);
+        assert_eq!(cold, 67);
+        assert_eq!(manager.active_socket_count(), 0);
+
+        let warm_ids = manager.warm_servers();
+        let warm_server = warm_ids[0];
+        assert!(manager.open_warm_connection(warm_server, 1_000).unwrap());
+        assert_eq!(manager.warm_open_count(), 1);
+        assert!(manager.close_idle_warm(1_000 + 29_999).is_empty());
+        assert_eq!(manager.close_idle_warm(1_000 + 30_000), vec![warm_server]);
+        assert_eq!(manager.warm_open_count(), 0);
+
+        assert!(manager.open_warm_connection(warm_server, 40_000).unwrap());
+        let opened = manager.periodic_warm_cursor_check(40_000, &warm_ids);
+        assert!(opened.len() >= 1);
+        assert!(
+            manager
+                .periodic_warm_cursor_check(40_001, &warm_ids)
+                .is_empty()
+        );
+        assert!(!manager.touch_warm_connection(&[0u8; 32], 50_000));
+
+        let cold = manager.cold_servers();
+        let batch = manager.probe_cold_batch(60_000);
+        assert_eq!(batch.len(), 5);
+        assert!(batch.iter().all(|key| cold.contains(key)));
+    }
+
+    #[test]
+    fn server_pool_silent_failover_grace_scanning_and_persistence() {
+        let (_, single_pk) = server_uri(1);
+        let uri = server_uri(1).0;
+        let mut manager = ServerPoolManager::new(3);
+        let proxy = [0x11u8; 16];
+        let now = 1_800_000_000_000u64;
+        manager.import_uri(&uri).unwrap();
+        manager
+            .report_handshake_success(single_pk, proxy, now, 45)
+            .unwrap();
+        assert_eq!(manager.connection_state(), ConnectionState::Connected);
+        assert_eq!(manager.active_socket_count(), 1);
+        assert!(manager.ui_status_label().is_none());
+
+        // Dropping the only active session enters SilentGrace (no UI flash).
+        assert_eq!(
+            manager.report_disconnect(single_pk, now + 100),
+            FailoverOutcome::SilentGrace
+        );
+        assert_eq!(manager.connection_state(), ConnectionState::SilentGrace);
+        assert!(manager.ui_status_label().is_none());
+        manager.tick(now + 100 + SILENT_GRACE_MS - 1);
+        assert_eq!(manager.connection_state(), ConnectionState::SilentGrace);
+        manager.tick(now + 100 + SILENT_GRACE_MS);
+        assert_eq!(manager.connection_state(), ConnectionState::Scanning);
+        let scanning = manager.ui_status_label().unwrap();
+        assert!(scanning.starts_with("Scanning servers... (probed 0/1)"));
+        let batch = manager.scan_batch(now + 100 + SILENT_GRACE_MS);
+        assert_eq!(batch, vec![single_pk]);
+        assert!(manager.ui_status_label().unwrap().contains("(probed 1/1)"));
+        manager
+            .report_handshake_success(single_pk, proxy, now + 9_000, 40)
+            .unwrap();
+        assert_eq!(manager.connection_state(), ConnectionState::Connected);
+        assert!(manager.ui_status_label().is_none());
+
+        // Multi-active failover promotes a backup while keeping Connected.
+        let mut multi = ServerPoolManager::new(3);
+        let mut keys = Vec::new();
+        for seed in 10..20u16 {
+            let (uri, pk) = server_uri(seed);
+            multi.import_uri(&uri).unwrap();
+            keys.push(pk);
+        }
+        for (index, pk) in keys.iter().take(3).enumerate() {
+            multi
+                .report_handshake_success(*pk, [index as u8; 16], now, 20 + index as u32)
+                .unwrap();
+        }
+        assert_eq!(multi.active_socket_count(), 3);
+        let dropped = multi.active_servers()[0];
+        match multi.report_disconnect(dropped, now + 200) {
+            FailoverOutcome::Promoted(backup) => assert_ne!(backup, dropped),
+            FailoverOutcome::StillConnected => {}
+            other => panic!("unexpected failover outcome: {other:?}"),
+        }
+        assert_eq!(multi.connection_state(), ConnectionState::Connected);
+        assert_eq!(multi.active_socket_count(), 3);
+        assert!(multi.ui_status_label().is_none());
+
+        // Persist imported servers and hot path scores across redb restart.
+        let path = std::env::temp_dir().join(format!(
+            "toloo-server-pool-{}-{}.redb",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let now_unix = (now / 1000) as i64;
+        let hot = PathKey::new(proxy, single_pk);
+        multi.path_scores_mut().record_success(hot, now_unix, 33);
+        {
+            let store = LocalStore::open(&path).unwrap();
+            multi.save(&store).unwrap();
+        }
+        {
+            let store = LocalStore::open(&path).unwrap();
+            let loaded = ServerPoolManager::load(&store, 3).unwrap();
+            assert_eq!(loaded.imported_count(), multi.imported_count());
+            assert_eq!(loaded.cold_start_resume(now_unix + 60), vec![hot]);
+            assert!(
+                loaded
+                    .path_scores()
+                    .get(&hot)
+                    .unwrap()
+                    .is_hot(now_unix + 60)
+            );
+            assert_eq!(loaded.tier_of(&keys[0]), Some(ServerTier::Active));
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn server_pool_races_top_proxies_and_resumes_top_two_hot_paths() {
+        let mut manager = ServerPoolManager::new(3);
+        let mut servers = Vec::new();
+        for seed in 20..30u16 {
+            let (uri, pk) = server_uri(seed);
+            manager.import_uri(&uri).unwrap();
+            servers.push(pk);
+        }
+        let server = servers[0];
+        let now = 1_800_000_000i64;
+        let direct = ProxyEndpoint::parse("direct").unwrap().proxy_id();
+        let socks = ProxyEndpoint::parse("socks5h://p.example:1080")
+            .unwrap()
+            .proxy_id();
+        let http = ProxyEndpoint::parse("http://q.example:8080")
+            .unwrap()
+            .proxy_id();
+        manager
+            .path_scores_mut()
+            .record_success(PathKey::new(direct, server), now, 100);
+        manager
+            .path_scores_mut()
+            .record_success(PathKey::new(socks, server), now, 20);
+        manager
+            .path_scores_mut()
+            .record_success(PathKey::new(http, server), now, 60);
+        let raced = manager.proxy_race_candidates(&server, now + 10, [0x77; 16]);
+        assert_eq!(raced.len(), 3);
+        assert_eq!(raced[0].proxy_id, socks);
+        assert_eq!(raced[1].proxy_id, http);
+        assert_eq!(raced[2].proxy_id, [0x77; 16]);
+        let grace = manager.silent_grace_candidates(now + 10);
+        assert!(grace.len() <= 5);
+        assert!(grace.contains(&PathKey::new(direct, server)));
+        let resume = manager.cold_start_resume(now + 10);
+        assert_eq!(resume, manager.path_scores().top_hot(now + 10, 2));
+        assert_eq!(resume.len(), 2);
+        // Expire hot window boundary is handled by PathScoreTable.
+        assert!(manager.cold_start_resume(now + 4 * 3600).is_empty());
+        // Touch path score serialization helper type for compile coverage.
+        let entry = PathScoreEntry {
+            ewma_rtt_ms: 20,
+            ewma_loss_bps: 0,
+            consecutive_failures: 0,
+            last_success_unix: now,
+            cooldown_until_unix: 0,
+        };
+        assert_eq!(PathScoreEntry::decode(&entry.encode()).unwrap(), entry);
+    }
+
+    fn candidate(
+        room: [u8; 32],
+        eid: [u8; 32],
+        envelope: Vec<u8>,
+        type_id: u16,
+        kind: IdentityKind,
+        timestamp_ms: u64,
+    ) -> BridgeCandidate {
+        BridgeCandidate {
+            room_or_stream: room,
+            eid,
+            envelope,
+            type_id,
+            identity_kind: kind,
+            timestamp_ms,
+        }
+    }
+
+    #[test]
+    fn bridge_mode_prioritizes_critical_attested_and_newest_tail_within_budget() {
+        let room = [0x42; 32];
+        let dm = candidate(
+            room,
+            [1; 32],
+            b"critical-private-dm-envelope-data".to_vec(),
+            TYPE_PRIVATE,
+            IdentityKind::Standard,
+            10,
+        );
+        let moderator = candidate(
+            room,
+            [2; 32],
+            b"moderator-update-envelope-data".to_vec(),
+            TYPE_MODERATION_ACTION,
+            IdentityKind::Standard,
+            5,
+        );
+        let attested = candidate(
+            room,
+            [3; 32],
+            b"attested-organization-message-data".to_vec(),
+            TYPE_MESSAGE,
+            IdentityKind::Organization,
+            50,
+        );
+        let tail_old = candidate(
+            room,
+            [4; 32],
+            b"standard-tail-old-message-data".to_vec(),
+            TYPE_MESSAGE,
+            IdentityKind::Standard,
+            100,
+        );
+        let tail_new = candidate(
+            room,
+            [5; 32],
+            b"standard-tail-new-message-data".to_vec(),
+            TYPE_MESSAGE,
+            IdentityKind::Standard,
+            500,
+        );
+        let candidates = vec![
+            tail_old.clone(),
+            tail_new.clone(),
+            attested.clone(),
+            dm.clone(),
+            moderator.clone(),
+        ];
+        let mut bridge = BridgeMode::new(10 * 1024 * 1024);
+        let sorted = bridge.sorted_candidates(&candidates);
+        let priorities: Vec<BridgePriority> = sorted
+            .iter()
+            .map(|candidate| candidate.priority())
+            .collect();
+        assert_eq!(priorities[0], BridgePriority::Critical);
+        assert_eq!(priorities[1], BridgePriority::Critical);
+        assert_eq!(priorities[2], BridgePriority::Attested);
+        assert_eq!(priorities[3], BridgePriority::Tail);
+        assert_eq!(sorted[3].eid, tail_new.eid, "newest tail first");
+        assert_eq!(sorted[4].eid, tail_old.eid);
+        assert!(sorted[0].timestamp_ms <= sorted[1].timestamp_ms);
+
+        let plan = bridge.plan_refill([0x99; 32], &candidates).unwrap();
+        assert_eq!(plan.selected_eids.len(), 5);
+        assert!(plan.skipped_eids.is_empty());
+        assert!(plan.bytes_used > 0);
+        assert_eq!(bridge.bytes_used, plan.bytes_used);
+        let fanout = plan.batches[0].1;
+        assert!((2..=3).contains(&fanout));
+        assert_eq!(plan.batches[0].0.decode_entries().unwrap().len(), 5);
+
+        // Low-budget mode forces K=1 fan-out and honors the byte cap.
+        let mut probe = BridgeMode::new(1024 * 1024);
+        let single = probe
+            .plan_refill([7; 32], std::slice::from_ref(&dm))
+            .unwrap();
+        let critical_cost = single.bytes_used;
+        assert!(critical_cost > 0);
+        let mut capped = BridgeMode::new(critical_cost);
+        capped.set_low_budget_mode(true);
+        let capped_plan = capped.plan_refill([8; 32], &candidates).unwrap();
+        assert!(capped_plan.bytes_used <= critical_cost);
+        assert_eq!(capped_plan.selected_eids[0], dm.eid);
+        assert!(capped_plan.skipped_eids.contains(&attested.eid));
+        assert!(capped_plan.skipped_eids.contains(&tail_new.eid));
+        assert!(capped_plan.batches.iter().all(|(_, fanout)| *fanout == 1));
+        assert_eq!(capped.remaining(), 0);
+        assert!(
+            BridgeMode::disabled()
+                .plan_refill([9; 32], &candidates)
+                .is_err()
+        );
+        let _ = encode_hex(&[0u8; 4]);
+        let _ = SigningKey::from_bytes(&[3; 32]);
+    }
+}
+
+#[test]
+fn proxy_list_cli_flag_parses_and_validates_values() {
+    let cli = toloo::client::cli::ClientCli::parse([
+        "--proxy-list".to_owned(),
+        "/tmp/toloo-proxies.txt".to_owned(),
+    ])
+    .unwrap();
+    assert_eq!(
+        cli.proxy_list.as_deref(),
+        Some(std::path::Path::new("/tmp/toloo-proxies.txt"))
+    );
+    let inline =
+        toloo::client::cli::ClientCli::parse(["--proxy-list=/tmp/p2.txt".to_owned()]).unwrap();
+    assert_eq!(
+        inline.proxy_list.as_deref(),
+        Some(std::path::Path::new("/tmp/p2.txt"))
+    );
+    assert!(toloo::client::cli::ClientCli::parse(["--proxy-list".to_owned()]).is_err());
+    assert!(toloo::client::cli::ClientCli::parse(["--proxy-list=".to_owned()]).is_err());
+}

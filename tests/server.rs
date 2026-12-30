@@ -2102,3 +2102,710 @@ mod authority_relay {
         let _ = std::fs::remove_dir_all(&registry_dir);
     }
 }
+
+mod multi_server_features {
+    use std::path::PathBuf;
+
+    use ed25519_dalek::SigningKey;
+    use toloo::api::ApiMessage;
+    use toloo::api::push::{
+        MAX_UNACKED_PUSHES, PUSH_GATEWAY_URL, PUSH_LEASE_MS, PushAckCursor, PushDeviceRegistration,
+    };
+    use toloo::api::sync::{
+        FetchByEidRequest, FetchSeqRangeRequest, RefillBatch, SyncSliceRequest,
+    };
+    use toloo::protocol::envelope::{EventHeader, build_depth1_envelope, build_statement_envelope};
+    use toloo::protocol::identity::IdentityKind;
+    use toloo::protocol::sequencing::{
+        MergeEnvelope, RoomGenesis, RoomSequence, RoomSequencerCert,
+    };
+    use toloo::protocol::types::{TYPE_MESSAGE, TYPE_ROOM_GENESIS, TYPE_ROOM_SEQUENCER_CERT};
+    use toloo::server::mesh::{EidDedupSet, ServerMesh};
+    use toloo::server::path::ServerPathScoreStore;
+    use toloo::server::policy::{RoomSeedingError, RoomSeedingPolicy, room_seeding_quota};
+    use toloo::server::push::{PushDecision, PushManager};
+    use toloo::server::sync::{
+        RefillRateLimiter, RoomSyncStore, SyncStoreError, original_author_pubkey,
+    };
+    use toloo::server::{EnvelopeDisposition, RelayEngine};
+    use toloo::transport::path::{PathKey, PathScoreTable};
+    use toloo::transport::proxy::ProxyEndpoint;
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn temp_base(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "toloo-{label}-{}-{}.dat",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn message_envelope(author: &SigningKey, text: &[u8]) -> Vec<u8> {
+        let mut header = EventHeader {
+            event_type: TYPE_MESSAGE,
+            timestamp_ms: 1_800_000_000_000,
+            room_or_tag: [0x55; 32],
+            ..Default::default()
+        };
+        let mut payload = Vec::with_capacity(text.len() + 4);
+        payload.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        payload.extend_from_slice(text);
+        payload.push(0);
+        payload.push(0);
+        build_depth1_envelope(&mut header, &payload, author, 0).unwrap()
+    }
+
+    #[test]
+    fn room_seeding_policy_enforces_kind_quotas_and_global_cap() {
+        let levels = [
+            (IdentityKind::Standard, 0),
+            (IdentityKind::Personal, 5),
+            (IdentityKind::Unofficial, 5),
+            (IdentityKind::Community, 20),
+            (IdentityKind::Organization, 30),
+            (IdentityKind::Government, 50),
+        ];
+        for (kind, expected) in levels {
+            assert_eq!(room_seeding_quota(kind), expected);
+        }
+        let mut policy = RoomSeedingPolicy::default();
+        let standard = key(1).verifying_key().to_bytes();
+        assert!(matches!(
+            policy.try_seed_room([1; 32], standard, IdentityKind::Standard),
+            Err(RoomSeedingError::CreatorQuotaExceeded { quota: 0, .. })
+        ));
+        let personal = key(2).verifying_key().to_bytes();
+        for index in 1..=5u8 {
+            policy
+                .try_seed_room([index; 32], personal, IdentityKind::Personal)
+                .unwrap();
+        }
+        // Duplicate same-room RoomGenesis is idempotent.
+        policy
+            .try_seed_room([5; 32], personal, IdentityKind::Personal)
+            .unwrap();
+        assert!(matches!(
+            policy.try_seed_room([6; 32], personal, IdentityKind::Personal),
+            Err(RoomSeedingError::CreatorQuotaExceeded { quota: 5, .. })
+        ));
+        assert_eq!(policy.active_rooms_for(&personal), 5);
+        assert!(policy.archive_room(&[1; 32]));
+        assert_eq!(policy.active_rooms_for(&personal), 4);
+        policy
+            .try_seed_room([6; 32], personal, IdentityKind::Personal)
+            .unwrap();
+
+        let mut capped = RoomSeedingPolicy::with_total_cap(2);
+        let org = key(3).verifying_key().to_bytes();
+        capped
+            .try_seed_room([10; 32], org, IdentityKind::Organization)
+            .unwrap();
+        capped
+            .try_seed_room([11; 32], org, IdentityKind::Organization)
+            .unwrap();
+        assert_eq!(
+            capped.try_seed_room([12; 32], org, IdentityKind::Organization),
+            Err(RoomSeedingError::TotalCapReached { cap: 2 })
+        );
+        assert_eq!(capped.total_seeded_rooms(), 2);
+    }
+
+    #[test]
+    fn room_sync_store_slices_gaps_ranges_eids_merges_and_refill_limits() {
+        let room = [0x44; 32];
+        let mut store = RoomSyncStore::new(3);
+        for seq in 10..=13u64 {
+            store
+                .insert_room_record(
+                    room,
+                    RoomSequence::sequenced(seq, [seq as u8; 32]),
+                    [seq as u8; 32],
+                    vec![seq as u8; 16],
+                    1_000 + seq,
+                )
+                .unwrap();
+        }
+        // Ring capacity 3 evicted seq 10.
+        assert_eq!(store.room_len(&room), 3);
+        let first = store
+            .sync_slice(&SyncSliceRequest {
+                request_id: 1,
+                room_or_stream: room,
+                before_seq: None,
+                limit: 2,
+                tail_first: true,
+            })
+            .unwrap();
+        assert!(first.gap_reset.is_none());
+        let seqs: Vec<u64> = first.records.iter().map(|record| record.room_seq).collect();
+        assert_eq!(seqs, vec![13, 12]);
+        assert_eq!(first.status.oldest_available_seq, 11);
+        assert_eq!(first.status.latest_seq, 13);
+        assert!(first.status.has_more);
+
+        let second = store
+            .sync_slice(&SyncSliceRequest {
+                request_id: 2,
+                room_or_stream: room,
+                before_seq: Some(12),
+                limit: 2,
+                tail_first: true,
+            })
+            .unwrap();
+        assert_eq!(second.records.len(), 1);
+        assert_eq!(second.records[0].room_seq, 11);
+        assert!(!second.status.has_more);
+
+        let reset = store
+            .sync_slice(&SyncSliceRequest {
+                request_id: 3,
+                room_or_stream: room,
+                before_seq: Some(11),
+                limit: 2,
+                tail_first: true,
+            })
+            .unwrap();
+        let reset = reset.gap_reset.expect("cursor behind ring emits GapReset");
+        assert_eq!(reset.oldest_available_seq, 11);
+        assert_eq!(reset.latest_seq, 13);
+        assert_eq!(reset.requested_before_seq, Some(11));
+
+        let range = store
+            .fetch_seq_range(&FetchSeqRangeRequest {
+                request_id: 4,
+                room_or_stream: room,
+                from_seq: 12,
+                to_seq: 13,
+            })
+            .unwrap();
+        assert_eq!(
+            range
+                .iter()
+                .map(|record| record.room_seq)
+                .collect::<Vec<_>>(),
+            vec![12, 13]
+        );
+        let found = store
+            .fetch_by_eid(&FetchByEidRequest {
+                request_id: 5,
+                room_or_stream: Some(room),
+                eid: [12; 32],
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.room_seq, 12);
+        assert!(
+            store
+                .fetch_by_eid(&FetchByEidRequest {
+                    request_id: 6,
+                    room_or_stream: None,
+                    eid: [99; 32],
+                })
+                .unwrap()
+                .is_none()
+        );
+
+        let merge = MergeEnvelope::new_signed(
+            room,
+            [0x31; 32],
+            [0x32; 32],
+            20,
+            7,
+            1_800_000_000_000,
+            &key(21),
+        )
+        .unwrap();
+        store.record_merge(merge.clone()).unwrap();
+        store.record_merge(merge.clone()).unwrap();
+        assert_eq!(store.merges().len(), 1);
+        assert!(store.merges()[0].references_tips([0x31; 32], [0x32; 32]));
+
+        // RefillBatch rate limits are keyed by original author pubkey, never
+        // by the volunteer bridge pubkey.
+        let author_a = key(31);
+        let author_b = key(32);
+        let env_a = message_envelope(&author_a, b"original author message A");
+        let env_b = message_envelope(&author_b, b"original author message B");
+        let now = 1_800_000_001_000u64;
+        let author_a_pk = author_a.verifying_key().to_bytes();
+        let author_b_pk = author_b.verifying_key().to_bytes();
+        assert_eq!(
+            original_author_pubkey(&env_a, now, None).unwrap(),
+            author_a_pk
+        );
+        let mut limiter = RefillRateLimiter::with_limits(1_000, env_a.len() + 4);
+        assert_eq!(
+            limiter.charge_envelope(&env_a, now, None).unwrap(),
+            author_a_pk
+        );
+        assert_eq!(limiter.used_bytes(&author_a_pk, now), env_a.len());
+        assert_eq!(
+            limiter.charge_envelope(&env_b, now, None).unwrap(),
+            author_b_pk
+        );
+        assert_eq!(
+            limiter.charge_envelope(&env_a, now, None),
+            Err(SyncStoreError::RateLimited)
+        );
+        // A bridge pubkey that is not the original author has zero charge.
+        assert_eq!(
+            limiter.used_bytes(&key(99).verifying_key().to_bytes(), now),
+            0
+        );
+        assert!(limiter.charge_envelope(&env_a, now + 1_000, None).is_ok());
+    }
+
+    #[test]
+    fn server_room_genesis_cert_and_refill_api_integration() {
+        let base = temp_base("multi-engine");
+        let pool_path = base.clone();
+        let registry_dir = base.with_extension("registry");
+        let quarantine_path = base.with_extension("quarantine");
+        let mut relay = RelayEngine::open_with_identity(
+            &pool_path,
+            4 * 1024 * 1024,
+            &registry_dir,
+            &quarantine_path,
+            crate::TEST_IDENTITY,
+        )
+        .unwrap();
+        let now = 1_800_000_001_000u64;
+        let owner = key(41);
+
+        // Standard creator quota is 0 on default public servers.
+        let standard_genesis = RoomGenesis::new_signed(
+            [1; 32],
+            &owner,
+            IdentityKind::Standard,
+            1_800_000_000_000,
+            vec![],
+        )
+        .unwrap();
+        let standard_env = build_statement_envelope(
+            TYPE_ROOM_GENESIS,
+            1,
+            1_800_000_000_000,
+            &standard_genesis.encode().unwrap(),
+            &owner,
+        )
+        .unwrap();
+        assert!(relay.accept_envelope(&standard_env, now).is_err());
+
+        let personal_genesis = RoomGenesis::new_signed(
+            [2; 32],
+            &owner,
+            IdentityKind::Personal,
+            1_800_000_000_000,
+            vec![key(42).verifying_key().to_bytes()],
+        )
+        .unwrap();
+        let personal_env = build_statement_envelope(
+            TYPE_ROOM_GENESIS,
+            1,
+            1_800_000_000_000,
+            &personal_genesis.encode().unwrap(),
+            &owner,
+        )
+        .unwrap();
+        assert!(matches!(
+            relay.accept_envelope(&personal_env, now).unwrap(),
+            EnvelopeDisposition::Authoritative { .. }
+        ));
+        assert_eq!(relay.room_seeding_policy().total_seeded_rooms(), 1);
+
+        let server_key = key(43);
+        let cert_v1 = RoomSequencerCert::new_signed(
+            [2; 32],
+            &owner,
+            &server_key,
+            1,
+            1_800_000_000_000,
+            1_800_000_000_000 + 365 * 24 * 60 * 60 * 1000,
+        )
+        .unwrap();
+        let cert_v1_env = build_statement_envelope(
+            TYPE_ROOM_SEQUENCER_CERT,
+            1,
+            1_800_000_000_000,
+            &cert_v1.encode(),
+            &server_key,
+        )
+        .unwrap();
+        assert!(matches!(
+            relay.accept_envelope(&cert_v1_env, now).unwrap(),
+            EnvelopeDisposition::Authoritative { .. }
+        ));
+        let cert_dup_env = build_statement_envelope(
+            TYPE_ROOM_SEQUENCER_CERT,
+            2,
+            1_800_000_000_001,
+            &cert_v1.encode(),
+            &server_key,
+        )
+        .unwrap();
+        assert!(relay.accept_envelope(&cert_dup_env, now).is_err());
+        let new_server = key(44);
+        let cert_v2 = RoomSequencerCert::new_signed(
+            [2; 32],
+            &owner,
+            &new_server,
+            2,
+            1_800_000_000_500,
+            1_800_000_000_000 + 365 * 24 * 60 * 60 * 1000,
+        )
+        .unwrap();
+        let cert_v2_env = build_statement_envelope(
+            TYPE_ROOM_SEQUENCER_CERT,
+            1,
+            1_800_000_000_500,
+            &cert_v2.encode(),
+            &new_server,
+        )
+        .unwrap();
+        assert!(matches!(
+            relay.accept_envelope(&cert_v2_env, now).unwrap(),
+            EnvelopeDisposition::Authoritative { .. }
+        ));
+        assert_eq!(relay.sequencer_certs()[&[2; 32]].sequencer_epoch, 2);
+
+        // Ingest sequenced entries and serve a tail-first sync slice + fetch.
+        let room = [7; 32];
+        for seq in 1..=3u64 {
+            relay
+                .ingest_room_entry(
+                    room,
+                    RoomSequence::sequenced(seq, [seq as u8; 32]),
+                    [seq as u8; 32],
+                    vec![seq as u8; 32],
+                    1_800_000_000_000 + seq,
+                )
+                .unwrap();
+        }
+        let responses = relay
+            .handle_api(
+                ApiMessage::SyncSliceRequest {
+                    request: SyncSliceRequest {
+                        request_id: 11,
+                        room_or_stream: room,
+                        before_seq: None,
+                        limit: 2,
+                        tail_first: true,
+                    },
+                },
+                now,
+            )
+            .unwrap();
+        assert!(
+            responses
+                .iter()
+                .any(|message| matches!(message, ApiMessage::SyncSliceRecord { .. }))
+        );
+        assert!(
+            responses
+                .iter()
+                .any(|message| matches!(message, ApiMessage::SyncSliceStatus { .. }))
+        );
+        let fetched = relay
+            .handle_api(
+                ApiMessage::FetchSeqRange {
+                    request: FetchSeqRangeRequest {
+                        request_id: 12,
+                        room_or_stream: room,
+                        from_seq: 2,
+                        to_seq: 3,
+                    },
+                },
+                now,
+            )
+            .unwrap();
+        assert!(fetched
+            .iter()
+            .any(|message| matches!(message, ApiMessage::SyncSliceRecord { record } if record.eid == [2; 32] || record.eid == [3; 32])));
+
+        // RefillBatch is accepted and rate-limited against its original author.
+        let author = key(51);
+        let envelope = message_envelope(&author, b"cold refill message payload");
+        let author_pk = author.verifying_key().to_bytes();
+        relay
+            .sync_store_mut()
+            .rate_limiter_mut()
+            .max_bytes_per_author = envelope.len();
+        let batch =
+            RefillBatch::from_entries(13, [0x77; 32], room, std::slice::from_ref(&envelope), 2)
+                .unwrap();
+        let ack = relay
+            .handle_api(ApiMessage::RefillBatch { batch }, now)
+            .unwrap();
+        let ApiMessage::RefillBatchAck { ack } = &ack[0] else {
+            panic!("expected refill ack");
+        };
+        assert_eq!((ack.accepted, ack.rejected, ack.rate_limited), (1, 0, 0));
+        let batch2 =
+            RefillBatch::from_entries(14, [0x78; 32], room, std::slice::from_ref(&envelope), 2)
+                .unwrap();
+        let ack2 = relay
+            .handle_api(ApiMessage::RefillBatch { batch: batch2 }, now)
+            .unwrap();
+        let ApiMessage::RefillBatchAck { ack } = &ack2[0] else {
+            panic!("expected refill ack");
+        };
+        assert_eq!((ack.accepted, ack.rejected, ack.rate_limited), (0, 0, 1));
+        assert_eq!(
+            relay
+                .sync_store()
+                .rate_limiter()
+                .used_bytes(&author_pk, now),
+            envelope.len()
+        );
+
+        // Push registration and ack cursor are handled by the server engine.
+        relay
+            .handle_api(
+                ApiMessage::PushRegister {
+                    registration: PushDeviceRegistration {
+                        subject_pubkey: [0x12; 32],
+                        server_pubkey: [0x13; 32],
+                        device_token: "opaque-token".to_owned(),
+                        initial_acked_offset: 0,
+                    },
+                },
+                now,
+            )
+            .unwrap();
+        relay
+            .handle_api(
+                ApiMessage::PushAckCursor {
+                    ack: PushAckCursor {
+                        subject_pubkey: [0x12; 32],
+                        server_pubkey: [0x13; 32],
+                        device_token: "opaque-token".to_owned(),
+                        acked_offset: 5,
+                    },
+                },
+                now + 100,
+            )
+            .unwrap();
+        assert_eq!(relay.push_manager().device_count(), 1);
+
+        drop(relay);
+        let _ = std::fs::remove_file(&pool_path);
+        let _ = std::fs::remove_file(pool_path.with_extension("snap"));
+        let _ = std::fs::remove_file(&quarantine_path);
+        let _ = std::fs::remove_file(quarantine_path.with_extension("tmp"));
+        let _ = std::fs::remove_dir_all(&registry_dir);
+    }
+
+    #[test]
+    fn server_mesh_epidemic_spread_dedup_and_stealth_receive_only() {
+        let keys: Vec<[u8; 32]> = (0..31u8)
+            .map(|seed| key(seed.saturating_add(1)).verifying_key().to_bytes())
+            .collect();
+        let eid = [0xAB; 32];
+        let mut meshes: Vec<ServerMesh> = (0..keys.len())
+            .map(|index| {
+                let co_home: Vec<[u8; 32]> = keys
+                    .iter()
+                    .enumerate()
+                    .filter(|(other, _)| *other != index)
+                    .map(|(_, key)| *key)
+                    .collect();
+                ServerMesh::new(keys[index], &co_home, false)
+            })
+            .collect();
+        let mut pending: Vec<Vec<[u8; 32]>> = vec![Vec::new(); keys.len()];
+        pending[0].push(eid);
+        for _round in 0..12 {
+            let mut next: Vec<Vec<[u8; 32]>> = vec![Vec::new(); keys.len()];
+            for index in 0..keys.len() {
+                if pending[index].is_empty() {
+                    continue;
+                }
+                let plans = meshes[index].plan_fanout(&pending[index]);
+                assert!(plans.len() <= 3, "bounded fan-out");
+                for (neighbor, eids) in plans {
+                    let Some(target) = keys.iter().position(|key| *key == neighbor) else {
+                        continue;
+                    };
+                    let learned = meshes[target].ingest_remote(keys[index], &eids);
+                    next[target].extend(learned);
+                }
+            }
+            pending = next;
+        }
+        assert!(
+            meshes.iter().all(|mesh| mesh.has_eid(&eid)),
+            "one upload must fan out across all 30 external co-Home servers"
+        );
+        for mesh in &meshes {
+            assert!(mesh.known_eids() >= 1);
+        }
+
+        let mut dedup = EidDedupSet::new();
+        assert!(dedup.insert(eid));
+        assert!(!dedup.insert(eid));
+        assert!(dedup.contains(&eid));
+        assert_eq!(dedup.len(), 1);
+        assert!(!dedup.bloom().contains(&[0xCD; 32]));
+
+        let mut mesh = ServerMesh::new(keys[0], &keys[1..], false);
+        assert_eq!(mesh.ingest_remote(keys[1], &[eid]), vec![eid]);
+        assert!(mesh.ingest_remote(keys[2], &[eid]).is_empty());
+        let other = [0xCD; 32];
+        assert_eq!(mesh.sync_range(&[eid, other]), vec![other]);
+
+        let mut stealth = ServerMesh::new(keys[3], &keys[..3], true);
+        assert!(stealth.plan_fanout(&[other]).is_empty());
+        assert_eq!(stealth.ingest_remote(keys[0], &[other]), vec![other]);
+        assert_eq!(
+            ServerMesh::with_fanout(keys[0], &keys[1..], 99, toloo::server::MeshMode::Active)
+                .max_fanout(),
+            4
+        );
+        assert_eq!(
+            ServerMesh::with_fanout(keys[0], &keys[1..], 1, toloo::server::MeshMode::Active)
+                .max_fanout(),
+            3
+        );
+    }
+
+    #[test]
+    fn push_manager_coalesces_caps_at_three_and_renews_seven_day_lease() {
+        assert_eq!(PUSH_GATEWAY_URL, "https://toloo.org");
+        assert_eq!(MAX_UNACKED_PUSHES, 3);
+        assert_eq!(PUSH_LEASE_MS, 7 * 24 * 60 * 60 * 1000);
+        let subject = [0x12; 32];
+        let server = [0x13; 32];
+        let token = "opaque-device-token";
+        let mut push = PushManager::new();
+        let registration = PushDeviceRegistration {
+            subject_pubkey: subject,
+            server_pubkey: server,
+            device_token: token.to_owned(),
+            initial_acked_offset: 0,
+        };
+        let start = 10_000u64;
+        push.register(&registration, start).unwrap();
+        assert_eq!(push.device_count(), 1);
+        let invalid = PushDeviceRegistration {
+            device_token: "https://client-webhook.example/x".to_owned(),
+            ..registration.clone()
+        };
+        assert!(push.register(&invalid, start).is_err());
+
+        let first = push.notify(subject, server, 10, start + 100);
+        match first {
+            PushDecision::Send {
+                gateway_url,
+                offset,
+                ..
+            } => {
+                assert_eq!(gateway_url, PUSH_GATEWAY_URL);
+                assert_eq!(offset, 10);
+            }
+            other => panic!("expected first push send, got {other:?}"),
+        }
+        // Same/newer cursor not yet sent coalesces; already notified offset dedups.
+        assert_eq!(
+            push.notify(subject, server, 10, start + 200),
+            PushDecision::Coalesced
+        );
+        assert!(matches!(
+            push.notify(subject, server, 11, start + 300),
+            PushDecision::Send { offset: 11, .. }
+        ));
+        assert!(matches!(
+            push.notify(subject, server, 12, start + 400),
+            PushDecision::Send { offset: 12, .. }
+        ));
+        assert_eq!(
+            push.notify(subject, server, 13, start + 500),
+            PushDecision::Paused
+        );
+
+        let ack = PushAckCursor {
+            subject_pubkey: subject,
+            server_pubkey: server,
+            device_token: token.to_owned(),
+            acked_offset: 12,
+        };
+        assert!(push.ack_cursor(&ack, start + 600).unwrap());
+        let device = push.device(subject, server, token).unwrap();
+        assert_eq!(device.unacked_pushes, 0);
+        assert!(!device.paused);
+        assert_eq!(device.lease_expires_ms, start + 600 + PUSH_LEASE_MS);
+        assert_eq!(
+            push.notify(subject, server, 12, start + 700),
+            PushDecision::NoUpdate
+        );
+        for offset in 13..=15 {
+            assert!(matches!(
+                push.notify(subject, server, offset, start + 800),
+                PushDecision::Send { .. }
+            ));
+        }
+        assert_eq!(
+            push.notify(subject, server, 16, start + 900),
+            PushDecision::Paused
+        );
+
+        // RESUME renews the lease and expired offline devices are removed.
+        let six_days = 6 * 24 * 60 * 60 * 1000;
+        let seven_days = PUSH_LEASE_MS;
+        push.renew_lease_on_resume(subject, server, start + 600 + six_days);
+        assert_eq!(push.remove_expired_leases(start + 600 + seven_days + 1), 0);
+        assert_eq!(
+            push.remove_expired_leases(start + 600 + six_days + seven_days + 1),
+            1
+        );
+        push.set_enabled(false);
+        assert_eq!(
+            push.notify(subject, server, 20, start),
+            PushDecision::Disabled
+        );
+        assert_eq!(
+            PushManager::disabled().notify(subject, server, 1, 1),
+            PushDecision::Disabled
+        );
+    }
+
+    #[test]
+    fn server_path_snapshot_persists_across_reopen_and_applies_backoff() {
+        let base = temp_base("path");
+        let path = base.with_extension("paths");
+        let proxy = ProxyEndpoint::parse("socks5h://resolver.example:1080").unwrap();
+        let key = PathKey::new(proxy.proxy_id(), [0x77; 32]);
+        let now = 1_800_000_000i64;
+        {
+            let mut store = ServerPathScoreStore::open(&path).unwrap();
+            store.record_success(key, now, 42);
+            store.save().unwrap();
+        }
+        {
+            let mut store = ServerPathScoreStore::open(&path).unwrap();
+            assert_eq!(store.table().len(), 1);
+            assert_eq!(store.table().get(&key).unwrap().ewma_rtt_ms, 42);
+            assert_eq!(store.record_failure(key, now), now + 5);
+            store.save().unwrap();
+        }
+        let reopened = ServerPathScoreStore::open(&path).unwrap();
+        assert_eq!(reopened.table().get(&key).unwrap().consecutive_failures, 1);
+        assert_eq!(
+            reopened.table().get(&key).unwrap().cooldown_until_unix,
+            now + 5
+        );
+        let encoded = reopened.table().encode_snapshot().unwrap();
+        assert_eq!(
+            PathScoreTable::decode_snapshot(&encoded).unwrap(),
+            reopened.table().clone()
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("tmp"));
+        let _ = std::fs::remove_file(base);
+    }
+}

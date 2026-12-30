@@ -79,6 +79,10 @@ enum StorageCommand {
     Flush {
         reply: SyncSender<Result<(), BrokerError>>,
     },
+    SetPushEnabled {
+        enabled: bool,
+        reply: SyncSender<()>,
+    },
     Shutdown {
         reply: SyncSender<()>,
     },
@@ -240,6 +244,18 @@ impl StorageBrokerHandle {
         reply_rx.recv().map_err(|_| BrokerError::Stopped)?
     }
 
+    /// Toggle stateless push delivery (`--no-push`) on the broker engine.
+    pub fn set_push_enabled(&self, enabled: bool) -> Result<(), BrokerError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(StorageCommand::SetPushEnabled {
+                enabled,
+                reply: reply_tx,
+            })
+            .map_err(|_| BrokerError::Stopped)?;
+        reply_rx.recv().map_err(|_| BrokerError::Stopped)
+    }
+
     /// Flush, stop the broker thread, and join it.
     pub fn shutdown(&self) -> Result<(), BrokerError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -325,6 +341,10 @@ fn broker_loop(mut engine: RelayEngine, rx: Receiver<StorageCommand>) {
                     Err(error) => Err(BrokerError::from(RelayEngineError::from(error))),
                 };
                 let _ = reply.send(result);
+            }
+            StorageCommand::SetPushEnabled { enabled, reply } => {
+                engine.set_push_enabled(enabled);
+                let _ = reply.send(());
             }
             StorageCommand::Shutdown { reply } => {
                 let _ = engine.pool_mut().flush();

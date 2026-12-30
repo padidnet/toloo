@@ -18,6 +18,7 @@ Usage:
 Options:
   --mock                 Launch with the deterministic offline mock corpus
   --data-dir <path>      Override the data directory (default: XDG data dir/toloo)
+  --proxy-list <path>    Multi-proxy list (direct/socks5/socks5h/http)
   -v, --verbose          Increase diagnostic logging (repeatable: -vv, -vvv)
   -V, --version          Print version and exit
   -h, --help             Show this help message and exit
@@ -83,6 +84,7 @@ pub struct ClientCli {
     pub mock: bool,
     pub verbose: u8,
     pub data_dir: Option<PathBuf>,
+    pub proxy_list: Option<PathBuf>,
 }
 
 impl ClientCli {
@@ -98,6 +100,11 @@ impl ClientCli {
             let arg = &args[index];
             if let Some(value) = arg.strip_prefix("--data-dir=") {
                 set_data_dir(&mut cli, value)?;
+                index += 1;
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--proxy-list=") {
+                set_proxy_list(&mut cli, value)?;
                 index += 1;
                 continue;
             }
@@ -122,6 +129,13 @@ impl ClientCli {
                         return Err(CliError::MissingValue("--data-dir"));
                     };
                     set_data_dir(&mut cli, value)?;
+                }
+                "--proxy-list" => {
+                    index += 1;
+                    let Some(value) = args.get(index) else {
+                        return Err(CliError::MissingValue("--proxy-list"));
+                    };
+                    set_proxy_list(&mut cli, value)?;
                 }
                 other
                     if other.starts_with('-')
@@ -175,5 +189,13 @@ fn set_data_dir(cli: &mut ClientCli, value: &str) -> Result<(), CliError> {
         return Err(CliError::InvalidValue("--data-dir"));
     }
     cli.data_dir = Some(PathBuf::from(value));
+    Ok(())
+}
+
+fn set_proxy_list(cli: &mut ClientCli, value: &str) -> Result<(), CliError> {
+    if value.is_empty() {
+        return Err(CliError::InvalidValue("--proxy-list"));
+    }
+    cli.proxy_list = Some(PathBuf::from(value));
     Ok(())
 }

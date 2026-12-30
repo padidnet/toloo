@@ -6,11 +6,13 @@
 
 pub mod badges;
 pub mod bidi;
+pub mod bridge;
 pub mod cli;
 pub mod data;
 pub mod identity;
 pub mod paths;
 pub mod quarantine;
+pub mod server_pool;
 pub mod sparks;
 pub mod store;
 pub mod theme;

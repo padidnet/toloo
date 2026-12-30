@@ -5,6 +5,10 @@ use core::fmt;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
+use crate::api::sync::{
+    FetchByEidRequest, FetchSeqRangeRequest, RefillBatch, RefillBatchAck, SyncSliceRequest,
+    SyncSliceStatus,
+};
 use crate::api::{
     ApiError, ApiMessage, ArtifactChunk, ArtifactOffer, ArtifactRequest, ChunkAssembly, HeadOffer,
     HeadPart, HeadRequest, Hello, MAX_API_CHUNK_BYTES, MAX_ARTIFACT_BYTES,
@@ -20,12 +24,19 @@ use crate::protocol::moderation::{
     ModerationAction, ModerationActionHint, ModerationError, ModerationTargetKind, ModerationTier,
 };
 use crate::protocol::registry::verify_registry;
+use crate::protocol::sequencing::{
+    MergeEnvelope, RoomGenesis, RoomSequence, RoomSequencerCert, SequenceError,
+};
 use crate::protocol::types::{
-    EnvelopeClass, TYPE_DIRECTORY_LISTING, TYPE_MODERATION_ACTION, TypeId,
+    EnvelopeClass, TYPE_DIRECTORY_LISTING, TYPE_MODERATION_ACTION, TYPE_ROOM_GENESIS,
+    TYPE_ROOM_MERGE, TYPE_ROOM_SEQUENCER_CERT, TypeId,
 };
 use crate::protocol::validation::{ValidationError, parse_validated_envelope};
+use crate::server::policy::{RoomSeedingError, RoomSeedingPolicy};
 use crate::server::pool::{PoolError, StoragePool};
+use crate::server::push::{PushError, PushManager};
 use crate::server::quarantine::{QuarantineError, QuarantineOutcome, QuarantineStore};
+use crate::server::sync::{RoomSyncStore, SequencedRecord, SyncStoreError};
 use crate::update::head::verify_release_head;
 use crate::update::registry_store::{RegistryStore, RegistryStoreError};
 
@@ -53,6 +64,10 @@ pub enum RelayEngineError {
     Moderation(ModerationError),
     Authority(AuthorityError),
     Directory(DirectoryError),
+    Seeding(RoomSeedingError),
+    Sequence(SequenceError),
+    Sync(SyncStoreError),
+    Push(PushError),
 }
 
 impl fmt::Display for RelayEngineError {
@@ -68,6 +83,10 @@ impl fmt::Display for RelayEngineError {
             Self::Moderation(error) => write!(f, "moderation error: {error}"),
             Self::Authority(error) => write!(f, "authority verification error: {error}"),
             Self::Directory(error) => write!(f, "directory validation error: {error}"),
+            Self::Seeding(error) => write!(f, "room seeding policy error: {error}"),
+            Self::Sequence(error) => write!(f, "room sequencing error: {error}"),
+            Self::Sync(error) => write!(f, "sync store error: {error}"),
+            Self::Push(error) => write!(f, "push error: {error}"),
         }
     }
 }
@@ -134,6 +153,30 @@ impl From<DirectoryError> for RelayEngineError {
     }
 }
 
+impl From<RoomSeedingError> for RelayEngineError {
+    fn from(error: RoomSeedingError) -> Self {
+        Self::Seeding(error)
+    }
+}
+
+impl From<SequenceError> for RelayEngineError {
+    fn from(error: SequenceError) -> Self {
+        Self::Sequence(error)
+    }
+}
+
+impl From<SyncStoreError> for RelayEngineError {
+    fn from(error: SyncStoreError) -> Self {
+        Self::Sync(error)
+    }
+}
+
+impl From<PushError> for RelayEngineError {
+    fn from(error: PushError) -> Self {
+        Self::Push(error)
+    }
+}
+
 const MAX_CACHED_HEADS: usize = 16;
 const MAX_CACHED_ARTIFACTS: usize = 16;
 const MAX_PENDING_ASSEMBLIES: usize = 64;
@@ -176,6 +219,10 @@ pub struct RelayEngine {
     authorities: AuthoritySet,
     identities: IdentityDirectory,
     directory_listings: Vec<DirectoryListing>,
+    sync_store: RoomSyncStore,
+    room_seeding_policy: RoomSeedingPolicy,
+    sequencer_certs: BTreeMap<[u8; 32], RoomSequencerCert>,
+    push: PushManager,
     moderation_actions: Vec<ModerationAction>,
     banned_pubkeys: BTreeSet<[u8; 32]>,
     blocked_hashes: BTreeSet<[u8; 32]>,
@@ -291,6 +338,10 @@ impl RelayEngine {
             authorities,
             identities: IdentityDirectory::default(),
             directory_listings: Vec::new(),
+            sync_store: RoomSyncStore::default(),
+            room_seeding_policy: RoomSeedingPolicy::default(),
+            sequencer_certs: BTreeMap::new(),
+            push: PushManager::new(),
             moderation_actions: Vec::new(),
             banned_pubkeys: BTreeSet::new(),
             blocked_hashes: BTreeSet::new(),
@@ -336,6 +387,55 @@ impl RelayEngine {
     /// Verified DirectoryCurator listings accepted by this relay.
     pub fn directory_listings(&self) -> &[DirectoryListing] {
         &self.directory_listings
+    }
+
+    /// Server-side sequenced room ring store and refill limiter.
+    pub fn sync_store(&self) -> &RoomSyncStore {
+        &self.sync_store
+    }
+
+    /// Mutable sync store for tests and ingestion paths.
+    pub fn sync_store_mut(&mut self) -> &mut RoomSyncStore {
+        &mut self.sync_store
+    }
+
+    /// Default room-seeding quota policy.
+    pub fn room_seeding_policy(&self) -> &RoomSeedingPolicy {
+        &self.room_seeding_policy
+    }
+
+    /// Latest accepted dual-signed RoomSequencerCert per room.
+    pub fn sequencer_certs(&self) -> &BTreeMap<[u8; 32], RoomSequencerCert> {
+        &self.sequencer_certs
+    }
+
+    /// Stateless wake-up push manager.
+    pub fn push_manager(&self) -> &PushManager {
+        &self.push
+    }
+
+    /// Mutable push manager (lease renewal hooks/tests).
+    pub fn push_manager_mut(&mut self) -> &mut PushManager {
+        &mut self.push
+    }
+
+    /// Disable push delivery (`--no-push`).
+    pub fn set_push_enabled(&mut self, enabled: bool) {
+        self.push.set_enabled(enabled);
+    }
+
+    /// Ingest a sequenced room envelope into the sync ring and log.
+    pub fn ingest_room_entry(
+        &mut self,
+        room_id: [u8; 32],
+        sequence: RoomSequence,
+        eid: [u8; 32],
+        envelope: Vec<u8>,
+        inserted_at_ms: u64,
+    ) -> Result<(), RelayEngineError> {
+        self.sync_store
+            .insert_room_record(room_id, sequence, eid, envelope, inserted_at_ms)?;
+        Ok(())
     }
 
     /// Applied Moderator-signed moderation actions.
@@ -429,6 +529,41 @@ impl RelayEngine {
                     } else if statement.type_id == TYPE_DIRECTORY_LISTING {
                         let listing = verify_directory_listing(statement, &self.authorities)?;
                         self.directory_listings.push(listing);
+                    } else if statement.type_id == TYPE_ROOM_GENESIS {
+                        let genesis = RoomGenesis::parse(statement.payload)?;
+                        if statement.header.signer_pk != genesis.owner_pk {
+                            return Err(SequenceError::NotAuthorized.into());
+                        }
+                        let kind = self
+                            .identities
+                            .identity(&genesis.owner_pk)
+                            .map(|record| record.kind)
+                            .unwrap_or(genesis.creator_kind);
+                        self.room_seeding_policy.try_seed_room(
+                            genesis.room_id,
+                            genesis.owner_pk,
+                            kind,
+                        )?;
+                    } else if statement.type_id == TYPE_ROOM_SEQUENCER_CERT {
+                        let cert = RoomSequencerCert::parse(statement.payload)?;
+                        cert.verify_at(now_ms, None, None)?;
+                        if statement.header.signer_pk != cert.owner_pk
+                            && statement.header.signer_pk != cert.sequencer_pk
+                        {
+                            return Err(SequenceError::NotAuthorized.into());
+                        }
+                        if let Some(existing) = self.sequencer_certs.get(&cert.room_id)
+                            && cert.sequencer_epoch <= existing.sequencer_epoch
+                        {
+                            return Err(SequenceError::EpochNotMonotonic.into());
+                        }
+                        self.sequencer_certs.insert(cert.room_id, cert);
+                    } else if statement.type_id == TYPE_ROOM_MERGE {
+                        let merge = MergeEnvelope::parse(statement.payload)?;
+                        if statement.header.signer_pk != merge.author_pk {
+                            return Err(SequenceError::NotAuthorized.into());
+                        }
+                        self.sync_store.record_merge(merge)?;
                     }
                 }
                 Envelope::Report(report) => {
@@ -506,17 +641,26 @@ impl RelayEngine {
                 Ok(Vec::new())
             }
             ApiMessage::ArtifactRequest { request } => self.handle_artifact_request(request),
-            ApiMessage::SyncSliceRequest { .. }
-            | ApiMessage::SyncSliceRecord { .. }
+            ApiMessage::SyncSliceRequest { request } => self.handle_sync_slice(request),
+            ApiMessage::SyncSliceRecord { .. }
             | ApiMessage::SyncSliceStatus { .. }
-            | ApiMessage::GapReset { .. }
-            | ApiMessage::FetchSeqRange { .. }
-            | ApiMessage::FetchByEid { .. }
-            | ApiMessage::RefillBatch { .. }
-            | ApiMessage::RefillBatchAck { .. }
-            | ApiMessage::MergeEnvelope { .. }
-            | ApiMessage::PushRegister { .. }
-            | ApiMessage::PushAckCursor { .. } => Ok(Vec::new()),
+            | ApiMessage::GapReset { .. } => Ok(Vec::new()),
+            ApiMessage::FetchSeqRange { request } => self.handle_fetch_seq_range(request),
+            ApiMessage::FetchByEid { request } => self.handle_fetch_by_eid(request),
+            ApiMessage::RefillBatch { batch } => self.handle_refill_batch(batch, now_ms),
+            ApiMessage::RefillBatchAck { .. } => Ok(Vec::new()),
+            ApiMessage::MergeEnvelope { merge } => {
+                self.sync_store.record_merge(merge)?;
+                Ok(Vec::new())
+            }
+            ApiMessage::PushRegister { registration } => {
+                self.push.register(&registration, now_ms)?;
+                Ok(Vec::new())
+            }
+            ApiMessage::PushAckCursor { ack } => {
+                self.push.ack_cursor(&ack, now_ms)?;
+                Ok(Vec::new())
+            }
         }
     }
 
@@ -844,6 +988,95 @@ impl RelayEngine {
         Ok(vec![ApiMessage::ArtifactChunk { chunk }])
     }
 
+    fn handle_sync_slice(
+        &self,
+        request: SyncSliceRequest,
+    ) -> Result<Vec<ApiMessage>, RelayEngineError> {
+        let request_id = request.request_id;
+        let result = self.sync_store.sync_slice(&request)?;
+        if let Some(reset) = result.gap_reset {
+            return Ok(vec![ApiMessage::GapReset { reset }]);
+        }
+        let mut responses = Vec::new();
+        for record in &result.records {
+            for chunk in RoomSyncStore::encode_record_chunks(request_id, record) {
+                responses.push(ApiMessage::SyncSliceRecord { record: chunk });
+            }
+        }
+        responses.push(ApiMessage::SyncSliceStatus {
+            status: result.status,
+        });
+        Ok(responses)
+    }
+
+    fn handle_fetch_seq_range(
+        &self,
+        request: FetchSeqRangeRequest,
+    ) -> Result<Vec<ApiMessage>, RelayEngineError> {
+        let request_id = request.request_id;
+        let room = request.room_or_stream;
+        let records = self.sync_store.fetch_seq_range(&request)?;
+        Ok(sync_records_response(request_id, room, &records))
+    }
+
+    fn handle_fetch_by_eid(
+        &self,
+        request: FetchByEidRequest,
+    ) -> Result<Vec<ApiMessage>, RelayEngineError> {
+        let request_id = request.request_id;
+        let Some(record) = self.sync_store.fetch_by_eid(&request)? else {
+            return Ok(Vec::new());
+        };
+        let room = record.room_or_stream;
+        Ok(sync_records_response(request_id, room, &[record]))
+    }
+
+    fn handle_refill_batch(
+        &mut self,
+        batch: RefillBatch,
+        now_ms: u64,
+    ) -> Result<Vec<ApiMessage>, RelayEngineError> {
+        let request_id = batch.request_id;
+        let batch_id = batch.batch_id;
+        let entries = batch.decode_entries()?;
+        let registry = self.registry.current().clone();
+        let mut accepted = 0u16;
+        let mut rejected = 0u16;
+        let mut rate_limited = 0u16;
+        for entry in entries {
+            let charged =
+                self.sync_store
+                    .rate_limiter_mut()
+                    .charge_envelope(&entry, now_ms, Some(&registry));
+            match charged {
+                Ok(_author) => {
+                    if self
+                        .pool
+                        .append_envelope_with_registry(&entry, &registry)
+                        .is_ok()
+                    {
+                        accepted = accepted.saturating_add(1);
+                    } else {
+                        rejected = rejected.saturating_add(1);
+                    }
+                }
+                Err(SyncStoreError::RateLimited) => {
+                    rate_limited = rate_limited.saturating_add(1);
+                }
+                Err(_) => rejected = rejected.saturating_add(1),
+            }
+        }
+        Ok(vec![ApiMessage::RefillBatchAck {
+            ack: RefillBatchAck {
+                request_id,
+                batch_id,
+                accepted,
+                rejected,
+                rate_limited,
+            },
+        }])
+    }
+
     fn handle_opaque_sync(
         &mut self,
         request: OpaqueSyncRequest,
@@ -906,6 +1139,32 @@ impl RelayEngine {
         });
         Ok(responses)
     }
+}
+
+fn sync_records_response(
+    request_id: u32,
+    room_or_stream: [u8; 32],
+    records: &[SequencedRecord],
+) -> Vec<ApiMessage> {
+    let mut responses = Vec::new();
+    for record in records {
+        for chunk in RoomSyncStore::encode_record_chunks(request_id, record) {
+            responses.push(ApiMessage::SyncSliceRecord { record: chunk });
+        }
+    }
+    let oldest_available_seq = records.first().map_or(0, |record| record.room_seq);
+    let latest_seq = records.last().map_or(0, |record| record.room_seq);
+    responses.push(ApiMessage::SyncSliceStatus {
+        status: SyncSliceStatus {
+            request_id,
+            room_or_stream,
+            returned: records.len().min(u16::MAX as usize) as u16,
+            oldest_available_seq,
+            latest_seq,
+            has_more: false,
+        },
+    });
+    responses
 }
 
 fn rejected_result(transfer: &RegistryTransfer, reason: impl AsRef<str>) -> RegistryApplyResult {

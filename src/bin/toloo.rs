@@ -97,6 +97,18 @@ fn run(cli: ClientCli) -> Result<(), String> {
         eprintln!("toloo: mock={}", cli.mock);
     }
 
+    if let Some(proxy_path) = &cli.proxy_list {
+        let proxies = toloo::transport::ProxyList::load(proxy_path)
+            .map_err(|error| format!("cannot load proxy list {}: {error}", proxy_path.display()))?;
+        if cli.verbose > 0 {
+            eprintln!(
+                "toloo: proxy_list={} endpoints={}",
+                proxy_path.display(),
+                proxies.len()
+            );
+        }
+    }
+
     if cli.mock {
         if cli.verbose > 0 {
             eprintln!(

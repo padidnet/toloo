@@ -862,7 +862,7 @@ impl MergeEnvelope {
         .map_err(|_| SequenceError::InvalidSignature)
     }
 
-    pub const fn references_tips(&self, global_tip: [u8; 32], domestic_tip: [u8; 32]) -> bool {
+    pub fn references_tips(&self, global_tip: [u8; 32], domestic_tip: [u8; 32]) -> bool {
         self.global_tip == global_tip && self.domestic_tip == domestic_tip
     }
 
