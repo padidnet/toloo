@@ -622,7 +622,8 @@ fn signed_head_and_artifact_chunk_messages_enforce_bounds_and_names() {
     assert_eq!(decode_message(&bytes).unwrap(), request);
 
     let artifact = vec![0xab; 2500];
-    let mut assembly = ChunkAssembly::new(artifact.len() as u32, MAX_ARTIFACT_BYTES).unwrap();
+    let mut assembly =
+        ChunkAssembly::new(artifact.len() as u32, MAX_ARTIFACT_BYTES as usize).unwrap();
     for (offset, chunk, last) in split_chunks(&artifact) {
         let chunk_message = ApiMessage::ArtifactChunk {
             chunk: ArtifactChunk {
