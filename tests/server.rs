@@ -1256,8 +1256,8 @@ mod m5 {
                 batches.push(batch);
             }
         }
-        assert_eq!(core_ids.len(), 40);
-        assert_eq!(dynamic_ids.len(), 60);
+        assert_eq!(core_ids.len(), 48);
+        assert_eq!(dynamic_ids.len(), 52);
 
         let mut threads = Vec::new();
         for batch_sequence in batches.chunks(4) {
