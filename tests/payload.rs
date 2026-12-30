@@ -126,8 +126,8 @@ fn core_event_payload_layouts_accept_valid_and_reject_malformed() {
     call.extend_from_slice(b"ab");
     validate_event_payload(TYPE_CALL_SIGNAL, 0, &call).unwrap();
 
-    validate_event_payload(TYPE_PRIVATE, 0, &vec![0u8; 85]).unwrap();
-    assert!(validate_event_payload(TYPE_PRIVATE, 0, &vec![0u8; 84]).is_err());
+    validate_event_payload(TYPE_PRIVATE, 0, &[0u8; 85]).unwrap();
+    assert!(validate_event_payload(TYPE_PRIVATE, 0, &[0u8; 84]).is_err());
 }
 
 #[test]
