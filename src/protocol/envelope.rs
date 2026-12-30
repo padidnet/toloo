@@ -850,9 +850,9 @@ pub fn build_statement_envelope(
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"toloo-statement-id");
     hasher.update(&type_id.to_le_bytes());
-    hasher.update(signer_pk);
-    hasher.update(revision.to_le_bytes());
-    hasher.update(timestamp_ms.to_le_bytes());
+    hasher.update(&signer_pk);
+    hasher.update(&revision.to_le_bytes());
+    hasher.update(&timestamp_ms.to_le_bytes());
     hasher.update(payload);
     let content_id: [u8; 32] = *hasher.finalize().as_bytes();
     let signature = signing_key
