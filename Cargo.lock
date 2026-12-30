@@ -7821,6 +7821,8 @@ dependencies = [
  "memmap2",
  "ratatui",
  "redb",
+ "serde",
+ "serde_json",
  "snow",
  "x25519-dalek",
  "zerocopy",

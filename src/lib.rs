@@ -12,8 +12,10 @@
 //! bare-metal relay lives behind `server`.
 
 pub mod api;
+pub mod config;
 pub mod protocol;
 pub mod transport;
+pub mod update;
 
 #[cfg(feature = "client")]
 pub mod client;
