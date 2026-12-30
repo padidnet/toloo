@@ -52,7 +52,7 @@ fn core_event_payload_layouts_accept_valid_and_reject_malformed() {
     reply.extend_from_slice(&message_text("hi"));
     validate_event_payload(TYPE_MESSAGE, FLAG_HAS_REPLY, &reply).unwrap();
 
-    let mut media = message_text("album");
+    let mut media = text("album");
     media.push(1);
     media.push(1);
     media.push(1);
