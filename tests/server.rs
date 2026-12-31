@@ -2775,78 +2775,6 @@ mod multi_server_features {
     }
 
     #[test]
-    fn router_ring_mode_wraps_and_batch_accept_verifies_or_falls_back() {
-        let dir = temp_dir("ring");
-        let pool_path = dir.join("pool.dat");
-        let room = [0x99; 32];
-        let author = key(61);
-        let config = TieredConfig {
-            enabled: false,
-            archive_dir: None,
-            hot_retention_ms: 0,
-            hot_max_bytes: u64::MAX,
-            segment_max_bytes: 64 * 1024,
-            chunk_target_bytes: 4096,
-            compress: true,
-            cache_bytes: 0,
-            metrics_enabled: false,
-            ring_mode: true,
-        };
-        let mut pool = StoragePool::open_tiered(&pool_path, 4096, None, config.clone()).unwrap();
-        let text = "r".repeat(900);
-        for index in 0..6u64 {
-            let envelope = make_envelope(&author, room, 1_800_000_000_000 + index * 1000, &text);
-            pool.append_envelope(&envelope)
-                .expect("ring mode must wrap instead of Full");
-        }
-        assert!(pool.stats().envelope_count < 6);
-        let latest = pool.room_slice(&room, None, 10).unwrap();
-        assert!(!latest.records.is_empty());
-        drop(pool);
-        let reopened = StoragePool::open_tiered(&pool_path, 4096, None, config).unwrap();
-        assert!(
-            !reopened
-                .room_slice(&room, None, 10)
-                .unwrap()
-                .records
-                .is_empty()
-        );
-        drop(reopened);
-
-        // Batch accept: valid depth-1 batch succeeds; tampered one falls back.
-        let engine_pool = dir.join("engine.dat");
-        let registry = dir.join("registry");
-        let quarantine = dir.join("quarantine");
-        let mut relay = RelayEngine::open_with_authorities_and_tiered(
-            &engine_pool,
-            1024 * 1024,
-            &registry,
-            &quarantine,
-            crate::TEST_IDENTITY,
-            toloo::config::IDENTITY_ISSUER,
-            AuthoritySet::with_builtin_hq(),
-            TieredConfig {
-                enabled: false,
-                ring_mode: false,
-                ..TieredConfig::default()
-            },
-        )
-        .unwrap();
-        let first = make_envelope(&author, room, 1_800_000_000_000, "batch one");
-        let second = make_envelope(&author, room, 1_800_000_001_000, "batch two");
-        let results = relay.accept_batch(&[first.clone(), second.clone()], 1_800_000_002_000);
-        assert!(results.iter().all(|result| result.is_ok()));
-        let mut tampered = make_envelope(&author, room, 1_800_000_002_000, "batch three");
-        let last = tampered.len() - 1;
-        tampered[last - 100] ^= 0x01;
-        let results = relay.accept_batch(&[first, tampered], 1_800_000_003_000);
-        assert!(results[0].is_ok());
-        assert!(results[1].is_err());
-        drop(relay);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn server_path_snapshot_persists_across_reopen_and_applies_backoff() {
         let base = temp_base("path");
         let path = base.with_extension("paths");
@@ -3386,6 +3314,78 @@ mod tiered_storage {
         assert!(raw_metrics.process_cpu_ns > 0);
         assert!(raw_metrics.allocations > 0);
 
+        drop(relay);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn router_ring_mode_wraps_and_batch_accept_verifies_or_falls_back() {
+        let dir = temp_dir("ring");
+        let pool_path = dir.join("pool.dat");
+        let room = [0x99; 32];
+        let author = key(61);
+        let config = TieredConfig {
+            enabled: false,
+            archive_dir: None,
+            hot_retention_ms: 0,
+            hot_max_bytes: u64::MAX,
+            segment_max_bytes: 64 * 1024,
+            chunk_target_bytes: 4096,
+            compress: true,
+            cache_bytes: 0,
+            metrics_enabled: false,
+            ring_mode: true,
+        };
+        let mut pool = StoragePool::open_tiered(&pool_path, 4096, None, config.clone()).unwrap();
+        let text = "r".repeat(900);
+        for index in 0..6u64 {
+            let envelope = make_envelope(&author, room, 1_800_000_000_000 + index * 1000, &text);
+            pool.append_envelope(&envelope)
+                .expect("ring mode must wrap instead of Full");
+        }
+        assert!(pool.stats().envelope_count < 6);
+        let latest = pool.room_slice(&room, None, 10).unwrap();
+        assert!(!latest.records.is_empty());
+        drop(pool);
+        let reopened = StoragePool::open_tiered(&pool_path, 4096, None, config).unwrap();
+        assert!(
+            !reopened
+                .room_slice(&room, None, 10)
+                .unwrap()
+                .records
+                .is_empty()
+        );
+        drop(reopened);
+
+        // Batch accept: valid depth-1 batch succeeds; tampered one falls back.
+        let engine_pool = dir.join("engine.dat");
+        let registry = dir.join("registry");
+        let quarantine = dir.join("quarantine");
+        let mut relay = RelayEngine::open_with_authorities_and_tiered(
+            &engine_pool,
+            1024 * 1024,
+            &registry,
+            &quarantine,
+            crate::TEST_IDENTITY,
+            toloo::config::IDENTITY_ISSUER,
+            AuthoritySet::with_builtin_hq(),
+            TieredConfig {
+                enabled: false,
+                ring_mode: false,
+                ..TieredConfig::default()
+            },
+        )
+        .unwrap();
+        let first = make_envelope(&author, room, 1_800_000_000_000, "batch one");
+        let second = make_envelope(&author, room, 1_800_000_001_000, "batch two");
+        let results = relay.accept_batch(&[first.clone(), second.clone()], 1_800_000_002_000);
+        assert!(results.iter().all(|result| result.is_ok()));
+        let mut tampered = make_envelope(&author, room, 1_800_000_002_000, "batch three");
+        let last = tampered.len() - 1;
+        tampered[last - 100] ^= 0x01;
+        let results = relay.accept_batch(&[first, tampered], 1_800_000_003_000);
+        assert!(results[0].is_ok());
+        assert!(results[1].is_err());
         drop(relay);
         let _ = std::fs::remove_dir_all(&dir);
     }

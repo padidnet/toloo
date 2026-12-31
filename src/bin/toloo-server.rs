@@ -734,6 +734,9 @@ fn run_udp_loop(shared: Arc<Shared>, socket: UdpSocket) {
                             transport: accepted.session.transport,
                             session_id: accepted.session.session_id,
                             worker_id,
+                            packet_buf: DataPacketBuffer::with_capacity(
+                                MAX_RAW_CHUNK_FRAGMENT_BYTES,
+                            ),
                         },
                     );
                 } else {
