@@ -894,6 +894,7 @@ fn stream_raw_range_plan(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_udp_frame(
     shared: &Shared,
     socket: &UdpSocket,
@@ -930,6 +931,7 @@ fn send_udp_frame(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_tcp_frame(
     shared: &Shared,
     stream: &mut TcpStream,

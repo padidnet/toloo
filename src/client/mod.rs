@@ -17,4 +17,5 @@ pub mod server_pool;
 pub mod sparks;
 pub mod store;
 pub mod theme;
+pub mod tunnel;
 pub mod ui;
