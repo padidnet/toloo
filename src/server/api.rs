@@ -610,7 +610,7 @@ impl RelayEngine {
                 total_len: request.stored_len,
                 fragment_offset: offset,
                 fragment_len: read as u32,
-                compressed: descriptor.descriptor.compressed,
+                compressed: header.descriptor.descriptor.compressed,
                 stored_checksum: request.expected_checksum,
             };
             let frame = encode_raw_chunk_frame(&frame_header, &buffer[..read])?;
