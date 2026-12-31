@@ -554,7 +554,7 @@ impl ChatView {
             })
     }
 
-    fn render_sidebar_toggle(&self, cx: &mut Context<Self>) -> Div {
+    fn render_sidebar_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
         let bar = || {
             div()
                 .w(px(15.))
@@ -590,6 +590,7 @@ impl ChatView {
                     .child(bar())
                     .child(bar()),
             )
+            .into_any_element()
     }
 
     fn render_mock_status(&self) -> Div {
