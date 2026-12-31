@@ -221,7 +221,8 @@ fn core_statement_payload_layouts_accept_valid_and_reject_malformed() {
     duplicate_channel.extend_from_slice(&1u16.to_le_bytes());
     duplicate_channel.push(1);
     duplicate_channel.push(b'd');
-    duplicate_channel[duplicate_channel.len() - 6] = b'7';
+    let dup_len = duplicate_channel.len();
+    duplicate_channel[dup_len - 6] = b'7';
     assert!(validate_statement_payload(TYPE_ROOM_META, &duplicate_channel).is_err());
 
     let mut rules = vec![8, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -580,3 +581,8 @@ fn registry_aware_pipeline_validates_core_and_dynamic_payloads() {
         Err(ValidationError::Registry(_))
     ));
 }
+
+const TEST_IDENTITY: [u8; 32] = [
+    0xea, 0x4a, 0x6c, 0x63, 0xe2, 0x9c, 0x52, 0x0a, 0xbe, 0xf5, 0x50, 0x7b, 0x13, 0x2e, 0xc5, 0xf9,
+    0x95, 0x47, 0x76, 0xae, 0xbe, 0xbe, 0x7b, 0x92, 0x42, 0x1e, 0xea, 0x69, 0x14, 0x46, 0xd2, 0x2c,
+];
