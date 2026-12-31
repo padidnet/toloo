@@ -1176,13 +1176,13 @@ fn run_tcp_loop(shared: Arc<Shared>, listener: TcpListener, workers: usize) {
         }
         active_connections.fetch_add(1, Ordering::Relaxed);
         let shared = shared.clone();
-        let active_connections = active_connections.clone();
+        let thread_connections = Arc::clone(&active_connections);
         let spawned = thread::Builder::new()
             .name("toloo-tcp-conn".to_owned())
             .stack_size(256 * 1024)
             .spawn(move || {
                 handle_tcp_connection(shared, stream);
-                active_connections.fetch_sub(1, Ordering::Relaxed);
+                thread_connections.fetch_sub(1, Ordering::Relaxed);
             });
         if let Err(error) = spawned {
             eprintln!("toloo-server: cannot spawn TCP connection worker: {error}");
