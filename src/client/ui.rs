@@ -7,7 +7,7 @@
 //! clicks, so keystrokes do not re-render the room or message lists.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{Sender, TryRecvError};
 use std::time::Duration;
 
@@ -17,18 +17,21 @@ use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::progress::ProgressCircle;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Entity, FollowMode, FontWeight, Hsla,
-    ListAlignment, ListState, Modifiers, Render, SharedString, Subscription, TestSupportExt as _,
-    TextAlign, TextStyleRefinement, WeakEntity, Window, div, list, px, relative, uniform_list,
+    Animation, AnimationExt, AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Entity,
+    FollowMode, FontWeight, Hsla, ListAlignment, ListState, Modifiers, Render, SharedString,
+    Subscription, TestSupportExt as _, TextAlign, TextStyleRefinement, WeakEntity, Window, div,
+    ease_out_quint, list, px, relative, uniform_list,
 };
 
 use crate::api::sparks::{EARNED_HOLD_MS, SparksError, SparksWalletDelta, SparksWalletSnapshot};
 use crate::bootstrap::{
-    BOOTSTRAP_CHANNELS, BOOTSTRAP_RELAY_HOST, BOOTSTRAP_RELAY_PORT, category_count,
+    BOOTSTRAP_CHANNELS, BOOTSTRAP_RELAY_HOST, BOOTSTRAP_RELAY_PORT, BOOTSTRAP_ROOMS,
+    private_stream_id, room_for_thread, thread_range_for_room,
 };
 use crate::client::badges::{AFFILIATE_MINI_BADGE_SVG, badge_color, badge_svg};
 use crate::client::bidi::{first_strong_direction, is_single_emoji};
-use crate::client::bootstrap_wire::WireMessage;
+use crate::client::bootstrap_state::BootstrapPrefs;
+use crate::client::bootstrap_wire::{WireMessage, WireProfile};
 use crate::client::bootstrap_worker::{BootstrapCommand, BootstrapEvent, spawn_bootstrap_worker};
 use crate::client::data::{Message, MessageMedia, initial_of};
 use crate::client::media::ThumbhashCache;
@@ -57,6 +60,12 @@ pub struct ClientOptions {
     pub bootstrap: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileTarget {
+    Room { room_index: usize },
+    User { public_key: [u8; 32] },
+}
+
 pub struct ChatView {
     store: ChatStore,
     input: Entity<InputState>,
@@ -72,6 +81,15 @@ pub struct ChatView {
     show_mock_status: bool,
     bootstrap_mode: bool,
     bootstrap_commands: Option<Sender<BootstrapCommand>>,
+    bootstrap_active_room: usize,
+    bootstrap_active_stream: [u8; 32],
+    bootstrap_prefs: BootstrapPrefs,
+    bootstrap_streams: BTreeMap<[u8; 32], usize>,
+    bootstrap_private_peers: BTreeMap<[u8; 32], usize>,
+    bootstrap_profiles: BTreeMap<[u8; 32], WireProfile>,
+    bootstrap_activity_ms: BTreeMap<usize, u64>,
+    fresh_message_ids: BTreeSet<u64>,
+    profile_panel: Option<ProfileTarget>,
     relay_status: SharedString,
     relay_detail: SharedString,
     identity_label: SharedString,
@@ -102,15 +120,31 @@ impl ChatView {
         options: ClientOptions,
     ) -> Self {
         let bootstrap_mode = options.bootstrap && !options.mock;
+        let mut bootstrap_prefs = BootstrapPrefs::default();
+        let mut bootstrap_active_room = 0usize;
+        let mut bootstrap_active_stream = [0u8; 32];
+        let mut bootstrap_streams = BTreeMap::new();
         let store = if bootstrap_mode {
-            ChatStore::bootstrap_catalog()
+            let mut store = ChatStore::bootstrap_catalog();
+            bootstrap_prefs = BootstrapPrefs::load();
+            let initial_room = 0usize;
+            let initial_thread = bootstrap_prefs
+                .last_thread(initial_room)
+                .unwrap_or_else(|| BOOTSTRAP_ROOMS[initial_room].first_thread);
+            store.select_room(initial_thread);
+            for (index, channel) in BOOTSTRAP_CHANNELS.iter().enumerate() {
+                bootstrap_streams.insert(channel.room_id, index);
+            }
+            bootstrap_active_room = initial_room;
+            bootstrap_active_stream = BOOTSTRAP_CHANNELS[initial_thread].room_id;
+            store
         } else if options.mock {
             ChatStore::seeded()
         } else {
             ChatStore::empty()
         };
         let (bootstrap_commands, bootstrap_events) = if bootstrap_mode {
-            let (commands, events) = spawn_bootstrap_worker();
+            let (commands, events) = spawn_bootstrap_worker(bootstrap_active_stream);
             (Some(commands), Some(events))
         } else {
             (None, None)
@@ -163,12 +197,7 @@ impl ChatView {
 
         input.update(cx, |input, cx| input.focus(window, cx));
         let sidebar_summary = if bootstrap_mode {
-            SharedString::from(format!(
-                "{} channels · {} categories · {} subcategories",
-                store.room_count(),
-                category_count(),
-                crate::bootstrap::subcategory_count()
-            ))
+            SharedString::from("Rooms + Privates")
         } else {
             SharedString::from(format!(
                 "{} rooms · {} languages",
@@ -206,6 +235,15 @@ impl ChatView {
             show_mock_status: options.mock,
             bootstrap_mode,
             bootstrap_commands,
+            bootstrap_active_room,
+            bootstrap_active_stream,
+            bootstrap_prefs,
+            bootstrap_streams,
+            bootstrap_private_peers: BTreeMap::new(),
+            bootstrap_profiles: BTreeMap::new(),
+            bootstrap_activity_ms: BTreeMap::new(),
+            fresh_message_ids: BTreeSet::new(),
+            profile_panel: None,
             relay_status: SharedString::from(if bootstrap_mode { "Connecting" } else { "" }),
             relay_detail: SharedString::from(if bootstrap_mode {
                 format!(
@@ -271,37 +309,45 @@ impl ChatView {
             BootstrapEvent::Identity {
                 accepted,
                 eid,
-                handle,
-                public_key_hex,
+                profile,
             } => {
-                if let Ok(bytes) = crate::api::decode_hex(&public_key_hex, "public_key")
-                    && let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice())
-                {
-                    self.local_public_key = Some(key);
-                }
+                self.local_public_key = Some(profile.public_key);
+                self.bootstrap_profiles
+                    .insert(profile.public_key, profile.clone());
                 let short = crate::api::encode_hex(&eid);
                 let short = &short[..12];
                 self.identity_label = SharedString::from(if accepted {
-                    format!("{handle} · registered {short}…")
+                    format!("{} · registered {short}…", profile.handle)
                 } else {
-                    format!("{handle} · registration unconfirmed ({short}…)")
+                    format!("{} · registration unconfirmed ({short}…)", profile.handle)
                 });
+                let profiles = self
+                    .bootstrap_profiles
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                for profile in profiles {
+                    self.add_or_update_private_chat(&profile);
+                }
+            }
+            BootstrapEvent::Profile { profile } => {
+                self.bootstrap_profiles
+                    .insert(profile.public_key, profile.clone());
+                self.add_or_update_private_chat(&profile);
             }
             BootstrapEvent::History {
-                index,
-                room_id: _,
+                stream_id,
                 messages,
             } => {
-                self.apply_wire_messages(index, messages);
+                self.apply_wire_history(stream_id, messages, cx);
             }
             BootstrapEvent::Sent {
-                index,
-                room_id: _,
+                stream_id,
                 eid,
                 accepted,
                 messages,
             } => {
-                self.apply_wire_messages(index, messages);
+                self.apply_wire_history(stream_id, messages, cx);
                 let short = crate::api::encode_hex(&eid);
                 let short = &short[..12];
                 self.relay_status =
@@ -320,48 +366,274 @@ impl ChatView {
         cx.notify();
     }
 
-    fn apply_wire_messages(&mut self, index: usize, messages: Vec<WireMessage>) {
-        let local_pk = self.local_public_key;
-        let ui_messages: Vec<Message> = messages
-            .into_iter()
-            .map(|message| {
-                let own = local_pk == Some(message.sender_pk);
-                let author = if own {
-                    "You".to_owned()
-                } else {
-                    let raw = crate::api::encode_hex(&message.sender_pk);
-                    format!("peer-{}", &raw[..6])
-                };
-                let sender_initial = initial_of(&author);
-                let id = u64::from_le_bytes(message.eid[..8].try_into().unwrap());
-                let direction = first_strong_direction(&message.text);
-                let single_emoji = is_single_emoji(&message.text);
-                Message {
-                    id,
-                    author: SharedString::from(author),
-                    sender_initial,
-                    text: SharedString::from(message.text),
-                    time: SharedString::from(format_wire_time(message.timestamp_ms)),
-                    own,
-                    direction,
-                    single_emoji,
-                    sender_kind: IdentityKind::Standard,
-                    affiliate: false,
-                    media: None,
-                }
-            })
-            .collect();
-        if self.store.set_wire_messages(index, ui_messages) {
+    fn add_or_update_private_chat(&mut self, profile: &WireProfile) {
+        let Some(local_pk) = self.local_public_key else {
+            return;
+        };
+        if profile.public_key == local_pk {
+            return;
+        }
+        let title = profile.label();
+        let meta = format!("@{} · {}", profile.handle, profile.kind.name());
+        let avatar = initial_of(&title);
+        if let Some(&index) = self.bootstrap_private_peers.get(&profile.public_key) {
+            self.store.update_room_header(
+                index,
+                SharedString::from(title),
+                SharedString::from(meta),
+                avatar,
+            );
+            return;
+        }
+        let tone = self.store.room_count() % 6;
+        let index = self
+            .store
+            .add_private_room(profile.public_key, title, meta, avatar, tone);
+        self.bootstrap_private_peers
+            .insert(profile.public_key, index);
+        let stream = private_stream_id(&local_pk, &profile.public_key);
+        self.bootstrap_streams.insert(stream, index);
+        if let Some(commands) = &self.bootstrap_commands {
+            let _ = commands.send(BootstrapCommand::Subscribe { stream_id: stream });
+        }
+    }
+
+    fn open_room_profile(&mut self, room_index: usize, cx: &mut Context<Self>) {
+        if room_index >= BOOTSTRAP_ROOMS.len() {
+            return;
+        }
+        self.profile_panel = Some(ProfileTarget::Room { room_index });
+        cx.notify();
+    }
+
+    fn open_user_profile(&mut self, public_key: [u8; 32], cx: &mut Context<Self>) {
+        self.profile_panel = Some(ProfileTarget::User { public_key });
+        if !self.bootstrap_profiles.contains_key(&public_key)
+            && let Some(commands) = &self.bootstrap_commands
+        {
+            let _ = commands.send(BootstrapCommand::FetchProfile { public_key });
+        }
+        cx.notify();
+    }
+
+    fn apply_wire_history(
+        &mut self,
+        stream_id: [u8; 32],
+        wire_messages: Vec<WireMessage>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.bootstrap_streams.get(&stream_id).copied() else {
+            return;
+        };
+        let active = self.store.active_index() == index;
+        let ui_messages = wire_messages
+            .iter()
+            .map(|message| self.wire_to_ui_message(message))
+            .collect::<Vec<_>>();
+        let update = self.store.apply_wire_messages(index, ui_messages, active);
+        if !update.changed {
+            return;
+        }
+        if let Some(last) = wire_messages.last() {
+            let entry = self.bootstrap_activity_ms.entry(index).or_insert(0);
+            *entry = (*entry).max(last.timestamp_ms);
+        }
+        if active {
             self.selected_messages.clear();
             self.selection_anchor = None;
-            if index == self.store.active_index() {
-                let count = self.store.active_room().messages.len();
-                self.message_list
-                    .reset_with_uniform_height(count, px(MESSAGE_HEIGHT_HINT));
-                self.message_list.set_follow_mode(FollowMode::Tail);
-                self.message_list.scroll_to_end();
+            let count = self.store.active_room().messages.len();
+            self.message_list
+                .reset_with_uniform_height(count, px(MESSAGE_HEIGHT_HINT));
+            self.message_list.set_follow_mode(FollowMode::Tail);
+            self.message_list.scroll_to_end();
+            if update.old_len > 0 && !update.new_ids.is_empty() {
+                for id in &update.new_ids {
+                    self.fresh_message_ids.insert(*id);
+                }
+                let ids = update.new_ids;
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(540))
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        let mut removed = false;
+                        for id in ids {
+                            removed |= view.fresh_message_ids.remove(&id);
+                        }
+                        if removed {
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
             }
         }
+    }
+
+    fn wire_to_ui_message(&self, message: &WireMessage) -> Message {
+        let own = self.local_public_key == Some(message.sender_pk);
+        let profile = self.bootstrap_profiles.get(&message.sender_pk);
+        let author = if own {
+            "You".to_owned()
+        } else if let Some(profile) = profile {
+            profile.label()
+        } else {
+            let raw = crate::api::encode_hex(&message.sender_pk);
+            format!("peer-{}", &raw[..6])
+        };
+        let sender_initial = initial_of(&author);
+        let id = u64::from_le_bytes(message.eid[..8].try_into().unwrap());
+        let direction = first_strong_direction(&message.text);
+        let single_emoji = is_single_emoji(&message.text);
+        Message {
+            id,
+            author: SharedString::from(author),
+            sender_initial,
+            text: SharedString::from(message.text.clone()),
+            time: SharedString::from(format_wire_time(message.timestamp_ms)),
+            own,
+            direction,
+            single_emoji,
+            sender_kind: profile
+                .map(|profile| profile.kind)
+                .unwrap_or(IdentityKind::Standard),
+            affiliate: profile.is_some_and(|profile| profile.has_org),
+            media: None,
+            sender_pk: Some(message.sender_pk),
+        }
+    }
+
+    fn bootstrap_private_peer_for_index(&self, index: usize) -> Option<[u8; 32]> {
+        self.bootstrap_private_peers
+            .iter()
+            .find_map(|(peer_pk, room_index)| (*room_index == index).then_some(*peer_pk))
+    }
+
+    fn active_bootstrap_label(&self) -> String {
+        let index = self.store.active_index();
+        if let Some(peer_pk) = self.bootstrap_private_peer_for_index(index) {
+            return self
+                .bootstrap_profiles
+                .get(&peer_pk)
+                .map(|profile| format!("private chat with {}", profile.label()))
+                .unwrap_or_else(|| "private chat".to_owned());
+        }
+        if let Some(room_index) = room_for_thread(index)
+            && let Some(channel) = BOOTSTRAP_CHANNELS.get(index)
+        {
+            return format!("{} / {}", BOOTSTRAP_ROOMS[room_index].name, channel.name);
+        }
+        "DE relay".to_owned()
+    }
+
+    fn select_bootstrap_room(
+        &mut self,
+        room_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(room) = BOOTSTRAP_ROOMS.get(room_index) else {
+            return;
+        };
+        self.bootstrap_active_room = room_index;
+        let thread_index = self
+            .bootstrap_prefs
+            .last_thread(room_index)
+            .unwrap_or(room.first_thread);
+        self.select_bootstrap_thread(thread_index, false, window, cx);
+    }
+
+    fn select_bootstrap_thread(
+        &mut self,
+        thread_index: usize,
+        close_mobile: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(room_index) = room_for_thread(thread_index) else {
+            return;
+        };
+        let Some(channel) = BOOTSTRAP_CHANNELS.get(thread_index) else {
+            return;
+        };
+        self.bootstrap_active_room = room_index;
+        self.bootstrap_prefs
+            .set_last_thread(room_index, thread_index);
+        let stream_id = channel.room_id;
+        self.select_store_stream(thread_index, stream_id, close_mobile, window, cx);
+        self.relay_detail = SharedString::from(format!(
+            "Live thread {} / {} / {} · id {}",
+            BOOTSTRAP_ROOMS[room_index].name,
+            channel.subcategory_name,
+            channel.name,
+            &channel.identity_hex()[..8]
+        ));
+    }
+
+    fn select_bootstrap_private(
+        &mut self,
+        peer_pk: [u8; 32],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(&index) = self.bootstrap_private_peers.get(&peer_pk) else {
+            return;
+        };
+        let Some(local_pk) = self.local_public_key else {
+            return;
+        };
+        let stream_id = private_stream_id(&local_pk, &peer_pk);
+        self.select_store_stream(index, stream_id, true, window, cx);
+        self.relay_detail = SharedString::from(format!("Live {}", self.active_bootstrap_label()));
+    }
+
+    fn select_store_stream(
+        &mut self,
+        index: usize,
+        stream_id: [u8; 32],
+        close_mobile: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.select_room(index);
+        self.bootstrap_active_stream = stream_id;
+        if close_mobile {
+            self.mobile_sidebar_open = false;
+        }
+        self.selected_messages.clear();
+        self.selection_anchor = None;
+        let count = self
+            .store
+            .active_room_opt()
+            .map_or(0, |room| room.messages.len());
+        self.message_list
+            .reset_with_uniform_height(count, px(MESSAGE_HEIGHT_HINT));
+        self.message_list.set_follow_mode(FollowMode::Tail);
+        self.message_list.scroll_to_end();
+        if let Some(commands) = &self.bootstrap_commands {
+            let _ = commands.send(BootstrapCommand::SetActive { stream_id });
+        }
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    fn open_private_chat_with_profile(
+        &mut self,
+        profile: &WireProfile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_or_update_private_chat(profile);
+        let Some(&index) = self.bootstrap_private_peers.get(&profile.public_key) else {
+            return;
+        };
+        let Some(local_pk) = self.local_public_key else {
+            return;
+        };
+        let stream_id = private_stream_id(&local_pk, &profile.public_key);
+        self.profile_panel = None;
+        self.select_store_stream(index, stream_id, true, window, cx);
+        self.relay_detail = SharedString::from(format!("Live {}", self.active_bootstrap_label()));
     }
 
     /// The current in-memory state. Exposed for tests and future protocol
@@ -530,20 +802,6 @@ impl ChatView {
             .reset_with_uniform_height(count, px(MESSAGE_HEIGHT_HINT));
         self.message_list.set_follow_mode(FollowMode::Tail);
         self.message_list.scroll_to_end();
-        if self.bootstrap_mode
-            && let Some(channel) = BOOTSTRAP_CHANNELS.get(index)
-        {
-            if let Some(commands) = &self.bootstrap_commands {
-                let _ = commands.send(BootstrapCommand::FetchRoom {
-                    index,
-                    room_id: channel.room_id,
-                });
-            }
-            self.relay_detail = SharedString::from(format!(
-                "Fetching {} / {} / {} from DE relay…",
-                channel.category_name, channel.subcategory_name, channel.name
-            ));
-        }
         self.input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
@@ -654,27 +912,19 @@ impl ChatView {
             let Some(text) = crate::client::bootstrap_wire::normalize_text(raw) else {
                 return;
             };
-            let index = self.store.active_index();
-            let Some(channel) = BOOTSTRAP_CHANNELS.get(index) else {
-                return;
-            };
+            let stream_id = self.bootstrap_active_stream;
+            let label = self.active_bootstrap_label();
             if let Some(commands) = &self.bootstrap_commands {
                 if commands
-                    .send(BootstrapCommand::SendMessage {
-                        index,
-                        room_id: channel.room_id,
-                        text,
-                    })
+                    .send(BootstrapCommand::SendMessage { stream_id, text })
                     .is_err()
                 {
                     self.relay_status = SharedString::from("Error");
                     self.relay_detail = SharedString::from("Bootstrap network worker stopped");
                 } else {
                     self.relay_status = SharedString::from("Sending");
-                    self.relay_detail = SharedString::from(format!(
-                        "Signing and sending to {} / {} / {}…",
-                        channel.category_name, channel.subcategory_name, channel.name
-                    ));
+                    self.relay_detail =
+                        SharedString::from(format!("Signing and sending to {label}…"));
                 }
             }
             self.input.update(cx, |input, cx| {
@@ -703,6 +953,9 @@ impl ChatView {
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
+        if self.bootstrap_mode {
+            return self.render_bootstrap_sidebar(cx);
+        }
         let weak = cx.entity().downgrade();
         let compact = self.compact_layout;
         let room_list = uniform_list(
@@ -806,6 +1059,550 @@ impl ChatView {
             .when(self.show_mock_status, |sidebar| {
                 sidebar.child(self.render_mock_status())
             })
+    }
+
+    fn bootstrap_room_summary(&self, room_index: usize) -> (String, String, usize, String) {
+        let room = &BOOTSTRAP_ROOMS[room_index];
+        let Some(range) = thread_range_for_room(room_index) else {
+            return (
+                room.description.to_owned(),
+                "--".to_owned(),
+                0,
+                "--".to_owned(),
+            );
+        };
+        let selected_thread = self
+            .bootstrap_prefs
+            .last_thread(room_index)
+            .unwrap_or(room.first_thread);
+        let mut unread = 0usize;
+        let mut latest: Option<(u64, usize)> = None;
+        for thread_index in range {
+            let Some(thread) = self.store.rooms().get(thread_index) else {
+                continue;
+            };
+            unread = unread.saturating_add(thread.unread);
+            let activity = self
+                .bootstrap_activity_ms
+                .get(&thread_index)
+                .copied()
+                .unwrap_or(0);
+            if latest.is_none_or(|(best_ms, _)| activity > best_ms) {
+                latest = Some((activity, thread_index));
+            }
+        }
+        let latest_thread = latest
+            .filter(|(activity, _)| *activity > 0)
+            .map(|(_, index)| index)
+            .unwrap_or(selected_thread);
+        let (preview, time) = self
+            .store
+            .rooms()
+            .get(latest_thread)
+            .filter(|thread| !thread.messages.is_empty())
+            .map(|thread| (thread.preview.to_string(), thread.time.to_string()))
+            .unwrap_or_else(|| (room.description.to_owned(), "--".to_owned()));
+        let meta = format!(
+            "{} threads · default #{}",
+            room.thread_count, BOOTSTRAP_CHANNELS[selected_thread].name
+        );
+        (preview, time, unread, meta)
+    }
+
+    fn render_bootstrap_sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let compact = self.compact_layout;
+        let summary = SharedString::from(format!(
+            "Rooms + Privates · {} rooms · {} threads",
+            BOOTSTRAP_ROOMS.len(),
+            BOOTSTRAP_CHANNELS.len()
+        ));
+        let close_button = div()
+            .id("sidebar-close")
+            .test_support()
+            .h(px(32.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(9.))
+            .bg(theme::pill_bg())
+            .text_color(theme::text_soft())
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .cursor_pointer()
+            .on_click(
+                cx.listener(|this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                    this.mobile_sidebar_open = false;
+                    cx.notify();
+                }),
+            )
+            .child("Close");
+
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .px(px(8.))
+            .py(px(8.))
+            .child(sidebar_section_label("ROOMS"));
+        for room_index in 0..BOOTSTRAP_ROOMS.len() {
+            list = list.child(self.render_bootstrap_room_row(room_index, cx));
+            if self.bootstrap_active_room == room_index
+                && let Some(range) = thread_range_for_room(room_index)
+            {
+                let mut last_subcategory = "";
+                for thread_index in range {
+                    let channel = &BOOTSTRAP_CHANNELS[thread_index];
+                    if channel.subcategory_id != last_subcategory {
+                        last_subcategory = channel.subcategory_id;
+                        list = list.child(sidebar_group_label(channel.subcategory_name));
+                    }
+                    list = list.child(self.render_bootstrap_thread_row(thread_index, cx));
+                }
+            }
+        }
+        list = list.child(sidebar_section_label("PRIVATES"));
+        if self.bootstrap_private_peers.is_empty() {
+            list = list.child(
+                div()
+                    .id("bootstrap-privates-empty")
+                    .test_support()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("No private chats yet — message someone in a room to start one."),
+            );
+        } else {
+            let peers = self
+                .bootstrap_private_peers
+                .iter()
+                .map(|(peer_pk, index)| (*peer_pk, *index))
+                .collect::<Vec<_>>();
+            for (peer_pk, index) in peers {
+                list = list.child(self.render_bootstrap_private_row(peer_pk, index, cx));
+            }
+        }
+
+        let header = div()
+            .px(px(16.))
+            .pt(px(16.))
+            .pb(px(12.))
+            .border_b_1()
+            .border_color(theme::border())
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .child("Toloo"),
+                    )
+                    .child(
+                        div()
+                            .id("bootstrap-sidebar-summary")
+                            .test_support()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(summary),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .when(compact, |row| row.child(close_button))
+                    .child(badge("DE Test", theme::accent_soft(), theme::accent())),
+            );
+
+        div()
+            .when(compact, |sidebar| sidebar.w_full().min_w(px(0.)))
+            .when(!compact, |sidebar| {
+                sidebar.w(px(SIDEBAR_WIDTH)).min_w(px(SIDEBAR_WIDTH))
+            })
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme::sidebar())
+            .when(!compact, |sidebar| {
+                sidebar.border_r_1().border_color(theme::border())
+            })
+            .child(header)
+            .child(
+                div()
+                    .id("bootstrap-sidebar-scroll")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(list),
+            )
+            .child(self.render_bootstrap_status())
+    }
+
+    fn render_bootstrap_room_row(&self, room_index: usize, cx: &mut Context<Self>) -> Div {
+        let room = &BOOTSTRAP_ROOMS[room_index];
+        let active = self.bootstrap_active_room == room_index;
+        let (preview, time, unread, meta) = self.bootstrap_room_summary(room_index);
+        let title = room.name.to_owned();
+        let avatar = initial_of(&title);
+        let unread_badge = unread_badge(unread);
+        let unread_anim_id =
+            SharedString::from(format!("bootstrap-room-unread-{room_index}-{unread}"));
+        let row_id = ("bootstrap-room-row", room_index);
+        div()
+            .id(row_id)
+            .test_support()
+            .min_h(px(68.))
+            .w_full()
+            .px(px(10.))
+            .py(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .rounded(px(10.))
+            .cursor_pointer()
+            .when(active, |row| row.bg(theme::sidebar_active()))
+            .when(!active, |row| row.bg(theme::sidebar()))
+            .hover(move |style| {
+                style.bg(if active {
+                    theme::sidebar_active()
+                } else {
+                    theme::sidebar_hover()
+                })
+            })
+            .on_click(
+                cx.listener(move |this: &mut ChatView, _: &ClickEvent, window, cx| {
+                    this.select_bootstrap_room(room_index, window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .w(px(38.))
+                    .h(px(38.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(19.))
+                    .bg(theme::avatar(room_index))
+                    .text_color(theme::avatar_text())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(avatar),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if active {
+                                        theme::text_primary()
+                                    } else {
+                                        theme::text_soft()
+                                    })
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(theme::text_dim())
+                                    .child(time),
+                            )
+                            .child(
+                                div()
+                                    .id(("bootstrap-room-info", room_index))
+                                    .test_support()
+                                    .w(px(18.))
+                                    .h(px(18.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(9.))
+                                    .bg(theme::pill_bg())
+                                    .text_color(theme::text_muted())
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme::sidebar_hover()))
+                                    .on_click(cx.listener(
+                                        move |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_room_profile(room_index, cx);
+                                        },
+                                    ))
+                                    .child("i"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(preview),
+                            )
+                            .when(unread > 0, |row| {
+                                row.child(
+                                    unread_badge.with_animation(
+                                        unread_anim_id,
+                                        Animation::new(Duration::from_millis(320))
+                                            .with_easing(ease_out_quint()),
+                                        |el, delta| el.opacity(delta).top(px((1.0 - delta) * 4.0)),
+                                    ),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme::text_dim())
+                            .child(meta),
+                    ),
+            )
+    }
+
+    fn render_bootstrap_thread_row(&self, thread_index: usize, cx: &mut Context<Self>) -> Div {
+        let channel = &BOOTSTRAP_CHANNELS[thread_index];
+        let Some(thread) = self.store.rooms().get(thread_index) else {
+            return div();
+        };
+        let active = self.store.active_index() == thread_index;
+        let title = channel.name.to_owned();
+        let preview = if thread.messages.is_empty() {
+            channel.description.to_owned()
+        } else {
+            thread.preview.to_string()
+        };
+        let unread = thread.unread;
+        let unread_badge = unread_badge(unread);
+        div()
+            .id(("bootstrap-thread-row", thread_index))
+            .test_support()
+            .ml(px(16.))
+            .w(relative(1.0))
+            .px(px(10.))
+            .py(px(7.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .when(active, |row| row.bg(theme::sidebar_active()))
+            .when(!active, |row| row.bg(theme::sidebar()))
+            .hover(move |style| {
+                style.bg(if active {
+                    theme::sidebar_active()
+                } else {
+                    theme::sidebar_hover()
+                })
+            })
+            .on_click(
+                cx.listener(move |this: &mut ChatView, _: &ClickEvent, window, cx| {
+                    this.select_bootstrap_thread(thread_index, true, window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if active {
+                                theme::accent()
+                            } else {
+                                theme::text_soft()
+                            })
+                            .child(format!("# {}", title)),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(preview),
+                    ),
+            )
+            .when(unread > 0, |row| row.child(unread_badge))
+    }
+
+    fn render_bootstrap_private_row(
+        &self,
+        peer_pk: [u8; 32],
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let Some(room) = self.store.rooms().get(index) else {
+            return div();
+        };
+        let active = self.store.active_index() == index;
+        let title = room.title.to_string();
+        let meta = room.row_meta.to_string();
+        let preview = room.preview.to_string();
+        let time = room.time.to_string();
+        let unread = room.unread;
+        let avatar = room.avatar.clone();
+        let tone = room.avatar_tone;
+        let unread_badge = unread_badge(unread);
+        div()
+            .id(("bootstrap-private-row", index))
+            .test_support()
+            .min_h(px(62.))
+            .w_full()
+            .px(px(10.))
+            .py(px(7.))
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .rounded(px(10.))
+            .cursor_pointer()
+            .when(active, |row| row.bg(theme::sidebar_active()))
+            .when(!active, |row| row.bg(theme::sidebar()))
+            .hover(move |style| {
+                style.bg(if active {
+                    theme::sidebar_active()
+                } else {
+                    theme::sidebar_hover()
+                })
+            })
+            .on_click(
+                cx.listener(move |this: &mut ChatView, _: &ClickEvent, window, cx| {
+                    this.select_bootstrap_private(peer_pk, window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .w(px(34.))
+                    .h(px(34.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(17.))
+                    .bg(theme::avatar(tone))
+                    .text_color(theme::avatar_text())
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(avatar),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if active {
+                                        theme::text_primary()
+                                    } else {
+                                        theme::text_soft()
+                                    })
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(theme::text_dim())
+                                    .child(time),
+                            )
+                            .child(
+                                div()
+                                    .id(("bootstrap-private-info", index))
+                                    .test_support()
+                                    .w(px(18.))
+                                    .h(px(18.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(9.))
+                                    .bg(theme::pill_bg())
+                                    .text_color(theme::text_muted())
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme::sidebar_hover()))
+                                    .on_click(cx.listener(
+                                        move |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_user_profile(peer_pk, cx);
+                                        },
+                                    ))
+                                    .child("i"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(preview),
+                            )
+                            .when(unread > 0, |row| row.child(unread_badge)),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme::text_dim())
+                            .child(meta),
+                    ),
+            )
     }
 
     fn render_bootstrap_status(&self) -> Div {
@@ -1022,9 +1819,218 @@ impl ChatView {
         panel
     }
 
+    fn render_bootstrap_header(&self, cx: &mut Context<Self>) -> Div {
+        let compact = self.compact_layout;
+        let header_height = if compact { px(64.) } else { px(76.) };
+        let header_px = if compact { px(12.) } else { px(24.) };
+        let Some(room) = self.store.active_room_opt() else {
+            return div()
+                .h(header_height)
+                .w_full()
+                .flex_shrink_0()
+                .px(header_px)
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .bg(theme::header())
+                .border_b_1()
+                .border_color(theme::border())
+                .when(compact, |header| {
+                    header.child(self.render_sidebar_toggle(cx))
+                })
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child("No rooms yet"),
+                );
+        };
+        let active_index = self.store.active_index();
+        let private_peer = self.bootstrap_private_peer_for_index(active_index);
+        let (title, meta, avatar, avatar_tone, thread_badge, profile_target) =
+            if let Some(peer_pk) = private_peer {
+                let profile = self.bootstrap_profiles.get(&peer_pk);
+                let title = profile
+                    .map(|profile| profile.label())
+                    .unwrap_or_else(|| room.title.to_string());
+                let meta = profile
+                    .map(|profile| {
+                        format!(
+                            "@{} · {} · private chat",
+                            profile.handle,
+                            profile.kind.name()
+                        )
+                    })
+                    .unwrap_or_else(|| room.header_meta.to_string());
+                let avatar = initial_of(&title);
+                (
+                    title,
+                    meta,
+                    avatar,
+                    room.avatar_tone,
+                    "DM".to_owned(),
+                    ProfileTarget::User {
+                        public_key: peer_pk,
+                    },
+                )
+            } else {
+                let thread_index = active_index.min(BOOTSTRAP_CHANNELS.len() - 1);
+                let room_index =
+                    room_for_thread(thread_index).unwrap_or(self.bootstrap_active_room);
+                let room_info = &BOOTSTRAP_ROOMS[room_index];
+                let channel = &BOOTSTRAP_CHANNELS[thread_index];
+                let title = room_info.name.to_owned();
+                let meta = format!(
+                    "{} / {} · id {}",
+                    channel.subcategory_name,
+                    channel.name,
+                    &channel.identity_hex()[..8]
+                );
+                let avatar = initial_of(&title);
+                (
+                    title,
+                    meta,
+                    avatar,
+                    room_index,
+                    format!("# {}", channel.name),
+                    ProfileTarget::Room { room_index },
+                )
+            };
+        let direction_label = room.direction.label();
+        let direction_bg = if room.direction.is_rtl() {
+            theme::warm_soft()
+        } else {
+            theme::accent_soft()
+        };
+        let direction_fg = if room.direction.is_rtl() {
+            theme::warm()
+        } else {
+            theme::accent()
+        };
+        let profile_target_left = profile_target;
+        let profile_target_button = profile_target;
+        div()
+            .h(header_height)
+            .w_full()
+            .flex_shrink_0()
+            .px(header_px)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .bg(theme::header())
+            .border_b_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .id("bootstrap-chat-profile")
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap(if compact { px(9.) } else { px(12.) })
+                    .min_w_0()
+                    .cursor_pointer()
+                    .when(compact, |left| left.child(self.render_sidebar_toggle(cx)))
+                    .on_click(cx.listener(
+                        move |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                            match profile_target_left {
+                                ProfileTarget::Room { room_index } => {
+                                    this.open_room_profile(room_index, cx);
+                                }
+                                ProfileTarget::User { public_key } => {
+                                    this.open_user_profile(public_key, cx);
+                                }
+                            }
+                        },
+                    ))
+                    .child(
+                        div()
+                            .w(if compact { px(36.) } else { px(42.) })
+                            .h(if compact { px(36.) } else { px(42.) })
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(if compact { px(18.) } else { px(21.) })
+                            .bg(theme::avatar(avatar_tone))
+                            .text_color(theme::avatar_text())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(avatar),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .truncate()
+                                    .child(meta),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .flex_shrink_0()
+                    .when(!compact, |chips| {
+                        chips.child(badge(
+                            thread_badge,
+                            theme::chip_bg(),
+                            theme::text_secondary(),
+                        ))
+                    })
+                    .child(badge(direction_label, direction_bg, direction_fg))
+                    .child(
+                        div()
+                            .id("bootstrap-profile-button")
+                            .test_support()
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(8.))
+                            .bg(theme::pill_bg())
+                            .text_color(theme::text_soft())
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::sidebar_hover()))
+                            .on_click(cx.listener(
+                                move |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                                    match profile_target_button {
+                                        ProfileTarget::Room { room_index } => {
+                                            this.open_room_profile(room_index, cx);
+                                        }
+                                        ProfileTarget::User { public_key } => {
+                                            this.open_user_profile(public_key, cx);
+                                        }
+                                    }
+                                },
+                            ))
+                            .child("Profile"),
+                    ),
+            )
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> Div {
         if !self.selected_messages.is_empty() {
             return self.render_selection_header(cx);
+        }
+        if self.bootstrap_mode {
+            return self.render_bootstrap_header(cx);
         }
 
         let compact = self.compact_layout;
@@ -1381,6 +2387,349 @@ impl ChatView {
             .into_any_element()
     }
 
+    fn render_profile_panel(&self, cx: &mut Context<Self>) -> Div {
+        let compact = self.compact_layout;
+        let Some(target) = self.profile_panel else {
+            return div();
+        };
+        let heading = match target {
+            ProfileTarget::Room { .. } => "Room profile",
+            ProfileTarget::User { .. } => "User profile",
+        };
+        let body = match target {
+            ProfileTarget::Room { room_index } => self
+                .render_room_profile_body(room_index, cx)
+                .into_any_element(),
+            ProfileTarget::User { public_key } => self
+                .render_user_profile_body(public_key, cx)
+                .into_any_element(),
+        };
+        div()
+            .id("profile-panel")
+            .test_support()
+            .when(compact, |panel| panel.w_full().min_w(px(0.)))
+            .when(!compact, |panel| panel.w(px(324.)).min_w(px(324.)))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme::sidebar())
+            .when(!compact, |panel| {
+                panel.border_l_1().border_color(theme::border())
+            })
+            .child(
+                div()
+                    .px(px(16.))
+                    .py(px(14.))
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .child(heading),
+                    )
+                    .child(
+                        div()
+                            .id("profile-close")
+                            .test_support()
+                            .h(px(30.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .bg(theme::pill_bg())
+                            .text_color(theme::text_soft())
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::sidebar_hover()))
+                            .on_click(cx.listener(
+                                |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                                    this.profile_panel = None;
+                                    cx.notify();
+                                },
+                            ))
+                            .child("Close"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("profile-panel-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(16.))
+                    .child(body),
+            )
+    }
+
+    fn render_room_profile_body(&self, room_index: usize, cx: &mut Context<Self>) -> Div {
+        let Some(room) = BOOTSTRAP_ROOMS.get(room_index) else {
+            return div().child("Room not found");
+        };
+        let selected_thread = self
+            .bootstrap_prefs
+            .last_thread(room_index)
+            .unwrap_or(room.first_thread);
+        let avatar = initial_of(room.name);
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .w(px(54.))
+                            .h(px(54.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(27.))
+                            .bg(theme::avatar(room_index))
+                            .text_color(theme::avatar_text())
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(avatar),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .child(room.name),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(format!("Room · id {}", room.id)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme::text_soft())
+                    .child(room.description),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(profile_fact("Threads", room.thread_count.to_string()))
+                    .child(profile_fact(
+                        "Default",
+                        format!("# {}", BOOTSTRAP_CHANNELS[selected_thread].name),
+                    )),
+            )
+            .child(sidebar_section_label("THREADS"));
+        if let Some(range) = thread_range_for_room(room_index) {
+            for thread_index in range {
+                let channel = &BOOTSTRAP_CHANNELS[thread_index];
+                let active = self.store.active_index() == thread_index;
+                panel = panel.child(
+                    div()
+                        .id(("profile-thread", thread_index))
+                        .test_support()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .when(active, |row| row.bg(theme::sidebar_active()))
+                        .when(!active, |row| row.bg(theme::pill_bg()))
+                        .hover(|style| style.bg(theme::sidebar_hover()))
+                        .on_click(cx.listener(
+                            move |this: &mut ChatView, _: &ClickEvent, window, cx| {
+                                this.select_bootstrap_thread(thread_index, true, window, cx);
+                                this.profile_panel = None;
+                                cx.notify();
+                            },
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if active {
+                                    theme::accent()
+                                } else {
+                                    theme::text_soft()
+                                })
+                                .child(format!("# {}", channel.name)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_dim())
+                                .child(channel.subcategory_name),
+                        ),
+                );
+            }
+        }
+        panel
+    }
+
+    fn render_user_profile_body(&self, public_key: [u8; 32], cx: &mut Context<Self>) -> Div {
+        let key_hex = crate::api::encode_hex(&public_key);
+        let profile = self.bootstrap_profiles.get(&public_key);
+        let is_self = self.local_public_key == Some(public_key);
+        let title = profile
+            .map(|profile| profile.label())
+            .unwrap_or_else(|| format!("peer-{}", &key_hex[..6]));
+        let handle = profile
+            .map(|profile| format!("@{}", profile.handle))
+            .unwrap_or_else(|| "Identity not resolved yet".to_owned());
+        let kind_label = profile
+            .map(|profile| {
+                let mut label = profile.kind.name().to_owned();
+                if profile.has_issuer {
+                    label.push_str(" · verified");
+                }
+                if profile.has_org {
+                    label.push_str(" · affiliated");
+                }
+                if profile.sequence > 0 {
+                    label.push_str(&format!(" · seq {}", profile.sequence));
+                }
+                label
+            })
+            .unwrap_or_else(|| "Standard".to_owned());
+        let about = profile
+            .map(|profile| profile.about.trim().to_owned())
+            .filter(|about| !about.is_empty());
+        let avatar = initial_of(&title);
+        let mut panel = div().flex().flex_col().gap(px(12.)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .w(px(54.))
+                        .h(px(54.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(27.))
+                        .bg(theme::avatar(public_key[0] as usize))
+                        .text_color(theme::avatar_text())
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(avatar),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::text_primary())
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child(handle),
+                        ),
+                ),
+        );
+        if profile.is_none() {
+            panel = panel.child(
+                div()
+                    .text_xs()
+                    .text_color(theme::warm())
+                    .child("Waiting for this user's signed Identity envelope from the relay…"),
+            );
+        }
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(profile_fact("Kind", kind_label))
+                .when_some(about, |panel, about| {
+                    panel.child(profile_fact("About", about))
+                })
+                .child(profile_fact("Public key", key_hex.clone()))
+                .when(is_self, |panel| {
+                    panel.child(profile_fact("Role", "This is you".to_owned()))
+                }),
+        );
+        let mut actions = div().flex().flex_wrap().gap(px(8.)).mt(px(4.));
+        let key_for_copy = key_hex;
+        actions = actions.child(
+            div()
+                .id("profile-copy-key")
+                .test_support()
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(8.))
+                .bg(theme::pill_bg())
+                .text_color(theme::text_soft())
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::sidebar_hover()))
+                .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(key_for_copy.clone()));
+                })
+                .child("Copy public key"),
+        );
+        if !is_self && profile.is_some() {
+            actions = actions.child(
+                div()
+                    .id("profile-open-private")
+                    .test_support()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(8.))
+                    .bg(theme::accent())
+                    .text_color(theme::accent_ink())
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::accent_hover()))
+                    .on_click(cx.listener(
+                        move |this: &mut ChatView, _: &ClickEvent, window, cx| {
+                            if let Some(profile) = this.bootstrap_profiles.get(&public_key).cloned()
+                            {
+                                this.open_private_chat_with_profile(&profile, window, cx);
+                            }
+                        },
+                    ))
+                    .child("Open private chat"),
+            );
+        }
+        panel = panel.child(actions);
+        panel
+    }
+
     fn render_main(&self, cx: &mut Context<Self>) -> Div {
         div()
             .flex_1()
@@ -1418,16 +2767,83 @@ impl Render for ChatView {
             .child(TextSelectionLayer);
 
         if compact {
-            if self.mobile_sidebar_open {
+            if self.profile_panel.is_some() {
+                root.child(self.render_profile_panel(cx))
+            } else if self.mobile_sidebar_open {
                 root.child(self.render_sidebar(cx))
             } else {
                 root.child(self.render_main(cx))
             }
         } else {
-            root.child(self.render_sidebar(cx))
-                .child(self.render_main(cx))
+            let root = root
+                .child(self.render_sidebar(cx))
+                .child(self.render_main(cx));
+            if self.profile_panel.is_some() {
+                root.child(self.render_profile_panel(cx))
+            } else {
+                root
+            }
         }
     }
+}
+
+fn profile_fact(label: &'static str, value: String) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(px(8.))
+        .bg(theme::pill_bg())
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::text_dim())
+                .child(label),
+        )
+        .child(div().text_xs().text_color(theme::text_soft()).child(value))
+}
+
+fn sidebar_section_label(label: &'static str) -> Div {
+    div()
+        .px(px(8.))
+        .pt(px(8.))
+        .pb(px(4.))
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::text_dim())
+        .child(label)
+}
+
+fn sidebar_group_label(label: &'static str) -> Div {
+    div()
+        .ml(px(18.))
+        .px(px(8.))
+        .pt(px(5.))
+        .pb(px(1.))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::text_dim())
+        .child(label)
+}
+
+fn unread_badge(unread: usize) -> Div {
+    div()
+        .relative()
+        .min_w(px(20.))
+        .h(px(18.))
+        .px(px(6.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(9.))
+        .bg(theme::accent())
+        .text_color(theme::accent_ink())
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(unread.to_string())
 }
 
 fn render_room_row(this: &mut ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> AnyElement {
@@ -1668,12 +3084,30 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
     let is_own = message.own;
     let is_rtl = message.direction.is_rtl();
     let is_single_emoji = message.single_emoji;
-    let author = message.author.clone();
-    let sender_initial = message.sender_initial.clone();
+    let sender_pk = message.sender_pk;
+    let sender_profile = sender_pk.and_then(|pk| this.bootstrap_profiles.get(&pk));
+    let author = if message.own {
+        message.author.clone()
+    } else if let Some(profile) = sender_profile {
+        SharedString::from(profile.label())
+    } else {
+        message.author.clone()
+    };
+    let sender_initial = if !message.own {
+        sender_profile
+            .map(|profile| initial_of(&profile.label()))
+            .unwrap_or_else(|| message.sender_initial.clone())
+    } else {
+        message.sender_initial.clone()
+    };
     let text = message.text.clone();
     let time = message.time.clone();
-    let sender_kind = message.sender_kind;
-    let affiliate = message.affiliate;
+    let sender_kind = sender_profile
+        .map(|profile| profile.kind)
+        .unwrap_or(message.sender_kind);
+    let affiliate = sender_profile
+        .map(|profile| profile.has_org)
+        .unwrap_or(message.affiliate);
     let media = message.media.clone();
     let has_text = !text.is_empty();
     let media_image = if let Some(media) = &media {
@@ -1698,7 +3132,31 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
         theme::text_primary()
     };
 
+    let mut author_el = div()
+        .id(("message-author", ix))
+        .test_support()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if is_own {
+            theme::bubble_own_meta()
+        } else {
+            theme::accent()
+        })
+        .child(author);
+    if let Some(public_key) = sender_pk {
+        let weak_author = weak.clone();
+        author_el = author_el.cursor_pointer().on_click(
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                let _ = weak_author.update(cx, |this, cx| {
+                    this.open_user_profile(public_key, cx);
+                });
+                cx.stop_propagation();
+            },
+        );
+    }
+
     let bubble = div()
+        .relative()
         .max_w(relative(if compact { 0.86 } else { 0.68 }))
         .min_w_0()
         .flex()
@@ -1724,17 +3182,7 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_own {
-                            theme::bubble_own_meta()
-                        } else {
-                            theme::accent()
-                        })
-                        .child(author),
-                )
+                .child(author_el)
                 .when(sender_kind != IdentityKind::Standard, |row| {
                     let badge_data = badge_svg(sender_kind).unwrap_or_default();
                     let badge_tint = badge_color(sender_kind)
@@ -1828,6 +3276,17 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
             }
             bubble.child(panel.child(SharedString::from(label)))
         });
+    let bubble: AnyElement = if this.fresh_message_ids.contains(&id) {
+        bubble
+            .with_animation(
+                ("message-enter", id),
+                Animation::new(Duration::from_millis(420)).with_easing(ease_out_quint()),
+                |el, delta| el.opacity(delta).top(px((1.0 - delta) * 12.0)),
+            )
+            .into_any_element()
+    } else {
+        bubble.into_any_element()
+    };
 
     let weak_checkbox = weak.clone();
     let checkbox_id = id;
@@ -1896,6 +3355,16 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
             let mut menu = menu.item(PopupMenuItem::new("Copy text").on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text_for_copy.to_string()));
             }));
+            if let Some(public_key) = sender_pk {
+                let weak_profile = weak_menu.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("View profile").on_click(move |_, _, cx| {
+                        let _ = weak_profile.update(cx, |this, cx| {
+                            this.open_user_profile(public_key, cx);
+                        });
+                    }),
+                );
+            }
             menu = menu.item(
                 PopupMenuItem::new(if context_selected {
                     "Deselect message"
@@ -1956,23 +3425,35 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
     let row = if is_own {
         row.justify_end().child(checkbox).child(bubble)
     } else {
+        let mut avatar_el = div()
+            .id(("message-avatar", ix))
+            .test_support()
+            .w(if compact { px(24.) } else { px(28.) })
+            .h(if compact { px(24.) } else { px(28.) })
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(if compact { px(12.) } else { px(14.) })
+            .bg(theme::avatar(ix))
+            .text_color(theme::avatar_text())
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(sender_initial);
+        if let Some(public_key) = sender_pk {
+            let weak_avatar = weak.clone();
+            avatar_el = avatar_el.cursor_pointer().on_click(
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    let _ = weak_avatar.update(cx, |this, cx| {
+                        this.open_user_profile(public_key, cx);
+                    });
+                    cx.stop_propagation();
+                },
+            );
+        }
         row.justify_start()
             .child(checkbox)
-            .child(
-                div()
-                    .w(if compact { px(24.) } else { px(28.) })
-                    .h(if compact { px(24.) } else { px(28.) })
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(if compact { px(12.) } else { px(14.) })
-                    .bg(theme::avatar(ix))
-                    .text_color(theme::avatar_text())
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(sender_initial),
-            )
+            .child(avatar_el)
             .child(bubble)
     };
 

@@ -766,6 +766,8 @@ pub struct Message {
     pub affiliate: bool,
     /// Optional unified attachment preview (media/sticker/location/contact).
     pub media: Option<MessageMedia>,
+    /// Sender Ed25519 public key for live bootstrap messages.
+    pub sender_pk: Option<[u8; 32]>,
 }
 
 /// A room with precomputed sidebar summary fields.
@@ -913,6 +915,7 @@ fn generate_room(room_id: usize, pack: &LanguagePack, variant: usize, kind: Room
             sender_kind,
             affiliate,
             media: None,
+            sender_pk: None,
         });
     }
 

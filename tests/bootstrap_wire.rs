@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use toloo::bootstrap::BOOTSTRAP_CHANNELS;
+use toloo::bootstrap::{
+    BOOTSTRAP_CHANNELS, BOOTSTRAP_ROOMS, private_stream_id, room_count, room_for_thread,
+    thread_range_for_room,
+};
 use toloo::client::bootstrap_state::BootstrapState;
 use toloo::client::bootstrap_wire::{
     build_identity_envelope, build_message_envelope, parse_wire_message,
@@ -41,11 +44,75 @@ fn bootstrap_catalog_has_categories_subcategories_and_unique_identities() {
     assert_eq!(BOOTSTRAP_CHANNELS.len(), 24);
     assert_eq!(toloo::bootstrap::category_count(), 4);
     assert_eq!(toloo::bootstrap::subcategory_count(), 8);
+    assert_eq!(room_count(), 4);
     let mut identities = std::collections::BTreeSet::new();
     for channel in BOOTSTRAP_CHANNELS {
         assert!(identities.insert(channel.room_id));
         assert_eq!(channel.room_id.len(), 32);
     }
+    for (room_index, room) in BOOTSTRAP_ROOMS.iter().enumerate() {
+        let range = thread_range_for_room(room_index).expect("room has thread range");
+        assert_eq!(range.len(), room.thread_count);
+        for thread_index in range {
+            assert_eq!(room_for_thread(thread_index), Some(room_index));
+            assert_eq!(BOOTSTRAP_CHANNELS[thread_index].category_id, room.id);
+        }
+    }
+    let a = [0x11; 32];
+    let b = [0x22; 32];
+    assert_eq!(private_stream_id(&a, &b), private_stream_id(&b, &a));
+    assert_ne!(private_stream_id(&a, &b), a);
+}
+
+#[test]
+fn bootstrap_store_tracks_unread_previews_and_private_rooms() {
+    use gpui_kit::SharedString;
+    use toloo::client::bidi::first_strong_direction;
+    use toloo::client::data::{Message, initial_of};
+    use toloo::client::store::ChatStore;
+    use toloo::protocol::identity::IdentityKind;
+
+    let wire_message = |id: u64, own: bool, text: &str| {
+        let author = if own { "You" } else { "Peer" };
+        let text = SharedString::from(text);
+        Message {
+            id,
+            author: SharedString::from(author),
+            sender_initial: initial_of(author),
+            text: text.clone(),
+            time: SharedString::from("12:34"),
+            own,
+            direction: first_strong_direction(&text),
+            single_emoji: false,
+            sender_kind: IdentityKind::Standard,
+            affiliate: false,
+            media: None,
+            sender_pk: (!own).then_some([0x33; 32]),
+        }
+    };
+
+    let mut store = ChatStore::bootstrap_catalog();
+    let first = store.apply_wire_messages(3, vec![wire_message(1, false, "hello there")], false);
+    assert!(first.changed);
+    assert_eq!(first.incoming_new, 1);
+    assert_eq!(store.rooms()[3].unread, 1);
+    assert_eq!(store.rooms()[3].preview, "hello there");
+    assert_eq!(store.rooms()[3].time, "12:34");
+
+    let duplicate = store.apply_wire_messages(3, vec![wire_message(1, false, "hello there")], true);
+    assert!(!duplicate.changed);
+    assert_eq!(store.rooms()[3].unread, 0);
+
+    let index = store.add_private_room(
+        [0x33; 32],
+        SharedString::from("Peer"),
+        SharedString::from("@peer · Standard"),
+        initial_of("Peer"),
+        0,
+    );
+    assert_eq!(index, BOOTSTRAP_CHANNELS.len());
+    assert_eq!(store.rooms()[index].title, "Peer");
+    assert_eq!(store.rooms()[index].preview, "Private chat");
 }
 
 #[test]

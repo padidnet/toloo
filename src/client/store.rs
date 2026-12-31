@@ -19,6 +19,15 @@ use crate::protocol::directory::can_display_sponsored;
 use crate::protocol::identity::IdentityKind;
 use crate::transport::path::{PathKey, PathScoreEntry, PathScoreTable};
 
+/// Result of applying a live wire history update.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WireHistoryUpdate {
+    pub changed: bool,
+    pub old_len: usize,
+    pub new_ids: Vec<u64>,
+    pub incoming_new: usize,
+}
+
 /// The complete client state for the mock milestone.
 pub struct ChatStore {
     rooms: Vec<Room>,
@@ -57,7 +66,7 @@ impl ChatStore {
         }
     }
 
-    /// Build the hard-coded category/subcategory bootstrap channel catalog.
+    /// Build the hard-coded room/thread bootstrap catalog.
     pub fn bootstrap_catalog() -> Self {
         let rooms = BOOTSTRAP_CHANNELS
             .iter()
@@ -105,11 +114,54 @@ impl ChatStore {
         }
     }
 
-    /// Replace one room's messages with the authoritative wire history.
-    pub fn set_wire_messages(&mut self, room_index: usize, messages: Vec<Message>) -> bool {
+    /// Apply the authoritative wire history for one room/thread/private chat.
+    ///
+    /// New incoming messages increment the unread counter unless the room is
+    /// currently active. The returned update carries the new message IDs so
+    /// the view can animate only fresh arrivals.
+    pub fn apply_wire_messages(
+        &mut self,
+        room_index: usize,
+        messages: Vec<Message>,
+        active: bool,
+    ) -> WireHistoryUpdate {
         let Some(room) = self.rooms.get_mut(room_index) else {
-            return false;
+            return WireHistoryUpdate::default();
         };
+        let old_len = room.messages.len();
+        let old_ids = room
+            .messages
+            .iter()
+            .map(|message| message.id)
+            .collect::<BTreeSet<_>>();
+        let mut new_ids = Vec::new();
+        let mut incoming_new = 0usize;
+        for message in &messages {
+            if !old_ids.contains(&message.id) {
+                new_ids.push(message.id);
+                if !message.own {
+                    incoming_new += 1;
+                }
+            }
+        }
+        let changed = room.messages.len() != messages.len()
+            || room.messages.iter().zip(&messages).any(|(old, new)| {
+                old.id != new.id
+                    || old.text != new.text
+                    || old.author != new.author
+                    || old.time != new.time
+            });
+        if !changed {
+            if active {
+                room.unread = 0;
+            }
+            return WireHistoryUpdate {
+                changed: false,
+                old_len,
+                new_ids: Vec::new(),
+                incoming_new: 0,
+            };
+        }
         room.messages = messages;
         if let Some(last) = room.messages.last() {
             room.preview = last.text.clone();
@@ -118,8 +170,77 @@ impl ChatStore {
             room.preview = SharedString::from("No messages yet");
             room.time = SharedString::from("--");
         }
-        room.unread = 0;
-        true
+        if active {
+            room.unread = 0;
+        } else if incoming_new > 0 {
+            room.unread = room.unread.saturating_add(incoming_new);
+        }
+        WireHistoryUpdate {
+            changed: true,
+            old_len,
+            new_ids,
+            incoming_new,
+        }
+    }
+
+    /// Replace one room's messages with wire history and mark it read.
+    pub fn set_wire_messages(&mut self, room_index: usize, messages: Vec<Message>) -> bool {
+        self.apply_wire_messages(room_index, messages, true).changed
+    }
+
+    /// Append a discovered peer private chat row and return its store index.
+    pub fn add_private_room(
+        &mut self,
+        _peer_pk: [u8; 32],
+        title: impl Into<SharedString>,
+        meta: impl Into<SharedString>,
+        avatar: SharedString,
+        avatar_tone: usize,
+    ) -> usize {
+        let index = self.rooms.len();
+        let title = title.into();
+        let meta = meta.into();
+        self.rooms.push(Room {
+            id: index,
+            language_code: "dm",
+            language_name: SharedString::from("Private"),
+            language_badge: SharedString::from("DM"),
+            title,
+            kind: RoomKind::Mixed,
+            direction: crate::client::bidi::Direction::Ltr,
+            members: 1,
+            avatar_tone,
+            avatar,
+            you_label: SharedString::from("You"),
+            header_meta: meta.clone(),
+            row_meta: meta,
+            messages: Vec::new(),
+            preview: SharedString::from("Private chat"),
+            time: SharedString::from("--"),
+            unread: 0,
+            sponsored: false,
+        });
+        index
+    }
+
+    /// Update a private chat row's display title and metadata after profile
+    /// resolution.
+    pub fn update_room_header(
+        &mut self,
+        room_index: usize,
+        title: SharedString,
+        meta: SharedString,
+        avatar: SharedString,
+    ) -> bool {
+        let Some(room) = self.rooms.get_mut(room_index) else {
+            return false;
+        };
+        let changed = room.title != title || room.header_meta != meta || room.avatar != avatar;
+        room.title = title;
+        room.header_meta = meta.clone();
+        room.row_meta = meta;
+        room.avatar = avatar;
+        changed
     }
 
     /// All rooms in display order.
@@ -222,6 +343,7 @@ impl ChatStore {
             sender_kind: identity_kind,
             affiliate: false,
             media: None,
+            sender_pk: None,
         };
 
         room.preview = text;

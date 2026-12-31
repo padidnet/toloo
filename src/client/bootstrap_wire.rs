@@ -17,6 +17,79 @@ pub struct WireMessage {
     pub timestamp_ms: u64,
 }
 
+/// Public profile data decoded from one validated Identity envelope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireProfile {
+    pub public_key: [u8; 32],
+    pub handle: String,
+    pub display_name: String,
+    pub about: String,
+    pub kind: IdentityKind,
+    pub sequence: u64,
+    pub issued_at_ms: u64,
+    pub has_issuer: bool,
+    pub has_org: bool,
+    pub depth: u8,
+}
+
+impl WireProfile {
+    /// Human-friendly label with a deterministic fallback for stubs.
+    pub fn label(&self) -> String {
+        if !self.display_name.trim().is_empty() {
+            self.display_name.clone()
+        } else if !self.handle.trim().is_empty() {
+            self.handle.clone()
+        } else {
+            let raw = crate::api::encode_hex(&self.public_key);
+            format!("peer-{}", &raw[..6])
+        }
+    }
+
+    /// Local bootstrap profile matching the signed Identity envelope.
+    pub fn from_state(state: &BootstrapState) -> Self {
+        let identity = state.identity();
+        Self {
+            public_key: identity.public_key,
+            handle: state.handle.clone(),
+            display_name: format!("Toloo {}", state.handle),
+            about: String::new(),
+            kind: IdentityKind::Standard,
+            sequence: 0,
+            issued_at_ms: state.issued_at_ms,
+            has_issuer: false,
+            has_org: false,
+            depth: 0,
+        }
+    }
+}
+
+/// Decode an Identity envelope returned by RoomHistory into profile data.
+pub fn parse_wire_profile(bytes: &[u8]) -> Result<Option<WireProfile>, String> {
+    let envelope = parse_envelope(bytes).map_err(|error| format!("invalid envelope: {error}"))?;
+    let Envelope::Identity(record) = envelope else {
+        return Ok(None);
+    };
+    record
+        .verify_user_signature()
+        .map_err(|error| format!("invalid identity signature: {error}"))?;
+    Ok(Some(profile_from_record(&record)))
+}
+
+fn profile_from_record(record: &IdentityRecord) -> WireProfile {
+    WireProfile {
+        public_key: record.subject_pk,
+        handle: record.handle.clone(),
+        display_name: record.profile.name.clone(),
+        about: record.profile.about.clone(),
+        kind: record.kind,
+        sequence: record.sequence,
+        issued_at_ms: record.issued_at_ms,
+        has_issuer: record.has_issuer(),
+        has_org: record.has_affiliation(),
+        depth: record.depth(),
+    }
+}
+
 /// Collapse whitespace like the mock composer and reject empty messages.
 pub fn normalize_text(raw: &str) -> Option<String> {
     let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");

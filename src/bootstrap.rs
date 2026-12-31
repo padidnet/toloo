@@ -1,8 +1,9 @@
-//! Hard-coded bootstrap relay and category/channel catalog for the test deployment.
+//! Hard-coded bootstrap relay, room/thread catalog, and private-chat helpers.
 //!
 //! The DE test relay is pinned to `138.199.236.120:55501` over native Stealth
-//! TCP. Channel identities are deterministic 32-byte room/channel identifiers
-//! derived from `SHA-256("toloo-bootstrap-channel-v1:<category>/<subcategory>/<channel>")`.
+//! TCP. Top-level rooms group threads; thread identities are deterministic
+//! 32-byte stream identifiers derived from
+//! `SHA-256("toloo-bootstrap-channel-v1:<category>/<subcategory>/<channel>")`.
 
 /// Hard-coded DE test relay invite URI (native Stealth TCP on port 55501).
 pub const BOOTSTRAP_RELAY_URI: &str = "toloo://relay/138.199.236.120:55501?pk=wa780RjiLCHuz6blVMK9j2TfPIutNF1dVVEGUKLPnw0&psk=cs23iOv5AXgp9Xy5BrK6GVtAZSZY87mwZTP6BLcPF9g&h=1da774d6,18ad916a,5037ec0c,dcf18c18&s=110,107&j=3,107,291&i1=stun";
@@ -380,6 +381,92 @@ pub const BOOTSTRAP_CHANNELS: &[BootstrapChannel] = &[
         ],
     },
 ];
+
+/// One top-level room grouping a contiguous range of catalog threads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BootstrapRoom {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    /// First index into [`BOOTSTRAP_CHANNELS`] that belongs to this room.
+    pub first_thread: usize,
+    /// Number of threads in this room.
+    pub thread_count: usize,
+}
+
+/// Hard-coded room catalog (4 rooms; each room owns 6 threads).
+pub const BOOTSTRAP_ROOMS: &[BootstrapRoom] = &[
+    BootstrapRoom {
+        id: "community",
+        name: "Community",
+        description: "General conversation, introductions, support, and release updates.",
+        first_thread: 0,
+        thread_count: 6,
+    },
+    BootstrapRoom {
+        id: "technology",
+        name: "Technology",
+        description: "Linux, networking, Rust, and mobile/web engineering threads.",
+        first_thread: 6,
+        thread_count: 6,
+    },
+    BootstrapRoom {
+        id: "languages",
+        name: "Languages",
+        description: "Middle East and South Asia language and script chat threads.",
+        first_thread: 12,
+        thread_count: 6,
+    },
+    BootstrapRoom {
+        id: "creative",
+        name: "Creative",
+        description: "Design, typography, icons, music, photos, and stickers.",
+        first_thread: 18,
+        thread_count: 6,
+    },
+];
+
+/// Number of top-level rooms in the bootstrap catalog.
+pub fn room_count() -> usize {
+    BOOTSTRAP_ROOMS.len()
+}
+
+/// Room index that owns `thread_index`, if any.
+pub fn room_for_thread(thread_index: usize) -> Option<usize> {
+    BOOTSTRAP_ROOMS.iter().position(|room| {
+        thread_index >= room.first_thread
+            && thread_index < room.first_thread.saturating_add(room.thread_count)
+    })
+}
+
+/// Inclusive-exclusive range of thread indices for `room_index`.
+pub fn thread_range_for_room(room_index: usize) -> Option<std::ops::Range<usize>> {
+    let room = BOOTSTRAP_ROOMS.get(room_index)?;
+    Some(room.first_thread..room.first_thread + room.thread_count)
+}
+
+/// Default thread index for a room.
+pub fn default_thread_for_room(room_index: usize) -> Option<usize> {
+    BOOTSTRAP_ROOMS
+        .get(room_index)
+        .map(|room| room.first_thread)
+}
+
+/// Deterministic one-to-one stream identifier for a bootstrap private chat.
+///
+/// Both peers derive the same identifier from the sorted public-key pair.
+pub fn private_stream_id(local_pk: &[u8; 32], peer_pk: &[u8; 32]) -> [u8; 32] {
+    let (low, high) = if local_pk <= peer_pk {
+        (local_pk, peer_pk)
+    } else {
+        (peer_pk, local_pk)
+    };
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"toloo-bootstrap-dm-v1:");
+    hasher.update(low);
+    hasher.update(high);
+    *hasher.finalize().as_bytes()
+}
 
 /// First catalog channel (Community / General / Lobby).
 pub fn default_channel() -> &'static BootstrapChannel {
