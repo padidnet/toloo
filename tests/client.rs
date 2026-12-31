@@ -1821,7 +1821,7 @@ mod chunk_resume {
                 &store,
                 desc.clone(),
                 &other_part,
-                &dir.join("other.dat"),
+                dir.join("other.dat"),
             )
             .unwrap();
             let (header, payload) = decode_raw_chunk_frame(&frames[0]).unwrap();
@@ -1833,7 +1833,7 @@ mod chunk_resume {
                 &store,
                 substituted,
                 &other_part,
-                &dir.join("other.dat"),
+                dir.join("other.dat"),
             );
             assert!(matches!(result, Err(ChunkResumeError::DescriptorMismatch)));
         }
