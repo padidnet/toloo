@@ -66,6 +66,8 @@ pub struct TieredConfig {
     pub cache_bytes: usize,
     /// Enable opt-in cost accounting counters (`toloo-server --metrics`).
     pub metrics_enabled: bool,
+    /// Bounded rolling hot pool mode for router/low-resource deployments.
+    pub ring_mode: bool,
 }
 
 impl Default for TieredConfig {
@@ -80,6 +82,7 @@ impl Default for TieredConfig {
             compress: true,
             cache_bytes: DEFAULT_ARCHIVE_CACHE_BYTES,
             metrics_enabled: false,
+            ring_mode: false,
         }
     }
 }
@@ -97,6 +100,38 @@ impl TieredConfig {
             cache_bytes: DEFAULT_ARCHIVE_CACHE_BYTES,
             archive_dir: None,
             metrics_enabled: false,
+            ring_mode: false,
+        }
+    }
+
+    /// Router/OpenWrt profile: bounded rolling hot pool, no archive writes.
+    pub fn router() -> Self {
+        Self {
+            enabled: false,
+            ring_mode: true,
+            hot_max_bytes: 16 * 1024 * 1024,
+            cache_bytes: 0,
+            ..Self::disabled()
+        }
+    }
+
+    /// Low-memory self-host preset.
+    pub fn low_memory() -> Self {
+        Self {
+            hot_max_bytes: 32 * 1024 * 1024,
+            chunk_target_bytes: 32 * 1024,
+            cache_bytes: 2 * 1024 * 1024,
+            ..Self::default()
+        }
+    }
+
+    /// Low-CPU self-host preset: skip archive zstd compression.
+    pub fn low_cpu() -> Self {
+        Self {
+            compress: false,
+            chunk_target_bytes: 128 * 1024,
+            cache_bytes: 4 * 1024 * 1024,
+            ..Self::default()
         }
     }
 
@@ -448,6 +483,41 @@ impl ArchiveSegment {
     }
 }
 
+struct FooterCache {
+    entries: HashMap<u64, Arc<ArchiveSegment>>,
+    order: VecDeque<u64>,
+    max_entries: usize,
+}
+
+impl FooterCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+    fn get(&mut self, segment_id: u64) -> Option<Arc<ArchiveSegment>> {
+        let value = self.entries.get(&segment_id)?.clone();
+        self.order.retain(|id| *id != segment_id);
+        self.order.push_back(segment_id);
+        Some(value)
+    }
+    fn insert(&mut self, segment_id: u64, segment: Arc<ArchiveSegment>) {
+        if self.entries.contains_key(&segment_id) {
+            return;
+        }
+        while self.entries.len() >= self.max_entries {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(segment_id, segment);
+        self.order.push_back(segment_id);
+    }
+}
+
 struct CacheEntry {
     records: Arc<Vec<ArchiveRecord>>,
     size: usize,
@@ -502,6 +572,7 @@ pub struct ArchiveStore {
     manifest: ArchiveManifest,
     next_segment_id: u64,
     cache: Mutex<ArchiveCache>,
+    footer_cache: Mutex<FooterCache>,
     metrics: Option<Arc<Metrics>>,
 }
 
@@ -527,6 +598,7 @@ impl ArchiveStore {
             manifest,
             next_segment_id,
             cache: Mutex::new(ArchiveCache::new(config.cache_bytes)),
+            footer_cache: Mutex::new(FooterCache::new(64)),
             metrics,
         })
     }
@@ -537,6 +609,33 @@ impl ArchiveStore {
 
     pub fn archive_dir(&self) -> &Path {
         &self.archive_dir
+    }
+
+    fn load_segment(
+        &self,
+        entry: &ArchiveManifestEntry,
+    ) -> Result<Arc<ArchiveSegment>, ArchiveError> {
+        if let Some(cached) = self
+            .footer_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(entry.segment_id)
+        {
+            return Ok(cached);
+        }
+        let segment = Arc::new(ArchiveSegment::open(
+            &self.archive_dir.join(&entry.file_name),
+            entry,
+        )?);
+        self.footer_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(entry.segment_id, segment.clone());
+        Ok(segment)
+    }
+
+    pub fn chunk_file_path(&self, chunk: &ArchiveRawChunk) -> PathBuf {
+        self.archive_dir.join(&chunk.file_name)
     }
 
     pub fn set_manifest(&mut self, manifest: ArchiveManifest) {
@@ -700,8 +799,7 @@ impl ArchiveStore {
             {
                 continue;
             }
-            let path = self.archive_dir.join(&entry.file_name);
-            let segment = ArchiveSegment::open(&path, entry)?;
+            let segment = self.load_segment(entry)?;
             let mut matching: Vec<ArchiveFooterEntry> = segment
                 .footer
                 .iter()
@@ -767,26 +865,17 @@ impl ArchiveStore {
         file.read_exact(&mut stored)?;
         let raw_len = footer.raw_len as usize;
         if let Some(metrics) = &self.metrics {
-            metrics.update(|counter| {
-                counter.requests = counter.requests.saturating_add(1);
-                counter.disk_read_bytes = counter
-                    .disk_read_bytes
-                    .saturating_add(footer.stored_len as u64);
-                counter.allocations = counter
-                    .allocations
-                    .saturating_add(footer.stored_len as u64 + raw_len as u64);
-                counter.syscalls = counter.syscalls.saturating_add(2);
-            });
+            metrics.add_request_and_cpu(0, false);
+            metrics.add_disk_read(footer.stored_len as u64);
+            metrics.add_alloc(footer.stored_len as u64 + raw_len as u64);
+            metrics.add_syscalls(2);
         }
         if raw_len == 0 || raw_len > 32 * 1024 * 1024 {
             return Err(ArchiveError::Corrupt("chunk raw length"));
         }
         let raw = if segment.flags & FLAG_COMPRESSED != 0 {
             if let Some(metrics) = &self.metrics {
-                metrics.update(|counter| {
-                    counter.zstd_decompress_bytes =
-                        counter.zstd_decompress_bytes.saturating_add(raw_len as u64);
-                });
+                metrics.add_zstd_decompress(raw_len as u64);
             }
             decompress_with_dictionary(&stored, raw_len)
                 .map_err(|_| ArchiveError::Corrupt("chunk decompression"))?
@@ -865,7 +954,7 @@ impl ArchiveStore {
             {
                 break;
             }
-            let segment = ArchiveSegment::open(&self.archive_dir.join(&entry.file_name), entry)?;
+            let segment = self.load_segment(entry)?;
             for footer in segment.footer.iter().rev() {
                 if footer.stream_id != *stream_id {
                     continue;
@@ -907,10 +996,8 @@ impl ArchiveStore {
         ))?;
         file.read_exact(&mut out[..len])?;
         if let Some(metrics) = &self.metrics {
-            metrics.update(|counter| {
-                counter.disk_read_bytes = counter.disk_read_bytes.saturating_add(len as u64);
-                counter.syscalls = counter.syscalls.saturating_add(2);
-            });
+            metrics.add_disk_read(len as u64);
+            metrics.add_syscalls(2);
         }
         Ok(len)
     }
@@ -1045,11 +1132,8 @@ impl SegmentWriter {
         let raw_len = u32::try_from(raw.len()).map_err(|_| ArchiveError::Corrupt("chunk size"))?;
         let stored = if self.flags & FLAG_COMPRESSED != 0 {
             if let Some(metrics) = &self.metrics {
-                metrics.update(|counter| {
-                    counter.zstd_compress_bytes =
-                        counter.zstd_compress_bytes.saturating_add(raw.len() as u64);
-                    counter.allocations = counter.allocations.saturating_add(raw.len() as u64);
-                });
+                metrics.add_zstd_compress(raw.len() as u64);
+                metrics.add_alloc(raw.len() as u64);
             }
             compress_with_dictionary(&raw)
                 .map_err(|_| ArchiveError::Corrupt("chunk compression"))?

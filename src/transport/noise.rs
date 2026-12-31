@@ -149,23 +149,53 @@ pub fn read_response_packet(
     Ok(u64::from_le_bytes(payload[..8].try_into().unwrap()))
 }
 
-/// Encrypt one multiplexed frame into an H4 packet.
+/// Reusable packet buffers for the streaming data path (no per-frame alloc).
+#[derive(Clone, Debug, Default)]
+pub struct DataPacketBuffer {
+    plain: Vec<u8>,
+    packet: Vec<u8>,
+}
+
+impl DataPacketBuffer {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            plain: Vec::with_capacity(capacity + FRAME_HEADER_LEN),
+            packet: Vec::with_capacity(capacity + FRAME_HEADER_LEN + NOISE_TAG_LEN + 4),
+        }
+    }
+}
+
+/// Encrypt one multiplexed frame into caller-owned reusable buffers.
+pub fn write_data_packet_buffered<'a>(
+    config: &StealthConfig,
+    transport: &mut TransportState,
+    header: &FrameHeader,
+    payload: &[u8],
+    buffer: &'a mut DataPacketBuffer,
+) -> Result<&'a [u8], TransportError> {
+    let DataPacketBuffer { plain, packet } = buffer;
+    plain.clear();
+    plain.reserve(FRAME_HEADER_LEN + payload.len());
+    plain.extend_from_slice(&header.encode_tcp_masked());
+    plain.extend_from_slice(payload);
+    packet.clear();
+    packet.resize(4 + plain.len() + NOISE_TAG_LEN, 0);
+    packet[..4].copy_from_slice(&config.magic[MAGIC_DATA].to_le_bytes());
+    let len = transport.write_message(plain, &mut packet[4..])?;
+    packet.truncate(4 + len);
+    Ok(packet)
+}
+
+/// Encrypt one multiplexed frame into an H4 packet (allocating wrapper).
 pub fn write_data_packet(
     config: &StealthConfig,
     transport: &mut TransportState,
     header: &FrameHeader,
     payload: &[u8],
 ) -> Result<Vec<u8>, TransportError> {
-    let mut plain = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
-    plain.extend_from_slice(&header.encode_tcp_masked());
-    plain.extend_from_slice(payload);
-    let mut ciphertext = vec![0u8; plain.len() + NOISE_TAG_LEN];
-    let len = transport.write_message(&plain, &mut ciphertext)?;
-    ciphertext.truncate(len);
-    let mut packet = Vec::with_capacity(4 + len);
-    packet.extend_from_slice(&config.magic[MAGIC_DATA].to_le_bytes());
-    packet.extend_from_slice(&ciphertext);
-    Ok(packet)
+    let mut buffer = DataPacketBuffer::default();
+    write_data_packet_buffered(config, transport, header, payload, &mut buffer)
+        .map(|bytes| bytes.to_vec())
 }
 
 /// Decrypt an H4 packet into its frame header and payload.

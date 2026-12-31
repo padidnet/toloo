@@ -1,7 +1,8 @@
 //! Bare-metal Linux / OpenWrt relay entry point (`toloo-server`).
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,15 +11,20 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use snow::TransportState;
+use toloo::api::sync::{
+    MAX_RAW_CHUNK_FRAGMENT_BYTES, RAW_CHUNK_FRAME_HEADER_BYTES, RawChunkFrameHeader, RawChunkPlan,
+    encode_raw_chunk_frame_into,
+};
 use toloo::api::{API_STREAM_ID, ApiMessage, decode_message, encode_message};
 use toloo::server::{
-    DashboardStats, PrivateRelayPolicy, Router, RouterProfile, StorageBrokerHandle, Supervisor,
-    TieredConfig, run_dashboard,
+    CostTimer, DashboardStats, Metrics, PrivateRelayPolicy, Router, RouterProfile,
+    StorageBrokerHandle, Supervisor, TieredConfig, run_dashboard,
 };
 use toloo::transport::{
-    FRAME_TYPE_ARCHIVE_CHUNK, FRAME_TYPE_DATA, FrameHeader, ProxyList, RelayConfig, ResumeBody,
-    build_responder, handshake_ephemeral_key, has_known_magic, read_data_packet, read_init_packet,
-    read_tcp_packet, tcp_length_mask, write_data_packet, write_response_packet, write_tcp_packet,
+    DataPacketBuffer, FRAME_TYPE_ARCHIVE_CHUNK, FRAME_TYPE_DATA, FrameHeader, ProxyList,
+    RelayConfig, ResumeBody, build_responder, handshake_ephemeral_key, has_known_magic,
+    read_data_packet, read_init_packet, read_tcp_packet, tcp_length_mask,
+    write_data_packet_buffered, write_response_packet, write_tcp_packet,
 };
 
 const HELP: &str = "\
@@ -48,6 +54,7 @@ Options:
   --no-push                          Disable stateless wake-up push gateway delivery
   --metrics                          Enable per-operation server cost accounting
   --metrics-interval-secs <secs>     Metrics log interval when --metrics is enabled (default 60)
+  --self-host-profile <profile>      Preset: router, low-memory, low-cpu, archive
   --tui                              Show the ratatui operator dashboard
   --out <path>                       keygen output file (default: relay.key)
   -h, --help                         Show this help
@@ -73,6 +80,7 @@ struct Options {
     no_archive: bool,
     metrics: bool,
     metrics_interval_secs: u64,
+    self_host_profile: Option<String>,
     tui: bool,
     out: Option<PathBuf>,
 }
@@ -98,6 +106,7 @@ impl Default for Options {
             no_archive: false,
             metrics: false,
             metrics_interval_secs: 60,
+            self_host_profile: None,
             tui: false,
             out: None,
         }
@@ -122,13 +131,14 @@ struct Shared {
     tcp_mask: u16,
     policy: PrivateRelayPolicy,
     proxy_list: ProxyList,
-    metrics_enabled: bool,
+    metrics: Option<Arc<Metrics>>,
 }
 
 struct UdpSession {
     transport: TransportState,
     session_id: u64,
     worker_id: u64,
+    packet_buf: DataPacketBuffer,
 }
 
 struct TcpSession {
@@ -136,6 +146,7 @@ struct TcpSession {
     sender_pk: [u8; 32],
     device_id: u64,
     worker_id: u64,
+    packet_buf: DataPacketBuffer,
 }
 
 fn main() {
@@ -191,6 +202,9 @@ fn parse_command() -> Result<Command, String> {
                 options.metrics_interval_secs = next_value(&mut iter, "--metrics-interval-secs")?
                     .parse()
                     .map_err(|_| "invalid --metrics-interval-secs".to_string())?;
+            }
+            "--self-host-profile" => {
+                options.self_host_profile = Some(next_value(&mut iter, "--self-host-profile")?);
             }
             "--config" => {
                 options.config = PathBuf::from(next_value(&mut iter, "--config")?);
@@ -317,8 +331,20 @@ fn run_daemon(options: Options) -> Result<(), String> {
     if let Some(bytes) = options.hot_max_bytes {
         tiered.hot_max_bytes = bytes.max(1);
     }
+    if let Some(profile) = &options.self_host_profile {
+        tiered = match profile.as_str() {
+            "router" => TieredConfig::router(),
+            "low-memory" => TieredConfig::low_memory(),
+            "low-cpu" => TieredConfig::low_cpu(),
+            "archive" => TieredConfig::default(),
+            other => return Err(format!("unknown --self-host-profile `{other}`")),
+        };
+    }
     if options.no_archive || options.profile == RouterProfile::Router {
         tiered.enabled = false;
+        if options.profile == RouterProfile::Router {
+            tiered.ring_mode = true;
+        }
     }
     tiered.metrics_enabled = options.metrics;
     let authorities = match &options.authorities {
@@ -344,6 +370,7 @@ fn run_daemon(options: Options) -> Result<(), String> {
             .map_err(|error| format!("cannot load proxy list {}: {error}", path.display()))?,
         None => ProxyList::default(),
     };
+    let metrics_handle = broker.metrics_handle();
     let broker_stats = broker.stats().map_err(|error| error.to_string())?;
     let router = Router::for_profile(options.profile, options.max_devices);
     let mut supervisor = Supervisor::new(30_000);
@@ -396,7 +423,7 @@ fn run_daemon(options: Options) -> Result<(), String> {
         tcp_mask,
         policy,
         proxy_list,
-        metrics_enabled: options.metrics,
+        metrics: metrics_handle,
     });
     if !shared.proxy_list.is_empty() {
         eprintln!(
@@ -428,7 +455,7 @@ fn run_daemon(options: Options) -> Result<(), String> {
                 compact_ticks = 0;
                 let _ = maintenance_shared.broker.compact(now);
             }
-            if maintenance_shared.metrics_enabled && metric_ticks >= metric_interval {
+            if maintenance_shared.metrics.is_some() && metric_ticks >= metric_interval {
                 metric_ticks = 0;
                 if let Ok(Some(counter)) = maintenance_shared.broker.metrics_snapshot() {
                     eprintln!("toloo-server metrics: {}", counter.summary());
@@ -513,19 +540,30 @@ fn publish_stats(shared: &Shared) {
     stats.last_relay_timestamp = now_secs();
 }
 
-fn handle_api_payload(shared: &Shared, payload: &[u8]) -> Vec<(u8, Vec<u8>)> {
+enum ApiOutput {
+    Data(u8, Vec<u8>),
+    RawChunk(RawChunkPlan),
+}
+
+fn record_network(shared: &Shared, rx_bytes: u64, tx_bytes: u64, frames: u64) {
+    if let Some(metrics) = &shared.metrics {
+        metrics.add_network(rx_bytes, tx_bytes, frames);
+    }
+}
+
+fn handle_api_payload(shared: &Shared, payload: &[u8]) -> Vec<ApiOutput> {
     let Ok(message) = decode_message(payload) else {
         return Vec::new();
     };
     if let ApiMessage::RoomChunkRequest { request } = &message {
-        if let Ok(Some((header, frames))) = shared.broker.raw_chunk(request.clone()) {
+        if let Ok(Some(plan)) = shared.broker.prepare_raw_chunk(request.clone()) {
             let mut out = Vec::new();
-            if let Ok(encoded) = encode_message(&ApiMessage::RoomChunkHeader { header }) {
-                out.push((FRAME_TYPE_DATA, encoded));
+            if let Ok(encoded) = encode_message(&ApiMessage::RoomChunkHeader {
+                header: plan.header.clone(),
+            }) {
+                out.push(ApiOutput::Data(FRAME_TYPE_DATA, encoded));
             }
-            for frame in frames {
-                out.push((FRAME_TYPE_ARCHIVE_CHUNK, frame));
-            }
+            out.push(ApiOutput::RawChunk(plan));
             return out;
         }
     }
@@ -537,9 +575,108 @@ fn handle_api_payload(shared: &Shared, payload: &[u8]) -> Vec<(u8, Vec<u8>)> {
         .filter_map(|response| {
             encode_message(response)
                 .ok()
-                .map(|bytes| (FRAME_TYPE_DATA, bytes))
+                .map(|bytes| ApiOutput::Data(FRAME_TYPE_DATA, bytes))
         })
         .collect()
+}
+
+fn stream_raw_plan(shared: &Shared, plan: &RawChunkPlan, mut emit: impl FnMut(u8, &[u8])) {
+    let Ok(mut file) = File::open(&plan.path) else {
+        return;
+    };
+    if file
+        .seek(SeekFrom::Start(plan.header.chunk_offset))
+        .is_err()
+    {
+        return;
+    }
+    let mut raw_buf = [0u8; MAX_RAW_CHUNK_FRAGMENT_BYTES];
+    let mut frame_buf =
+        Vec::with_capacity(RAW_CHUNK_FRAME_HEADER_BYTES + MAX_RAW_CHUNK_FRAGMENT_BYTES);
+    if let Some(metrics) = &shared.metrics {
+        metrics.add_alloc(frame_buf.capacity() as u64);
+    }
+    let mut offset = 0u32;
+    while offset < plan.header.stored_len {
+        let want = (plan.header.stored_len - offset).min(raw_buf.len() as u32) as usize;
+        if file.read_exact(&mut raw_buf[..want]).is_err() {
+            break;
+        }
+        let header = RawChunkFrameHeader {
+            request_id: plan.header.request_id,
+            segment_id: plan.header.segment_id,
+            chunk_offset: plan.header.chunk_offset,
+            total_len: plan.header.stored_len,
+            fragment_offset: offset,
+            fragment_len: want as u32,
+            compressed: plan.header.compressed,
+            stored_checksum: plan.header.stored_checksum,
+        };
+        if encode_raw_chunk_frame_into(&header, &raw_buf[..want], &mut frame_buf).is_err() {
+            break;
+        }
+        if let Some(metrics) = &shared.metrics {
+            metrics.add_disk_read(want as u64);
+            metrics.add_syscalls(2);
+        }
+        emit(FRAME_TYPE_ARCHIVE_CHUNK, &frame_buf);
+        offset += want as u32;
+    }
+}
+
+fn send_udp_frame(
+    shared: &Shared,
+    socket: &UdpSocket,
+    addr: SocketAddr,
+    transport: &mut TransportState,
+    buffer: &mut DataPacketBuffer,
+    frame_type: u8,
+    payload: &[u8],
+) -> bool {
+    if payload.len() > u16::MAX as usize {
+        return false;
+    }
+    let frame = FrameHeader {
+        frame_type,
+        stream_id: API_STREAM_ID,
+        payload_len: payload.len() as u16,
+        flags: 0,
+        reserved: 0,
+    };
+    match write_data_packet_buffered(&shared.config.stealth, transport, &frame, payload, buffer) {
+        Ok(packet) if socket.send_to(packet, addr).is_ok() => {
+            record_network(shared, 0, packet.len() as u64, 1);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn send_tcp_frame(
+    shared: &Shared,
+    stream: &mut TcpStream,
+    transport: &mut TransportState,
+    buffer: &mut DataPacketBuffer,
+    frame_type: u8,
+    payload: &[u8],
+) -> bool {
+    if payload.len() > u16::MAX as usize {
+        return false;
+    }
+    let frame = FrameHeader {
+        frame_type,
+        stream_id: API_STREAM_ID,
+        payload_len: payload.len() as u16,
+        flags: 0,
+        reserved: 0,
+    };
+    match write_data_packet_buffered(&shared.config.stealth, transport, &frame, payload, buffer) {
+        Ok(packet) if write_tcp_packet(stream, packet, shared.tcp_mask).is_ok() => {
+            record_network(shared, 0, packet.len() as u64, 1);
+            true
+        }
+        _ => false,
+    }
 }
 
 fn release_worker(shared: &Shared, worker_id: u64) {
@@ -619,25 +756,33 @@ fn run_udp_loop(shared: Arc<Shared>, socket: UdpSocket) {
             }
             if header.stream_id == API_STREAM_ID {
                 let responses = handle_api_payload(&shared, &payload);
-                for (frame_type, response) in responses {
-                    let frame = FrameHeader {
-                        frame_type,
-                        stream_id: API_STREAM_ID,
-                        payload_len: response.len() as u16,
-                        flags: 0,
-                        reserved: 0,
-                    };
-                    if let Ok(response_packet) = write_data_packet(
-                        &shared.config.stealth,
-                        &mut session.transport,
-                        &frame,
-                        &response,
-                    ) {
-                        if socket.send_to(&response_packet, addr).is_ok() && shared.metrics_enabled
-                        {
-                            shared
-                                .broker
-                                .record_network(0, response_packet.len() as u64, 1);
+                for output in responses {
+                    match output {
+                        ApiOutput::Data(frame_type, response) => {
+                            let _ = send_udp_frame(
+                                &shared,
+                                &socket,
+                                addr,
+                                &mut session.transport,
+                                &mut session.packet_buf,
+                                frame_type,
+                                &response,
+                            );
+                        }
+                        ApiOutput::RawChunk(plan) => {
+                            let timer = CostTimer::start(shared.metrics.as_ref());
+                            stream_raw_plan(&shared, &plan, |frame_type, bytes| {
+                                let _ = send_udp_frame(
+                                    &shared,
+                                    &socket,
+                                    addr,
+                                    &mut session.transport,
+                                    &mut session.packet_buf,
+                                    frame_type,
+                                    bytes,
+                                );
+                            });
+                            timer.finish(false);
                         }
                     }
                 }
@@ -654,8 +799,32 @@ fn run_udp_loop(shared: Arc<Shared>, socket: UdpSocket) {
 }
 
 fn run_tcp_loop(shared: Arc<Shared>, listener: TcpListener) {
-    for stream in listener.incoming().flatten() {
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(4)
+        .clamp(2, 8);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(256);
+    let rx = Arc::new(Mutex::new(rx));
+    for index in 0..workers {
         let shared = shared.clone();
+        let rx = rx.clone();
+        let _ = thread::Builder::new()
+            .name(format!("toloo-tcp-{index}"))
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                loop {
+                    let stream = {
+                        let receiver = rx.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        receiver.recv()
+                    };
+                    match stream {
+                        Ok(stream) => handle_tcp_connection(shared.clone(), stream),
+                        Err(_) => break,
+                    }
+                }
+            });
+    }
+    for stream in listener.incoming().flatten() {
         {
             let mut stats = shared
                 .tui
@@ -663,7 +832,9 @@ fn run_tcp_loop(shared: Arc<Shared>, listener: TcpListener) {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             stats.tcp_connections += 1;
         }
-        thread::spawn(move || handle_tcp_connection(shared, stream));
+        if tx.send(stream).is_err() {
+            break;
+        }
     }
 }
 
@@ -671,9 +842,7 @@ fn handle_tcp_connection(shared: Arc<Shared>, mut stream: TcpStream) {
     let _ = stream.set_nodelay(true);
     let mut session: Option<TcpSession> = None;
     while let Ok(Some(packet)) = read_tcp_packet(&mut stream, shared.tcp_mask) {
-        if shared.metrics_enabled {
-            shared.broker.record_network(packet.len() as u64, 0, 1);
-        }
+        record_network(&shared, packet.len() as u64, 0, 1);
         if !has_known_magic(&shared.config.stealth, &packet) {
             increment_dropped(&shared);
             continue;
@@ -693,6 +862,7 @@ fn handle_tcp_connection(shared: Arc<Shared>, mut stream: TcpStream) {
                 sender_pk: accepted.session.sender_pk,
                 device_id: accepted.session.device_id,
                 worker_id: accepted.session.worker_id,
+                packet_buf: DataPacketBuffer::with_capacity(MAX_RAW_CHUNK_FRAGMENT_BYTES),
             });
         } else if let Some(active) = session.as_mut() {
             if packet.len() >= 4 && packet[..4] == magic[3].to_le_bytes() {
@@ -706,27 +876,31 @@ fn handle_tcp_connection(shared: Arc<Shared>, mut stream: TcpStream) {
                 }
                 if header.stream_id == API_STREAM_ID {
                     let responses = handle_api_payload(&shared, &payload);
-                    for (frame_type, response) in responses {
-                        let frame = FrameHeader {
-                            frame_type,
-                            stream_id: API_STREAM_ID,
-                            payload_len: response.len() as u16,
-                            flags: 0,
-                            reserved: 0,
-                        };
-                        if let Ok(response_packet) = write_data_packet(
-                            &shared.config.stealth,
-                            &mut active.transport,
-                            &frame,
-                            &response,
-                        ) {
-                            if write_tcp_packet(&mut stream, &response_packet, shared.tcp_mask)
-                                .is_ok()
-                                && shared.metrics_enabled
-                            {
-                                shared
-                                    .broker
-                                    .record_network(0, response_packet.len() as u64, 1);
+                    for output in responses {
+                        match output {
+                            ApiOutput::Data(frame_type, response) => {
+                                let _ = send_tcp_frame(
+                                    &shared,
+                                    &mut stream,
+                                    &mut active.transport,
+                                    &mut active.packet_buf,
+                                    frame_type,
+                                    &response,
+                                );
+                            }
+                            ApiOutput::RawChunk(plan) => {
+                                let timer = CostTimer::start(shared.metrics.as_ref());
+                                stream_raw_plan(&shared, &plan, |frame_type, bytes| {
+                                    let _ = send_tcp_frame(
+                                        &shared,
+                                        &mut stream,
+                                        &mut active.transport,
+                                        &mut active.packet_buf,
+                                        frame_type,
+                                        bytes,
+                                    );
+                                });
+                                timer.finish(false);
                             }
                         }
                     }

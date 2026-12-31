@@ -39,7 +39,7 @@ pub use sync::{
     RAW_CHUNK_FRAME_MAGIC, RawChunkFrameHeader, RefillBatch, RefillBatchAck, RoomChunkHeader,
     RoomChunkRequest, RoomHistoryRecord, RoomHistoryRequest, RoomHistoryStatus, SyncSliceRecord,
     SyncSliceRequest, SyncSliceStatus, decode_raw_chunk_frame, decode_refill_entries,
-    encode_raw_chunk_frame, encode_refill_entries,
+    encode_raw_chunk_frame, encode_raw_chunk_frame_into, encode_refill_entries,
 };
 pub use transfer::{
     ChunkAssembly, MAX_API_CHUNK_BYTES, decode_hash32, decode_hex, encode_hex, validate_hash32,

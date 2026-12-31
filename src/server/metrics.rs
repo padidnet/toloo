@@ -1,12 +1,16 @@
-//! Lightweight server-side cost accounting for benchmark/debug builds.
-//!
-//! Metrics collection is off by default (`TieredConfig::metrics_enabled` /
-//! `toloo-server --metrics`). Counters are coarse per-operation increments, not
-//! per-byte/per-message; when disabled no counter locks or timestamps run.
+//! Lock-free sharded server cost accounting for benchmark/debug builds.
 
 use core::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
+
+const METRIC_SHARDS: usize = 8;
+static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static SHARD_INDEX: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % METRIC_SHARDS;
+}
 
 /// Aggregated cost counters for one server/storage instance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -59,34 +63,29 @@ impl CostCounter {
         self.peak_rss_bytes = self.peak_rss_bytes.max(other.peak_rss_bytes);
     }
 
-    /// Sample real process RSS and CPU usage from Linux procfs.
     pub fn sample_process(&mut self) {
         if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
             let mut parts = statm.split_whitespace();
             let _size = parts.next();
-            if let Some(rss_pages) = parts.next().and_then(|value| value.parse::<u64>().ok()) {
-                let page = 4096u64;
-                let rss = rss_pages.saturating_mul(page);
+            if let Some(rss_pages) = parts.next().and_then(|v| v.parse::<u64>().ok()) {
+                let rss = rss_pages.saturating_mul(4096);
                 self.rss_bytes = rss;
                 self.peak_rss_bytes = self.peak_rss_bytes.max(rss);
             }
         }
-        if let Ok(stat) = std::fs::read_to_string("/proc/self/stat") {
-            if let Some(rest) = stat.rsplit_once(')').map(|(_, rest)| rest) {
-                let fields: Vec<&str> = rest.split_whitespace().collect();
-                let ticks_per_sec = 100u64;
-                let utime = fields
-                    .get(11)
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0);
-                let stime = fields
-                    .get(12)
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0);
-                self.process_cpu_ns = utime
-                    .saturating_add(stime)
-                    .saturating_mul(1_000_000_000 / ticks_per_sec);
-            }
+        if let Ok(stat) = std::fs::read_to_string("/proc/self/stat")
+            && let Some((_, rest)) = stat.rsplit_once(')')
+        {
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            let utime = fields
+                .get(11)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            let stime = fields
+                .get(12)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            self.process_cpu_ns = utime.saturating_add(stime).saturating_mul(10_000_000);
         }
     }
 
@@ -121,10 +120,94 @@ impl fmt::Display for CostCounter {
     }
 }
 
-/// Optional enabled metrics collector (cloned cheaply via `Arc`).
-#[derive(Debug, Default)]
+#[repr(align(64))]
+#[derive(Default)]
+struct Shard {
+    requests: AtomicU64,
+    errors: AtomicU64,
+    disk_read: AtomicU64,
+    disk_write: AtomicU64,
+    net_rx: AtomicU64,
+    net_tx: AtomicU64,
+    zstd_compress: AtomicU64,
+    zstd_decompress: AtomicU64,
+    envelope_rebuilds: AtomicU64,
+    json: AtomicU64,
+    hex: AtomicU64,
+    allocs: AtomicU64,
+    frames: AtomicU64,
+    syscalls: AtomicU64,
+    cpu_ns: AtomicU64,
+}
+
+impl Shard {
+    fn load(&self) -> CostCounter {
+        CostCounter {
+            requests: self.requests.load(Ordering::Relaxed),
+            errors: self.errors.load(Ordering::Relaxed),
+            disk_read_bytes: self.disk_read.load(Ordering::Relaxed),
+            disk_write_bytes: self.disk_write.load(Ordering::Relaxed),
+            net_rx_bytes: self.net_rx.load(Ordering::Relaxed),
+            net_tx_bytes: self.net_tx.load(Ordering::Relaxed),
+            zstd_compress_bytes: self.zstd_compress.load(Ordering::Relaxed),
+            zstd_decompress_bytes: self.zstd_decompress.load(Ordering::Relaxed),
+            envelope_rebuilds: self.envelope_rebuilds.load(Ordering::Relaxed),
+            json_bytes: self.json.load(Ordering::Relaxed),
+            hex_bytes: self.hex.load(Ordering::Relaxed),
+            allocations: self.allocs.load(Ordering::Relaxed),
+            frames: self.frames.load(Ordering::Relaxed),
+            syscalls: self.syscalls.load(Ordering::Relaxed),
+            cpu_ns: self.cpu_ns.load(Ordering::Relaxed),
+            ..CostCounter::default()
+        }
+    }
+
+    fn clear(&self) {
+        for field in [
+            &self.requests,
+            &self.errors,
+            &self.disk_read,
+            &self.disk_write,
+            &self.net_rx,
+            &self.net_tx,
+            &self.zstd_compress,
+            &self.zstd_decompress,
+            &self.envelope_rebuilds,
+            &self.json,
+            &self.hex,
+            &self.allocs,
+            &self.frames,
+            &self.syscalls,
+            &self.cpu_ns,
+        ] {
+            field.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Lock-free sharded metrics collector.
 pub struct Metrics {
-    counter: Mutex<CostCounter>,
+    shards: [Shard; METRIC_SHARDS],
+    process_cpu_ns: AtomicU64,
+    rss_bytes: AtomicU64,
+    peak_rss_bytes: AtomicU64,
+}
+
+impl fmt::Debug for Metrics {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Metrics").finish_non_exhaustive()
+    }
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Shard::default()),
+            process_cpu_ns: AtomicU64::new(0),
+            rss_bytes: AtomicU64::new(0),
+            peak_rss_bytes: AtomicU64::new(0),
+        }
+    }
 }
 
 impl Metrics {
@@ -132,40 +215,86 @@ impl Metrics {
         Self::default()
     }
 
+    fn shard(&self) -> &Shard {
+        let index = SHARD_INDEX.with(|index| *index);
+        &self.shards[index]
+    }
+
+    fn add(field: &AtomicU64, value: u64) {
+        if value != 0 {
+            field.fetch_add(value, Ordering::Relaxed);
+        }
+    }
+
+    pub fn add_request_and_cpu(&self, cpu_ns: u64, failed: bool) {
+        let shard = self.shard();
+        Self::add(&shard.requests, 1);
+        Self::add(&shard.cpu_ns, cpu_ns);
+        if failed {
+            Self::add(&shard.errors, 1);
+        }
+    }
+    pub fn add_disk_read(&self, bytes: u64) {
+        Self::add(&self.shard().disk_read, bytes);
+    }
+    pub fn add_disk_write(&self, bytes: u64) {
+        Self::add(&self.shard().disk_write, bytes);
+    }
+    pub fn add_zstd_compress(&self, bytes: u64) {
+        Self::add(&self.shard().zstd_compress, bytes);
+    }
+    pub fn add_zstd_decompress(&self, bytes: u64) {
+        Self::add(&self.shard().zstd_decompress, bytes);
+    }
+    pub fn add_envelope_rebuilds(&self, count: u64) {
+        Self::add(&self.shard().envelope_rebuilds, count);
+    }
+    pub fn add_json(&self, bytes: u64) {
+        Self::add(&self.shard().json, bytes);
+    }
+    pub fn add_hex(&self, bytes: u64) {
+        Self::add(&self.shard().hex, bytes);
+    }
+    pub fn add_alloc(&self, bytes: u64) {
+        Self::add(&self.shard().allocs, bytes);
+    }
+    pub fn add_syscalls(&self, count: u64) {
+        Self::add(&self.shard().syscalls, count);
+    }
+    pub fn add_network(&self, rx: u64, tx: u64, frames: u64) {
+        let shard = self.shard();
+        Self::add(&shard.net_rx, rx);
+        Self::add(&shard.net_tx, tx);
+        Self::add(&shard.frames, frames);
+    }
+
     pub fn snapshot(&self) -> CostCounter {
-        let mut counter = *self
-            .counter
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        counter.sample_process();
-        self.update(|current| {
-            current.rss_bytes = counter.rss_bytes;
-            current.peak_rss_bytes = current.peak_rss_bytes.max(counter.peak_rss_bytes);
-            current.process_cpu_ns = counter.process_cpu_ns;
-        });
-        *self
-            .counter
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        let mut counter = CostCounter::default();
+        for shard in &self.shards {
+            counter.merge(&shard.load());
+        }
+        let mut sample = CostCounter::default();
+        sample.sample_process();
+        counter.rss_bytes = sample.rss_bytes;
+        counter.peak_rss_bytes = self
+            .peak_rss_bytes
+            .fetch_max(sample.rss_bytes, Ordering::Relaxed)
+            .max(sample.rss_bytes);
+        counter.process_cpu_ns = sample.process_cpu_ns;
+        self.process_cpu_ns
+            .store(sample.process_cpu_ns, Ordering::Relaxed);
+        self.rss_bytes.store(sample.rss_bytes, Ordering::Relaxed);
+        counter
     }
 
     pub fn reset(&self) {
-        *self
-            .counter
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = CostCounter::default();
-    }
-
-    pub fn update(&self, update: impl FnOnce(&mut CostCounter)) {
-        let mut counter = self
-            .counter
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        update(&mut counter);
+        for shard in &self.shards {
+            shard.clear();
+        }
     }
 }
 
-/// Per-operation timer that updates `requests`, `cpu_ns`, and optional errors.
+/// Per-operation timer updating requests/cpu/errors.
 pub struct CostTimer {
     metrics: Option<Arc<Metrics>>,
     started: Option<Instant>,
@@ -184,17 +313,10 @@ impl CostTimer {
             },
         }
     }
-
     pub fn finish(self, failed: bool) {
         if let (Some(metrics), Some(started)) = (self.metrics, self.started) {
             let nanos = started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-            metrics.update(|counter| {
-                counter.requests = counter.requests.saturating_add(1);
-                counter.cpu_ns = counter.cpu_ns.saturating_add(nanos);
-                if failed {
-                    counter.errors = counter.errors.saturating_add(1);
-                }
-            });
+            metrics.add_request_and_cpu(nanos, failed);
         }
     }
 }

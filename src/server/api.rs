@@ -7,7 +7,7 @@ use std::path::Path;
 
 use crate::api::sync::{
     FetchByEidRequest, FetchSeqRangeRequest, MAX_RAW_CHUNK_FRAGMENT_BYTES, RawChunkFrameHeader,
-    RawChunkStream, RefillBatch, RefillBatchAck, RoomChunkHeader, RoomChunkRequest,
+    RawChunkPlan, RawChunkStream, RefillBatch, RefillBatchAck, RoomChunkHeader, RoomChunkRequest,
     RoomHistoryRecord, RoomHistoryRequest, RoomHistoryStatus, SyncSliceRequest, SyncSliceStatus,
     encode_raw_chunk_frame,
 };
@@ -20,7 +20,9 @@ use crate::api::{
 };
 use crate::protocol::authority::{AuthorityError, AuthorityRole, AuthoritySet, TrustedKey};
 use crate::protocol::directory::{DirectoryError, DirectoryListing, verify_directory_listing};
-use crate::protocol::envelope::{Envelope, EnvelopeError, FLAG_EPHEMERAL_NO_STORE};
+use crate::protocol::envelope::{
+    Envelope, EnvelopeError, FLAG_EPHEMERAL_NO_STORE, parse_event_envelope_any, verify_depth1_batch,
+};
 use crate::protocol::identity::{IdentityDirectory, IdentityError};
 use crate::protocol::moderation::{
     ModerationAction, ModerationActionHint, ModerationError, ModerationTargetKind, ModerationTier,
@@ -482,21 +484,7 @@ impl RelayEngine {
             return Ok(None);
         };
         let footer = &chunk.footer;
-        let header = RoomChunkHeader {
-            request_id: request.request_id,
-            segment_id: chunk.segment_id,
-            bucket_day: chunk.bucket_day,
-            stream_id: footer.stream_id,
-            min_timestamp_ms: footer.min_timestamp_ms,
-            max_timestamp_ms: footer.max_timestamp_ms,
-            chunk_offset: footer.chunk_offset,
-            stored_len: footer.stored_len,
-            raw_len: footer.raw_len,
-            record_count: footer.record_count,
-            compressed: chunk.compressed,
-            stored_checksum: footer.stored_checksum,
-            merkle_root: footer.merkle_root,
-        };
+        let header = chunk_header(request.request_id, &chunk);
         header.validate()?;
         let mut buffer = [0u8; MAX_RAW_CHUNK_FRAGMENT_BYTES];
         let mut frames = Vec::new();
@@ -518,11 +506,8 @@ impl RelayEngine {
             };
             let frame = encode_raw_chunk_frame(&frame_header, &buffer[..read])?;
             if let Some(metrics) = self.pool.metrics() {
-                metrics.update(|counter| {
-                    counter.net_tx_bytes = counter.net_tx_bytes.saturating_add(frame.len() as u64);
-                    counter.frames = counter.frames.saturating_add(1);
-                    counter.allocations = counter.allocations.saturating_add(frame.len() as u64);
-                });
+                metrics.add_network(0, frame.len() as u64, 1);
+                metrics.add_alloc(frame.len() as u64);
             }
             frames.push(frame);
             offset += read as u64;
@@ -532,6 +517,34 @@ impl RelayEngine {
 
     pub fn record_network(&self, rx_bytes: u64, tx_bytes: u64, frames: u64) {
         self.pool.record_network(rx_bytes, tx_bytes, frames);
+    }
+
+    pub fn metrics_handle(&self) -> Option<std::sync::Arc<crate::server::metrics::Metrics>> {
+        self.pool.metrics().cloned()
+    }
+
+    /// Resolve raw chunk metadata + immutable archive path for worker streaming.
+    pub fn prepare_raw_chunk(
+        &self,
+        request: &RoomChunkRequest,
+    ) -> Result<Option<RawChunkPlan>, RelayEngineError> {
+        request.validate()?;
+        let Some(chunk) = self
+            .pool
+            .latest_raw_chunk(&request.room_or_tag, request.before_timestamp_ms)?
+        else {
+            return Ok(None);
+        };
+        let header = chunk_header(request.request_id, &chunk);
+        header.validate()?;
+        Ok(Some(RawChunkPlan {
+            header,
+            path: self
+                .pool
+                .raw_chunk_file_path(&chunk)
+                .to_string_lossy()
+                .into_owned(),
+        }))
     }
 
     /// Cost-accounting snapshot when metrics are enabled.
@@ -590,6 +603,51 @@ impl RelayEngine {
         bytes: &[u8],
         now_ms: u64,
     ) -> Result<EnvelopeDisposition, RelayEngineError> {
+        self.accept_envelope_inner(bytes, now_ms, false)
+    }
+
+    /// Accept a batch of envelopes, batch-verifying Ed25519 Depth-1 signatures.
+    pub fn accept_batch(
+        &mut self,
+        envelopes: &[Vec<u8>],
+        now_ms: u64,
+    ) -> Vec<Result<EnvelopeDisposition, RelayEngineError>> {
+        let mut depth1_preverified = false;
+        if !envelopes.is_empty() {
+            let mut parsed = Vec::with_capacity(envelopes.len());
+            let mut all_events = true;
+            for bytes in envelopes {
+                let is_event = bytes.len() >= 2
+                    && EnvelopeClass::from_type_id(u16::from_le_bytes([bytes[0], bytes[1]]))
+                        == Some(EnvelopeClass::Event);
+                if !is_event {
+                    all_events = false;
+                    break;
+                }
+                match parse_event_envelope_any(bytes) {
+                    Ok(event) => parsed.push(event),
+                    Err(_) => {
+                        all_events = false;
+                        break;
+                    }
+                }
+            }
+            if all_events && !parsed.is_empty() && verify_depth1_batch(&parsed).is_ok() {
+                depth1_preverified = true;
+            }
+        }
+        envelopes
+            .iter()
+            .map(|bytes| self.accept_envelope_inner(bytes, now_ms, depth1_preverified))
+            .collect()
+    }
+
+    fn accept_envelope_inner(
+        &mut self,
+        bytes: &[u8],
+        now_ms: u64,
+        depth1_preverified: bool,
+    ) -> Result<EnvelopeDisposition, RelayEngineError> {
         if bytes.len() >= 2 {
             let type_id = u16::from_le_bytes([bytes[0], bytes[1]]);
             if EnvelopeClass::from_type_id(type_id) == Some(EnvelopeClass::Event)
@@ -609,7 +667,9 @@ impl RelayEngine {
             match &envelope {
                 Envelope::Event(event) => {
                     event.validate(now_ms)?;
-                    event.verify_depth1()?;
+                    if !depth1_preverified {
+                        event.verify_depth1()?;
+                    }
                     if self.banned_pubkeys.contains(&event.header.sender_pk) {
                         return Err(ModerationError::InvalidField("sender pubkey is banned").into());
                     }
@@ -1160,13 +1220,9 @@ impl RelayEngine {
             }
         }
         if let Some(metrics) = self.pool.metrics() {
-            metrics.update(|counter| {
-                counter.json_bytes = counter.json_bytes.saturating_add(hex_bytes);
-                counter.hex_bytes = counter.hex_bytes.saturating_add(hex_bytes);
-                counter.allocations = counter
-                    .allocations
-                    .saturating_add(hex_bytes + page.records.len() as u64);
-            });
+            metrics.add_json(hex_bytes);
+            metrics.add_hex(hex_bytes);
+            metrics.add_alloc(hex_bytes + page.records.len() as u64);
         }
         responses.push(ApiMessage::RoomHistoryStatus {
             status: RoomHistoryStatus {
@@ -1329,6 +1385,28 @@ impl RelayEngine {
             },
         });
         Ok(responses)
+    }
+}
+
+fn chunk_header(
+    request_id: u32,
+    chunk: &crate::server::archive::ArchiveRawChunk,
+) -> RoomChunkHeader {
+    let footer = &chunk.footer;
+    RoomChunkHeader {
+        request_id,
+        segment_id: chunk.segment_id,
+        bucket_day: chunk.bucket_day,
+        stream_id: footer.stream_id,
+        min_timestamp_ms: footer.min_timestamp_ms,
+        max_timestamp_ms: footer.max_timestamp_ms,
+        chunk_offset: footer.chunk_offset,
+        stored_len: footer.stored_len,
+        raw_len: footer.raw_len,
+        record_count: footer.record_count,
+        compressed: chunk.compressed,
+        stored_checksum: footer.stored_checksum,
+        merkle_root: footer.merkle_root,
     }
 }
 

@@ -21,9 +21,10 @@ pub mod stealth;
 pub mod tcp;
 
 pub use noise::{
-    NOISE_PATTERN, NOISE_TAG_LEN, TransportError, build_initiator, build_responder,
-    handshake_ephemeral_key, has_known_magic, read_data_packet, read_init_packet,
-    read_response_packet, write_data_packet, write_init_packet, write_response_packet,
+    DataPacketBuffer, NOISE_PATTERN, NOISE_TAG_LEN, TransportError, build_initiator,
+    build_responder, handshake_ephemeral_key, has_known_magic, read_data_packet, read_init_packet,
+    read_response_packet, write_data_packet, write_data_packet_buffered, write_init_packet,
+    write_response_packet,
 };
 pub use path::{
     PATH_COOLDOWN_BACKOFF_SECS, PATH_ENTRY_LEN, PATH_HOT_RESUME_SECS, PATH_KEY_LEN,

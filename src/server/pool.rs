@@ -390,13 +390,22 @@ impl StoragePool {
         if let Some(offset) = self.index.find(fingerprint) {
             return Ok(offset);
         }
-        let offset = self.data_end;
         let record_len = (RECORD_HEADER_LEN as u64)
             .checked_add(bytes.len() as u64)
             .ok_or(PoolError::Full)?;
-        let end = offset.checked_add(record_len).ok_or(PoolError::Full)?;
+        let mut offset = self.data_end;
+        let mut end = offset.checked_add(record_len).ok_or(PoolError::Full)?;
         if end > self.capacity {
-            return Err(PoolError::Full);
+            if self.tiered.ring_mode && record_len <= self.capacity {
+                let _ = std::fs::remove_file(&self.snapshot_path);
+                offset = 0;
+                end = record_len;
+                self.data_end = 0;
+                self.index = FlatIndex::with_capacity_power_of_two(16);
+                self.appended_since_checkpoint = self.checkpoint_every;
+            } else {
+                return Err(PoolError::Full);
+            }
         }
 
         let start = offset as usize;
@@ -405,13 +414,14 @@ impl StoragePool {
         self.mmap[start + RECORD_HEADER_LEN..end as usize].copy_from_slice(bytes);
         fence(Ordering::Release);
         self.data_end = end;
+        if self.tiered.ring_mode && end + RECORD_HEADER_LEN as u64 <= self.capacity {
+            let stop = (end + RECORD_HEADER_LEN as u64) as usize;
+            self.mmap[end as usize..stop].fill(0);
+        }
         self.index.insert(fingerprint, offset);
         self.appended_since_checkpoint += 1;
         if let Some(metrics) = &self.metrics {
-            metrics.update(|counter| {
-                counter.disk_write_bytes = counter.disk_write_bytes.saturating_add(record_len);
-                counter.allocations = counter.allocations.saturating_add(0);
-            });
+            metrics.add_disk_write(record_len);
         }
         if self.appended_since_checkpoint >= self.checkpoint_every {
             self.checkpoint()?;
@@ -491,11 +501,7 @@ impl StoragePool {
 
     pub fn record_network(&self, rx_bytes: u64, tx_bytes: u64, frames: u64) {
         if let Some(metrics) = &self.metrics {
-            metrics.update(|counter| {
-                counter.net_rx_bytes = counter.net_rx_bytes.saturating_add(rx_bytes);
-                counter.net_tx_bytes = counter.net_tx_bytes.saturating_add(tx_bytes);
-                counter.frames = counter.frames.saturating_add(frames);
-            });
+            metrics.add_network(rx_bytes, tx_bytes, frames);
         }
     }
 
@@ -520,6 +526,10 @@ impl StoragePool {
         Ok(self
             .archive
             .latest_raw_chunk(room_or_tag, before_timestamp_ms)?)
+    }
+
+    pub fn raw_chunk_file_path(&self, chunk: &ArchiveRawChunk) -> std::path::PathBuf {
+        self.archive.chunk_file_path(chunk)
     }
 
     pub fn read_raw_chunk_into(
@@ -552,10 +562,7 @@ impl StoragePool {
         before: Option<RoomHistoryCursor>,
         limit: usize,
     ) -> Result<RoomHistoryPage, PoolError> {
-        let timer = CostTimer::start(self.metrics.as_ref());
-        let result = self.room_slice_inner(room_or_tag, before, limit);
-        timer.finish(result.is_err());
-        result
+        self.room_slice_inner(room_or_tag, before, limit)
     }
 
     fn room_slice_inner(
@@ -589,11 +596,7 @@ impl StoragePool {
         let has_more = records.len() > limit;
         records.truncate(limit);
         if let Some(metrics) = &self.metrics {
-            metrics.update(|counter| {
-                counter.envelope_rebuilds = counter
-                    .envelope_rebuilds
-                    .saturating_add(records.len() as u64);
-            });
+            metrics.add_envelope_rebuilds(records.len() as u64);
         }
         Ok(RoomHistoryPage { records, has_more })
     }
@@ -660,14 +663,8 @@ impl StoragePool {
         let result = self.compact_with_fault_inner(now_ms, fault);
         if let Some(metrics) = &self.metrics {
             if let Ok(report) = &result {
-                metrics.update(|counter| {
-                    counter.disk_read_bytes = counter
-                        .disk_read_bytes
-                        .saturating_add(self.data_end.min(self.capacity));
-                    counter.disk_write_bytes = counter
-                        .disk_write_bytes
-                        .saturating_add(report.retained_hot_bytes);
-                });
+                metrics.add_disk_read(self.data_end.min(self.capacity));
+                metrics.add_disk_write(report.retained_hot_bytes);
             }
         }
         timer.finish(result.is_err());

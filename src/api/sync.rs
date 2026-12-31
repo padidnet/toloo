@@ -481,6 +481,13 @@ impl RoomChunkHeader {
 /// Server raw chunk stream returned by RelayEngine/broker APIs.
 pub type RawChunkStream = (RoomChunkHeader, Vec<Vec<u8>>);
 
+/// Worker-side streaming plan: immutable archive file path + metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawChunkPlan {
+    pub header: RoomChunkHeader,
+    pub path: String,
+}
+
 /// Binary raw chunk fragment header.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawChunkFrameHeader {
@@ -494,10 +501,11 @@ pub struct RawChunkFrameHeader {
     pub stored_checksum: [u8; 32],
 }
 
-pub fn encode_raw_chunk_frame(
+pub fn encode_raw_chunk_frame_into(
     header: &RawChunkFrameHeader,
     bytes: &[u8],
-) -> Result<Vec<u8>, ApiError> {
+    out: &mut Vec<u8>,
+) -> Result<(), ApiError> {
     if bytes.is_empty()
         || bytes.len() > MAX_RAW_CHUNK_FRAGMENT_BYTES
         || bytes.len() != header.fragment_len as usize
@@ -505,7 +513,8 @@ pub fn encode_raw_chunk_frame(
     {
         return Err(ApiError::InvalidChunk("raw chunk fragment"));
     }
-    let mut out = Vec::with_capacity(RAW_CHUNK_FRAME_HEADER_BYTES + bytes.len());
+    out.clear();
+    out.reserve(RAW_CHUNK_FRAME_HEADER_BYTES + bytes.len());
     out.extend_from_slice(RAW_CHUNK_FRAME_MAGIC);
     out.extend_from_slice(&header.request_id.to_le_bytes());
     out.extend_from_slice(&header.segment_id.to_le_bytes());
@@ -517,6 +526,15 @@ pub fn encode_raw_chunk_frame(
     out.extend_from_slice(&[0u8; 3]);
     out.extend_from_slice(&header.stored_checksum);
     out.extend_from_slice(bytes);
+    Ok(())
+}
+
+pub fn encode_raw_chunk_frame(
+    header: &RawChunkFrameHeader,
+    bytes: &[u8],
+) -> Result<Vec<u8>, ApiError> {
+    let mut out = Vec::new();
+    encode_raw_chunk_frame_into(header, bytes, &mut out)?;
     Ok(out)
 }
 

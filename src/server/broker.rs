@@ -10,11 +10,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::api::ApiMessage;
-use crate::api::sync::{RawChunkStream, RoomChunkRequest};
+use crate::api::sync::{RawChunkPlan, RawChunkStream, RoomChunkRequest};
 use crate::protocol::authority::AuthoritySet;
 use crate::server::api::{EnvelopeDisposition, RelayEngine, RelayEngineError};
 use crate::server::archive::TieredConfig;
 use crate::server::metrics::CostCounter;
+use crate::server::metrics::Metrics;
 use crate::server::pool::CompactionReport;
 use crate::server::pool::PoolStats;
 use crate::server::quarantine::QuarantineStats;
@@ -98,6 +99,10 @@ enum StorageCommand {
         request: RoomChunkRequest,
         reply: SyncSender<Result<Option<RawChunkStream>, BrokerError>>,
     },
+    PrepareRawChunk {
+        request: RoomChunkRequest,
+        reply: SyncSender<Result<Option<RawChunkPlan>, BrokerError>>,
+    },
     Network {
         rx_bytes: u64,
         tx_bytes: u64,
@@ -112,6 +117,7 @@ enum StorageCommand {
 pub struct StorageBrokerHandle {
     tx: SyncSender<StorageCommand>,
     join: Arc<Mutex<Option<JoinHandle<()>>>>,
+    metrics: Option<Arc<Metrics>>,
 }
 
 impl Clone for StorageBrokerHandle {
@@ -126,6 +132,7 @@ impl Clone for StorageBrokerHandle {
 impl StorageBrokerHandle {
     /// Start a broker thread owning `engine`.
     pub fn start(engine: RelayEngine) -> Result<Self, BrokerError> {
+        let metrics = engine.metrics_handle();
         let (tx, rx) = mpsc::sync_channel(BROKER_QUEUE_DEPTH);
         let join = thread::Builder::new()
             .name("toloo-storage-broker".to_owned())
@@ -134,7 +141,12 @@ impl StorageBrokerHandle {
         Ok(Self {
             tx,
             join: Arc::new(Mutex::new(Some(join))),
+            metrics,
         })
+    }
+
+    pub fn metrics_handle(&self) -> Option<Arc<Metrics>> {
+        self.metrics.clone()
     }
 
     /// Open persistent storage paths and start the broker thread using the
@@ -309,6 +321,21 @@ impl StorageBrokerHandle {
         reply_rx.recv().map_err(|_| BrokerError::Stopped)
     }
 
+    /// Prepare metadata/path for worker-side raw archive streaming.
+    pub fn prepare_raw_chunk(
+        &self,
+        request: RoomChunkRequest,
+    ) -> Result<Option<RawChunkPlan>, BrokerError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(StorageCommand::PrepareRawChunk {
+                request,
+                reply: reply_tx,
+            })
+            .map_err(|_| BrokerError::Stopped)?;
+        reply_rx.recv().map_err(|_| BrokerError::Stopped)?
+    }
+
     /// Record network-level byte/frame counters without blocking workers.
     pub fn record_network(&self, rx_bytes: u64, tx_bytes: u64, frames: u64) {
         let _ = self.tx.try_send(StorageCommand::Network {
@@ -378,13 +405,10 @@ fn broker_loop(mut engine: RelayEngine, rx: Receiver<StorageCommand>) {
                 now_ms,
                 reply,
             } => {
-                let outcomes = envelopes
-                    .iter()
-                    .map(|bytes| {
-                        engine
-                            .accept_envelope(bytes, now_ms)
-                            .map_err(|error| error.to_string())
-                    })
+                let outcomes = engine
+                    .accept_batch(&envelopes, now_ms)
+                    .into_iter()
+                    .map(|result| result.map_err(|error| error.to_string()))
                     .collect();
                 let _ = reply.send(outcomes);
             }
@@ -440,6 +464,12 @@ fn broker_loop(mut engine: RelayEngine, rx: Receiver<StorageCommand>) {
             }
             StorageCommand::RawChunk { request, reply } => {
                 let result = engine.raw_chunk_frames(&request).map_err(BrokerError::from);
+                let _ = reply.send(result);
+            }
+            StorageCommand::PrepareRawChunk { request, reply } => {
+                let result = engine
+                    .prepare_raw_chunk(&request)
+                    .map_err(BrokerError::from);
                 let _ = reply.send(result);
             }
             StorageCommand::Compact { now_ms, reply } => {
