@@ -296,6 +296,12 @@ impl ProxyReplayGuard {
         self.filter
             .check_and_insert(digest.as_bytes(), now_ms / 1000)
     }
+
+    /// Record a Noise_IKpsk2 Flight-1 ephemeral public key in the same 60s
+    /// Bloom window used for ProxyDial nonces.
+    pub fn check_ephemeral_key(&mut self, ephemeral: &[u8; 32], now_ms: u64) -> bool {
+        self.filter.check_and_insert(ephemeral, now_ms / 1000)
+    }
 }
 
 /// Whether an IP address is globally routable (anti-SSRF predicate).
