@@ -127,6 +127,9 @@ fn bootstrap_identity_and_message_roundtrip_over_native_tcp() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     drop(listener);
+    let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    drop(ws_listener);
 
     let keygen = Command::new(server_exe)
         .args([
@@ -151,7 +154,7 @@ fn bootstrap_identity_and_message_roundtrip_over_native_tcp() {
     fs::write(
         &config_path,
         format!(
-            "[node]\nenabled = true\nlisten_tcp = \"127.0.0.1:{port}\"\nworkers = 2\npool_path = \"{}\"\nmax_pool_bytes = 4194304\n",
+            "[node]\nenabled = true\nlisten_tcp = \"127.0.0.1:{port}\"\nlisten_ws = \"127.0.0.1:{ws_port}\"\nworkers = 2\npool_path = \"{}\"\nmax_pool_bytes = 4194304\n",
             pool_path.display()
         ),
     )
@@ -231,6 +234,30 @@ fn bootstrap_identity_and_message_roundtrip_over_native_tcp() {
         .expect("stored envelope is not a text message");
     assert_eq!(message.text, "hello from bootstrap wire");
     assert_eq!(message.sender_pk, state.identity().public_key);
+
+    // Verify the WebSocket ingress as well (used as a port-80 fallback).
+    let mut ws_client = NodeClient::connect_websocket(
+        &relay_uri,
+        &format!("ws://127.0.0.1:{ws_port}"),
+        &state.seed,
+        state.device_id,
+    )
+    .unwrap();
+    assert_eq!(ws_client.transport_label(), "websocket");
+    let ws_hello = ws_client.hello().unwrap();
+    assert_eq!(ws_hello.api_version, toloo::api::TOLOO_API_VERSION);
+    let (ws_message_bytes, ws_message_eid) =
+        build_message_envelope(&state, channel.room_id, "hello from websocket", now_ms()).unwrap();
+    ws_client.send_envelope(&ws_message_bytes).unwrap();
+    let ws_history = ws_client.room_history(&channel.room_id, 16).unwrap();
+    let ws_record = ws_history
+        .iter()
+        .find(|record| record.eid == ws_message_eid)
+        .expect("websocket message was not returned by room history");
+    let ws_message = parse_wire_message(&ws_record.bytes)
+        .unwrap()
+        .expect("stored websocket envelope is not a text message");
+    assert_eq!(ws_message.text, "hello from websocket");
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -5,12 +5,15 @@
 //! catalog threads to update previews/unread counts, and resolves author
 //! Identity envelopes into profiles.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bootstrap::{
     BOOTSTRAP_CHANNELS, BOOTSTRAP_RELAY_HOST, BOOTSTRAP_RELAY_PORT, BOOTSTRAP_RELAY_URI,
+    BOOTSTRAP_RELAY_WS_URL,
 };
 use crate::client::bootstrap_state::BootstrapState;
 use crate::client::bootstrap_wire::{
@@ -20,6 +23,7 @@ use crate::client::bootstrap_wire::{
 use crate::client::node::NodeClient;
 use crate::protocol::envelope::statement_stream_id;
 use crate::protocol::types::TYPE_IDENTITY;
+use crate::transport::proxy::{ProxyEndpoint, ProxyScheme};
 
 const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(120);
@@ -30,6 +34,59 @@ const HISTORY_ACTIVE_LIMIT: u16 = 64;
 const HISTORY_BACKGROUND_LIMIT: u16 = 8;
 
 type HistorySignature = ([u8; 32], u64, usize);
+
+static VERBOSE: AtomicBool = AtomicBool::new(false);
+static PROXY_ENDPOINTS: RwLock<Vec<ProxyEndpoint>> = RwLock::new(Vec::new());
+
+/// Enable verbose bootstrap transport diagnostics from the CLI.
+pub fn set_bootstrap_verbose(enabled: bool) {
+    VERBOSE.store(enabled, Ordering::Relaxed);
+}
+
+/// Install configured `--proxy-list` endpoints for bootstrap dialing.
+pub fn set_bootstrap_proxy_endpoints(endpoints: Vec<ProxyEndpoint>) {
+    if let Ok(mut guard) = PROXY_ENDPOINTS.write() {
+        *guard = endpoints;
+    }
+}
+
+fn bootstrap_verbose() -> bool {
+    VERBOSE.load(Ordering::Relaxed)
+}
+
+fn configured_proxies() -> Vec<ProxyEndpoint> {
+    PROXY_ENDPOINTS
+        .read()
+        .map(|guard| {
+            guard
+                .iter()
+                .filter(|endpoint| endpoint.scheme != ProxyScheme::Direct)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+enum ConnectAttempt {
+    WebSocket { base: String },
+    Proxy { endpoint: ProxyEndpoint },
+    Native,
+}
+
+impl ConnectAttempt {
+    fn label(&self) -> String {
+        match self {
+            Self::WebSocket { base } => format!("websocket {base}"),
+            Self::Proxy { endpoint } => format!(
+                "{}://{}:{}",
+                endpoint.scheme.name(),
+                endpoint.host,
+                endpoint.port
+            ),
+            Self::Native => format!("native-tcp {BOOTSTRAP_RELAY_HOST}:{BOOTSTRAP_RELAY_PORT}"),
+        }
+    }
+}
 
 /// Commands sent from the GPUI view to the bootstrap network worker.
 #[derive(Clone, Debug)]
@@ -79,6 +136,7 @@ struct Worker {
     seen_streams: BTreeSet<[u8; 32]>,
     profiles: BTreeMap<[u8; 32], WireProfile>,
     profile_attempts: BTreeMap<[u8; 32], Instant>,
+    pending_profiles: VecDeque<[u8; 32]>,
     last_active_poll: Instant,
     last_background_poll: Instant,
     last_connect_attempt: Instant,
@@ -90,10 +148,12 @@ impl Worker {
     }
 
     fn status(&self, label: impl Into<String>, detail: impl Into<String>) {
-        self.send(BootstrapEvent::Status {
-            label: label.into(),
-            detail: detail.into(),
-        });
+        let label = label.into();
+        let detail = detail.into();
+        if bootstrap_verbose() {
+            eprintln!("toloo bootstrap: status {label}: {detail}");
+        }
+        self.send(BootstrapEvent::Status { label, detail });
     }
 
     fn error(&self, message: impl Into<String>) {
@@ -102,34 +162,78 @@ impl Worker {
         self.send(BootstrapEvent::Error(message));
     }
 
+    fn log(&self, message: impl AsRef<str>) {
+        if bootstrap_verbose() {
+            eprintln!("toloo bootstrap: {}", message.as_ref());
+        }
+    }
+
     fn local_public_key(&self) -> [u8; 32] {
         self.state.identity().public_key
     }
 
-    fn ensure_connected(&mut self) -> Result<(), String> {
-        if self.client.is_some() {
-            return Ok(());
+    fn open_client(&self, attempt: &ConnectAttempt) -> Result<NodeClient, String> {
+        match attempt {
+            ConnectAttempt::WebSocket { base } => NodeClient::connect_websocket(
+                BOOTSTRAP_RELAY_URI,
+                base,
+                &self.state.seed,
+                self.state.device_id,
+            ),
+            ConnectAttempt::Proxy { endpoint } => NodeClient::connect_via_proxy(
+                BOOTSTRAP_RELAY_URI,
+                &self.state.seed,
+                self.state.device_id,
+                endpoint,
+            ),
+            ConnectAttempt::Native => {
+                NodeClient::connect(BOOTSTRAP_RELAY_URI, &self.state.seed, self.state.device_id)
+            }
         }
-        self.status(
-            "Connecting",
-            format!("DE relay {BOOTSTRAP_RELAY_HOST}:{BOOTSTRAP_RELAY_PORT}"),
-        );
-        let mut client =
-            NodeClient::connect(BOOTSTRAP_RELAY_URI, &self.state.seed, self.state.device_id)?;
+    }
+
+    fn bootstrap_session(
+        &mut self,
+        client: &mut NodeClient,
+    ) -> Result<crate::api::hello::Hello, String> {
+        let label = client.transport_label();
+        let started = Instant::now();
+        self.log(format!(
+            "[{label}] Noise transport established; exchanging API Hello"
+        ));
         let peer = client.hello()?;
+        self.log(format!(
+            "[{label}] Hello negotiated: API v{} relay {} ({} ms)",
+            peer.api_version,
+            peer.software_version,
+            started.elapsed().as_millis()
+        ));
         self.status(
-            "Online",
+            "Registering",
             format!(
-                "Noise_IKpsk2 · API v{} · relay {}",
-                peer.api_version, peer.software_version
+                "Noise_IKpsk2 · API v{} · {} · registering identity…",
+                peer.api_version, label
             ),
         );
-
         let (identity_bytes, identity_eid, _handle) = build_identity_envelope(&self.state)?;
+        self.log(format!(
+            "[{label}] sending Identity envelope {}",
+            crate::api::encode_hex(&identity_eid)
+        ));
         client.send_envelope(&identity_bytes)?;
         let identity = self.state.identity();
         let stream = statement_stream_id(identity.public_key, TYPE_IDENTITY);
+        let history_started = Instant::now();
+        self.log(format!(
+            "[{label}] verifying identity via RoomHistory (stream {})",
+            crate::api::encode_hex(&stream)
+        ));
         let history = client.room_history(&stream, 1)?;
+        self.log(format!(
+            "[{label}] identity RoomHistory returned {} records ({} ms)",
+            history.len(),
+            history_started.elapsed().as_millis()
+        ));
         let accepted = history.iter().any(|record| record.eid == identity_eid);
         let profile = WireProfile::from_state(&self.state);
         self.profiles.insert(profile.public_key, profile.clone());
@@ -141,20 +245,100 @@ impl Worker {
         if !accepted {
             return Err("relay did not return the registered identity envelope".to_owned());
         }
-        self.client = Some(client);
-        // Re-hydrate UI histories after a reconnect.
-        self.seen_streams.clear();
-        self.history_signatures.clear();
-        let now = Instant::now();
-        self.last_active_poll = now - ACTIVE_POLL_INTERVAL;
-        self.last_background_poll = now - BACKGROUND_POLL_INTERVAL;
-        Ok(())
+        Ok(peer)
+    }
+
+    fn ensure_connected(&mut self) -> Result<(), String> {
+        if self.client.is_some() {
+            return Ok(());
+        }
+        self.status(
+            "Connecting",
+            format!("DE relay {BOOTSTRAP_RELAY_HOST}:{BOOTSTRAP_RELAY_PORT}"),
+        );
+        let ws_base = std::env::var("TOLOO_BOOTSTRAP_WS_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| BOOTSTRAP_RELAY_WS_URL.to_owned());
+        let mut attempts = Vec::new();
+        for endpoint in configured_proxies() {
+            attempts.push(ConnectAttempt::Proxy { endpoint });
+        }
+        attempts.push(ConnectAttempt::WebSocket { base: ws_base });
+        attempts.push(ConnectAttempt::Native);
+        let mut errors = Vec::new();
+        for attempt in attempts {
+            let label = attempt.label();
+            let started = Instant::now();
+            self.log(format!("dialing {label}"));
+            let mut client = match self.open_client(&attempt) {
+                Ok(client) => client,
+                Err(error) => {
+                    self.log(format!(
+                        "{label} failed after {} ms: {error}",
+                        started.elapsed().as_millis()
+                    ));
+                    errors.push(format!("{label}: {error}"));
+                    continue;
+                }
+            };
+            self.log(format!(
+                "{label} Noise handshake completed in {} ms",
+                started.elapsed().as_millis()
+            ));
+            let peer = match self.bootstrap_session(&mut client) {
+                Ok(peer) => peer,
+                Err(error) => {
+                    self.log(format!("{label} bootstrap failed: {error}"));
+                    errors.push(format!("{label}: {error}"));
+                    continue;
+                }
+            };
+            self.client = Some(client);
+            self.seen_streams.clear();
+            self.history_signatures.clear();
+            let active_stream = self.active_stream;
+            let poll_started = Instant::now();
+            self.log(format!(
+                "[{label}] probing active stream {} via RoomHistory",
+                crate::api::encode_hex(&active_stream)
+            ));
+            match self.poll_stream(active_stream, HISTORY_ACTIVE_LIMIT) {
+                Ok(()) => {
+                    self.log(format!(
+                        "[{label}] active stream verified ({} ms), bootstrap ready",
+                        poll_started.elapsed().as_millis()
+                    ));
+                    let now = Instant::now();
+                    self.last_active_poll = now;
+                    self.last_background_poll = now - BACKGROUND_POLL_INTERVAL;
+                    self.last_connect_attempt = now;
+                    self.status(
+                        "Online",
+                        format!(
+                            "Noise_IKpsk2 · API v{} · {label} · relay {}",
+                            peer.api_version, peer.software_version
+                        ),
+                    );
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.client = None;
+                    self.log(format!(
+                        "[{label}] initial active-stream verification failed after {} ms: {error}",
+                        poll_started.elapsed().as_millis()
+                    ));
+                    errors.push(format!("{label} history: {error}"));
+                }
+            }
+        }
+        Err(errors.join(" | "))
     }
 
     fn connection_lost(&mut self, message: impl Into<String>) {
         self.client = None;
         let message = message.into();
-        eprintln!("toloo bootstrap: {message}");
+        eprintln!("toloo bootstrap: connection lost: {message}");
         self.status("Reconnecting", format!("DE relay: {message}"));
     }
 
@@ -236,16 +420,6 @@ impl Worker {
         Ok(())
     }
 
-    fn fetch_profiles(&mut self, public_keys: Vec<[u8; 32]>) -> Result<(), String> {
-        for public_key in public_keys {
-            if self.client.is_none() {
-                break;
-            }
-            self.fetch_profile(public_key)?;
-        }
-        Ok(())
-    }
-
     fn signature(messages: &[WireMessage]) -> HistorySignature {
         match messages.last() {
             Some(last) => (last.eid, last.timestamp_ms, messages.len()),
@@ -264,11 +438,14 @@ impl Worker {
         self.seen_streams.insert(stream_id);
         self.history_signatures.insert(stream_id, signature);
         let unknown = self.collect_unknown_senders(&messages);
+        for public_key in unknown {
+            self.pending_profiles.push_back(public_key);
+        }
         self.send(BootstrapEvent::History {
             stream_id,
             messages,
         });
-        self.fetch_profiles(unknown)
+        Ok(())
     }
 
     fn send_and_emit(&mut self, stream_id: [u8; 32], text: String) {
@@ -308,15 +485,15 @@ impl Worker {
                 self.seen_streams.insert(stream_id);
                 self.history_signatures.insert(stream_id, signature);
                 let unknown = self.collect_unknown_senders(&messages);
+                for public_key in unknown {
+                    self.pending_profiles.push_back(public_key);
+                }
                 self.send(BootstrapEvent::Sent {
                     stream_id,
                     eid,
                     accepted,
                     messages,
                 });
-                if let Err(error) = self.fetch_profiles(unknown) {
-                    self.connection_lost(error);
-                }
             }
             Err(error) => self.connection_lost(format!("verify failed: {error}")),
         }
@@ -363,6 +540,7 @@ impl Worker {
             if now.duration_since(self.last_connect_attempt) >= RECONNECT_RETRY_INTERVAL {
                 self.last_connect_attempt = now;
                 if let Err(error) = self.ensure_connected() {
+                    self.log(format!("bootstrap attempt failed: {error}"));
                     self.status("Offline", format!("Retrying DE relay: {error}"));
                 }
             }
@@ -399,6 +577,14 @@ impl Worker {
                 }
             }
         }
+
+        if let Some(public_key) = self.pending_profiles.pop_front() {
+            if !self.known_or_recent_sender(&public_key)
+                && let Err(error) = self.fetch_profile(public_key)
+            {
+                self.connection_lost(format!("profile lookup failed: {error}"));
+            }
+        }
     }
 }
 
@@ -423,6 +609,13 @@ pub fn spawn_bootstrap_worker(
                 .iter()
                 .map(|channel| channel.room_id)
                 .collect::<BTreeSet<_>>();
+            if bootstrap_verbose() {
+                eprintln!(
+                    "toloo bootstrap: state loaded public_key={} handle={}",
+                    state.public_key_hex(),
+                    state.handle
+                );
+            }
             let mut worker = Worker {
                 state,
                 events: event_tx,
@@ -434,6 +627,7 @@ pub fn spawn_bootstrap_worker(
                 seen_streams: BTreeSet::new(),
                 profiles: BTreeMap::new(),
                 profile_attempts: BTreeMap::new(),
+                pending_profiles: VecDeque::new(),
                 last_active_poll: Instant::now() - ACTIVE_POLL_INTERVAL,
                 last_background_poll: Instant::now() - BACKGROUND_POLL_INTERVAL,
                 last_connect_attempt: Instant::now() - RECONNECT_RETRY_INTERVAL,

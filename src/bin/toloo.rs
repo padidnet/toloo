@@ -102,6 +102,7 @@ mod cli {
             eprintln!("toloo: mock={}", cli.mock);
         }
 
+        toloo::client::bootstrap_worker::set_bootstrap_verbose(cli.verbose > 0);
         if let Some(proxy_path) = &cli.proxy_list {
             let proxies = toloo::transport::ProxyList::load(proxy_path).map_err(|error| {
                 format!("cannot load proxy list {}: {error}", proxy_path.display())
@@ -113,6 +114,7 @@ mod cli {
                     proxies.len()
                 );
             }
+            toloo::client::bootstrap_worker::set_bootstrap_proxy_endpoints(proxies.endpoints);
         }
 
         if cli.mock {

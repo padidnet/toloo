@@ -8,6 +8,9 @@
 /// Hard-coded DE test relay invite URI (native Stealth TCP on port 55501).
 pub const BOOTSTRAP_RELAY_URI: &str = "toloo://relay/138.199.236.120:55501?pk=wa780RjiLCHuz6blVMK9j2TfPIutNF1dVVEGUKLPnw0&psk=cs23iOv5AXgp9Xy5BrK6GVtAZSZY87mwZTP6BLcPF9g&h=1da774d6,18ad916a,5037ec0c,dcf18c18&s=110,107&j=3,107,291&i1=stun";
 
+/// Fallback Noise-over-WebSocket ingress served through HTTP port 80.
+pub const BOOTSTRAP_RELAY_WS_URL: &str = "ws://138.199.236.120";
+
 /// Remote DE relay host for display.
 pub const BOOTSTRAP_RELAY_HOST: &str = "138.199.236.120";
 /// Remote DE relay TCP port for display.

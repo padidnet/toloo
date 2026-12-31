@@ -1,15 +1,9 @@
-//! Native Stealth TCP client session for a Toloo relay node.
-//!
-//! The session performs the Noise_IKpsk2 handshake directly (no proxy tunnel
-//! mode byte), exchanges canonical API messages on stream 0, and submits raw
-//! signed envelopes on envelope stream 1.
+//! Native Stealth TCP and Noise-over-WebSocket client sessions for a relay node.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
-
-use snow::TransportState;
 
 use crate::api::hello::{Hello, local_hello, negotiate};
 use crate::api::message::{ApiMessage, decode_message, encode_message};
@@ -21,15 +15,20 @@ use crate::transport::noise::{
     DataPacketBuffer, build_initiator_with_cipher, read_data_packet_with_cipher,
     read_response_packet, write_data_packet_buffered_with_cipher, write_init_packet_with_payload,
 };
+use crate::transport::proxy::ProxyEndpoint;
 use crate::transport::stealth::{
     CipherMode, FRAME_TYPE_DATA, FrameHeader, RelayUri, StealthConfig,
 };
 use crate::transport::tcp::{read_tcp_packet, tcp_length_mask, write_tcp_packet};
+use crate::transport::ws::WebSocket;
+use crate::transport::ws_client::WsNoiseClient;
+use crate::transport::ws_codec::ws_path_for;
 
 /// Transport stream ID used for raw envelope submission (not API stream 0).
 pub const ENVELOPE_STREAM_ID: u16 = 1;
-const IO_TIMEOUT: Duration = Duration::from_secs(10);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
+const IO_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// One assembled envelope returned by a RoomHistory request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,19 +38,39 @@ pub struct RoomHistoryEnvelope {
     pub bytes: Vec<u8>,
 }
 
-/// Synchronous Noise_IKpsk2 native TCP node session.
+enum NodeTransport {
+    Native {
+        stream: TcpStream,
+        transport: snow::TransportState,
+        stealth: StealthConfig,
+        cipher: CipherMode,
+        tcp_mask: u16,
+        buffer: DataPacketBuffer,
+    },
+    WebSocket {
+        ws: WebSocket,
+        session: WsNoiseClient,
+    },
+}
+
+impl NodeTransport {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Native { .. } => "native-tcp",
+            Self::WebSocket { .. } => "websocket",
+        }
+    }
+}
+
+/// Synchronous Noise_IKpsk2 native or WebSocket node session.
 pub struct NodeClient {
-    stream: TcpStream,
-    transport: TransportState,
-    stealth: StealthConfig,
-    cipher: CipherMode,
-    tcp_mask: u16,
-    buffer: DataPacketBuffer,
+    transport: NodeTransport,
+    pending_frames: VecDeque<(FrameHeader, Vec<u8>)>,
     next_request_id: u32,
 }
 
 impl NodeClient {
-    /// Connect and complete both Noise_IKpsk2 handshake flights.
+    /// Connect over direct native Stealth TCP and complete Noise flight 1/2.
     pub fn connect(
         relay_uri: &str,
         local_private_key: &[u8; 32],
@@ -59,9 +78,32 @@ impl NodeClient {
     ) -> Result<Self, String> {
         let relay = RelayUri::parse(relay_uri).map_err(|error| error.to_string())?;
         let stream = connect_tcp(&relay.host, relay.port)?;
+        Self::connect_native_stream(relay, stream, local_private_key, device_id)
+    }
+
+    /// Connect over native Stealth TCP through a SOCKS5/HTTP proxy endpoint.
+    pub fn connect_via_proxy(
+        relay_uri: &str,
+        local_private_key: &[u8; 32],
+        device_id: u64,
+        proxy: &ProxyEndpoint,
+    ) -> Result<Self, String> {
+        let relay = RelayUri::parse(relay_uri).map_err(|error| error.to_string())?;
+        let stream = proxy
+            .connect(&relay.host, relay.port, CONNECT_TIMEOUT.as_millis() as u64)
+            .map_err(|error| format!("proxy {} dial failed: {error}", proxy.canonical_uri()))?;
+        Self::connect_native_stream(relay, stream, local_private_key, device_id)
+    }
+
+    fn connect_native_stream(
+        relay: RelayUri,
+        mut stream: TcpStream,
+        local_private_key: &[u8; 32],
+        device_id: u64,
+    ) -> Result<Self, String> {
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+        let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
 
         let mut handshake = build_initiator_with_cipher(
             local_private_key,
@@ -69,30 +111,80 @@ impl NodeClient {
             &relay.psk,
             relay.cipher,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| format!("noise initiator: {error}"))?;
         let init = write_init_packet_with_payload(&relay.stealth, &mut handshake, device_id, &[])
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("noise first flight: {error}"))?;
         let mask = tcp_length_mask(&relay.stealth);
-        let mut stream = stream;
-        write_tcp_packet(&mut stream, &init, mask).map_err(|error| error.to_string())?;
+        write_tcp_packet(&mut stream, &init, mask)
+            .map_err(|error| format!("handshake send: {}", io_message(&error)))?;
         let response = read_tcp_packet(&mut stream, mask)
-            .map_err(|error| error.to_string())?
+            .map_err(|error| format!("handshake read: {}", io_message(&error)))?
             .ok_or_else(|| "relay closed connection during handshake".to_owned())?;
         read_response_packet(&relay.stealth, &mut handshake, &response)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("noise response: {error}"))?;
         let transport = handshake
             .into_transport_mode()
-            .map_err(|error| error.to_string())?;
-
+            .map_err(|error| format!("noise transport: {error}"))?;
+        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
         Ok(Self {
-            stream,
-            transport,
-            stealth: relay.stealth,
-            cipher: relay.cipher,
-            tcp_mask: mask,
-            buffer: DataPacketBuffer::default(),
+            transport: NodeTransport::Native {
+                stream,
+                transport,
+                stealth: relay.stealth,
+                cipher: relay.cipher,
+                tcp_mask: mask,
+                buffer: DataPacketBuffer::default(),
+            },
+            pending_frames: VecDeque::new(),
             next_request_id: 1,
         })
+    }
+
+    /// Connect over Noise_IKpsk2-on-WebSocket using a plain `ws://` base URL.
+    pub fn connect_websocket(
+        relay_uri: &str,
+        ws_base_url: &str,
+        local_private_key: &[u8; 32],
+        device_id: u64,
+    ) -> Result<Self, String> {
+        let relay = RelayUri::parse(relay_uri).map_err(|error| error.to_string())?;
+        let base = ws_base_url.trim().trim_end_matches('/');
+        let Some(authority) = base.strip_prefix("ws://") else {
+            return Err(format!("unsupported WebSocket base URL `{ws_base_url}`"));
+        };
+        let authority = authority.split('/').next().unwrap_or(authority);
+        let (host, port) = parse_authority(authority)?;
+        let path = ws_path_for(&relay.public_key, &relay.psk);
+        let (mut session, first) =
+            WsNoiseClient::connect_parsed(&relay, Some(base), local_private_key, device_id, &[])
+                .map_err(|error| format!("ws noise initiator: {error}"))?;
+        let stream = connect_tcp(&host, port)?;
+        let mut ws = WebSocket::connect(stream, authority, &path)
+            .map_err(|error| format!("websocket upgrade: {error}"))?;
+        ws.set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+            .map_err(|error| format!("websocket timeout: {error}"))?;
+        ws.send_binary(&first)
+            .map_err(|error| format!("websocket send handshake: {}", io_message(&error)))?;
+        let response = ws
+            .recv_binary()
+            .map_err(|error| format!("websocket read handshake: {}", io_message(&error)))?
+            .ok_or_else(|| "websocket closed during handshake".to_owned())?;
+        session
+            .accept_handshake_response(&response)
+            .map_err(|error| format!("ws noise response: {error}"))?;
+        ws.set_read_timeout(Some(IO_TIMEOUT))
+            .map_err(|error| format!("websocket timeout: {error}"))?;
+        Ok(Self {
+            transport: NodeTransport::WebSocket { ws, session },
+            pending_frames: VecDeque::new(),
+            next_request_id: 1,
+        })
+    }
+
+    /// Transport name for verbose diagnostics.
+    pub fn transport_label(&self) -> &'static str {
+        self.transport.label()
     }
 
     /// Exchange API Hello with the relay and verify protocol compatibility.
@@ -225,38 +317,117 @@ impl NodeClient {
             flags: 0,
             reserved: 0,
         };
-        let mut buffer = std::mem::take(&mut self.buffer);
-        let packet = write_data_packet_buffered_with_cipher(
-            &self.stealth,
-            self.cipher,
-            &mut self.transport,
-            &header,
-            payload,
-            &mut buffer,
-        )
-        .map_err(|error| error.to_string())?;
-        let result = write_tcp_packet(&mut self.stream, packet, self.tcp_mask)
-            .map_err(|error| error.to_string());
-        self.buffer = buffer;
-        result
+        match &mut self.transport {
+            NodeTransport::Native {
+                stream,
+                transport,
+                stealth,
+                cipher,
+                tcp_mask,
+                buffer,
+            } => {
+                let mut local_buffer = std::mem::take(buffer);
+                let result = match write_data_packet_buffered_with_cipher(
+                    stealth,
+                    *cipher,
+                    transport,
+                    &header,
+                    payload,
+                    &mut local_buffer,
+                ) {
+                    Ok(packet) => write_tcp_packet(stream, packet, *tcp_mask)
+                        .map_err(|error| format!("frame write: {}", io_message(&error))),
+                    Err(error) => Err(format!("frame seal: {error}")),
+                };
+                *buffer = local_buffer;
+                result
+            }
+            NodeTransport::WebSocket { ws, session } => {
+                let encrypted = session
+                    .seal_frame(frame_type, stream_id, payload)
+                    .map_err(|error| format!("ws frame seal: {error}"))?;
+                ws.send_binary(&encrypted)
+                    .map_err(|error| format!("ws frame write: {}", io_message(&error)))
+            }
+        }
     }
 
     fn recv_frame(&mut self) -> Result<(FrameHeader, Vec<u8>), String> {
-        loop {
-            let packet = read_tcp_packet(&mut self.stream, self.tcp_mask)
-                .map_err(|error| error.to_string())?
-                .ok_or_else(|| "relay closed connection".to_owned())?;
-            let (header, payload) = read_data_packet_with_cipher(
-                &self.stealth,
-                self.cipher,
-                &mut self.transport,
-                &packet,
-            )
-            .map_err(|error| error.to_string())?;
-            if header.frame_type == FRAME_TYPE_DATA {
-                return Ok((header, payload));
-            }
+        if let Some(frame) = self.pending_frames.pop_front() {
+            return Ok(frame);
         }
+        let mut queued = Vec::new();
+        let result = match &mut self.transport {
+            NodeTransport::Native {
+                stream,
+                transport,
+                stealth,
+                cipher,
+                tcp_mask,
+                ..
+            } => loop {
+                let packet = read_tcp_packet(stream, *tcp_mask)
+                    .map_err(|error| format!("frame read: {}", io_message(&error)))?
+                    .ok_or_else(|| "relay closed connection".to_owned())?;
+                let (header, payload) =
+                    read_data_packet_with_cipher(stealth, *cipher, transport, &packet)
+                        .map_err(|error| format!("frame open: {error}"))?;
+                if header.frame_type == FRAME_TYPE_DATA {
+                    break Ok((header, payload));
+                }
+            },
+            NodeTransport::WebSocket { ws, session } => loop {
+                let message = ws
+                    .recv_binary()
+                    .map_err(|error| format!("ws frame read: {}", io_message(&error)))?
+                    .ok_or_else(|| "relay closed connection".to_owned())?;
+                let frames = session
+                    .open_message(&message)
+                    .map_err(|error| format!("ws frame open: {error}"))?;
+                let mut data_frames = frames
+                    .into_iter()
+                    .filter(|(header, _)| header.frame_type == FRAME_TYPE_DATA);
+                if let Some(first) = data_frames.next() {
+                    queued.extend(data_frames);
+                    break Ok(first);
+                }
+            },
+        };
+        for frame in queued {
+            self.pending_frames.push_back(frame);
+        }
+        result
+    }
+}
+
+fn parse_authority(authority: &str) -> Result<(String, u16), String> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest
+            .find(']')
+            .ok_or_else(|| "unclosed IPv6 WebSocket host".to_owned())?;
+        let host = rest[..end].to_owned();
+        let port = rest[end + 1..]
+            .strip_prefix(':')
+            .and_then(|port| port.parse::<u16>().ok())
+            .unwrap_or(80);
+        return Ok((host, port));
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => Ok((
+            host.to_owned(),
+            port.parse::<u16>()
+                .map_err(|_| format!("invalid WebSocket port `{port}`"))?,
+        )),
+        _ => Ok((authority.to_owned(), 80)),
+    }
+}
+
+fn io_message(error: &io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            format!("timed out after {}s ({error})", IO_TIMEOUT.as_secs())
+        }
+        _ => error.to_string(),
     }
 }
 
