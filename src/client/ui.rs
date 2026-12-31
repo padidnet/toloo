@@ -22,6 +22,7 @@ use gpui_kit::{
 
 use crate::api::sparks::{EARNED_HOLD_MS, SparksError, SparksWalletDelta, SparksWalletSnapshot};
 use crate::client::badges::{AFFILIATE_MINI_BADGE_SVG, badge_color, badge_svg};
+use crate::client::data::MessageMedia;
 use crate::client::media::ThumbhashCache;
 use crate::client::sparks::ClientSparks;
 use crate::client::store::ChatStore;
@@ -178,6 +179,24 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         if self.store.set_identity_kind(kind) {
+            cx.notify();
+        }
+    }
+
+    /// Update one message to exercise unified Message/attachment rendering.
+    pub fn set_message_media(
+        &mut self,
+        room_index: usize,
+        message_id: u64,
+        media: Option<MessageMedia>,
+        caption: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = self.store.set_message_media(room_index, message_id, media);
+        if let Some(caption) = caption {
+            changed |= self.store.set_message_text(room_index, message_id, caption);
+        }
+        if changed {
             cx.notify();
         }
     }

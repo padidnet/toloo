@@ -248,17 +248,18 @@ EVENT flags (`u16` at offset `0x0002`):
 
 Flag combinations:
 
-- `HAS_REPLY` is valid only for `Message`, `Sticker`, `Location`, `ContactCard`,
-  and `Poll`. It MUST NOT appear on the outer `Private` wrapper.
+- `HAS_REPLY` is valid only for `Message` (`0x0002`). It MUST NOT appear on
+  the outer `Private` wrapper.
 - `BURN_AFTER_READ` MUST NOT appear in an outer EVENT header. It is valid only
-  in the 5-byte inner header of `Private`, and requires `burn_after_sec > 0`.
+  in the 6-byte inner header of `Private`, and requires `burn_after_sec > 0`.
 - `SPONSORED` is valid only on `Message` (EVENT type `0x0002`) when
   `sig_depth2` is nonzero.
 - `AD_SPONSORED` (`0x20`) is valid only on `Message` and leaves the UI and
   MediaAttachment layout identical except for the “Ad / Sponsored” badge.
   Private/allowlisted relays may reject it with one bit test
   (`flags & 0x0020 != 0`).
-- `CallSignal` (`EVENT` type `0x000A`) MUST set `EPHEMERAL_NO_STORE`.
+- `CallSignal` (`EVENT` type `0x0006`) MUST set `EPHEMERAL_NO_STORE`; when
+  wrapped inside `Private`, both `inner_flags` and outer Private flags MUST set it.
 - `HAS_REPLY` on an `EVENT` media album is valid only with `group_index == 0`.
 
 ```text
@@ -314,9 +315,8 @@ Validation rules:
   - Depth 1: `sig_depth2 == 0`, `sig_depth3 == 0`, `commit_ts_ms == 0`.
   - Depth 2: `sig_depth2 != 0`, `sig_depth3 == 0`, `commit_ts_ms != 0`.
   - Depth 3: `sig_depth2 != 0`, `sig_depth3 != 0`, `commit_ts_ms != 0`.
-  - Public room content types (`Message`, `Reaction`, `Tombstone`, `Sticker`,
-    `Location`, `ContactCard`, `Poll`, `PollVote`) require Depth 2 to enter
-    committed room history. Depth 1 versions are uncommitted drafts retained
+  - Public room content types (`Message`, `Reaction`, `Tombstone`, `PollVote`)
+    require Depth 2 to enter committed room history. Depth 1 versions are uncommitted drafts retained
     for at most `UNCOMMITTED_TTL_MS = 300_000` ms.
 - Private events (type Private):
   - `channel_id` MUST be 0.
@@ -358,6 +358,8 @@ public key from the X25519 pair.
 ### 4.3 Private wrapper (`EVENT` type `0x0001`)
 
 `Private` wraps an inner EVENT payload inside ChaCha20-Poly1305 encryption.
+All DM interactions (`Message`, `Reaction`, `Tombstone`, `PollVote`, and 1-on-1
+`CallSignal`) MUST be wrapped inside `0x0001 Private` when sent in a DM.
 
 ```text
 Private payload:
@@ -373,39 +375,37 @@ Offset  Size  Field             Type        Description
 ──────────────────────────────────────────────────────────────────────────────
 ```
 
-Decrypted plaintext layout:
+Decrypted plaintext layout (6-byte inner header):
 
 ```text
 Offset  Size  Field             Type        Description
 ──────────────────────────────────────────────────────────────────────────────
 +0x00   2 B   inner_event_type  u16 (LE)    EVENT type >= 0x0002; Private
                                            nesting is invalid
-+0x02   1 B   inner_flags       u8          EVENT flag bits (Section 4.2);
-                                           BURN_AFTER_READ permitted here
-+0x03   2 B   burn_after_sec    u16 (LE)    >0 iff BURN_AFTER_READ is set
-+0x05   ...   inner_payload     [u8]        Exact payload for inner type
++0x02   2 B   inner_flags       u16 (LE)    Matches outer EVENT.flags bit-for-bit;
+                                           BURN_AFTER_READ permitted here only
++0x04   2 B   burn_after_sec    u16 (LE)    >0 iff BURN_AFTER_READ is set
++0x06   ...   inner_payload     [u8]        Exact payload for inner type
 ──────────────────────────────────────────────────────────────────────────────
 ```
 
-Limits:
+Limits and rules:
 
-- Max decrypted plaintext: `3,720` bytes = 5-byte inner header + 3,715-byte
-  inner payload.
-- `MAX_PRIVATE_INNER_BYTES = 3,715`.
-- Plain UTF-8 `Message` text inside Private max: `3,711` bytes
-  (4-byte Message framing + text).
-- Key derivation:
-  - `shared = X25519(sender_priv, recipient_pub)` (commutative)
-  - `key = BLAKE3_KDF("toloo-v1-dm" || shared || salt)`
-  - Nonce = first 12 bytes of `salt`.
-- Rotating DM tag used in `room_or_tag`:
-  - `day_epoch = timestamp_ms / 86_400_000`
-  - `tag = BLAKE3(pair_key || day_epoch_le)[0..8] || [0u8; 24]`
-- Outer `room_or_tag` for Private MUST equal the rotating tag; outer
-  `sig_depth2` and `commit_ts_ms` MUST be zero.
-- Inner `inner_event_type` MUST be a valid EVENT type other than Private.
-- `BURN_AFTER_READ` is valid only in `inner_flags` and requires
-  `burn_after_sec > 0`; when the bit is clear, `burn_after_sec` MUST be 0.
+- Max decrypted plaintext: `3,720` bytes = 6-byte inner header + 3,714-byte
+  inner payload. `MAX_PRIVATE_INNER_BYTES = 3,714`.
+- Plain UTF-8 `Message` text inside Private max: `3,710` bytes (4-byte minimal
+  Message framing + text).
+- `BURN_AFTER_READ` (`0x0008`) is valid only in `inner_flags` when
+  `burn_after_sec > 0`; it is invalid on the outer Private header.
+- `SPONSORED` is invalid in Private. `AD_SPONSORED` follows Message rules.
+- When wrapping `0x0006 CallSignal` inside `Private`, clients MUST set
+  `EPHEMERAL_NO_STORE` (`0x0004`) on BOTH `inner_flags` and the outer Private
+  flags so relays forward encrypted WebRTC signaling in RAM without persisting
+  SDP/ICE payloads.
+- Rotating DM tags accept the `day_epoch - 1`, `day_epoch`, and `day_epoch + 1`
+  candidates (`MAX_FUTURE_SKEW_MS = 300,000`) to prevent midnight clock-skew
+  drops. Outer `room_or_tag` MUST match one candidate tag.
+- Outer `sig_depth2` and `commit_ts_ms` MUST be zero.
 
 ### 4.4 REPORT profile
 
@@ -473,7 +473,8 @@ Offset  Size  Field             Type        Description
                                            kind 0x01 = eid (32 B)
                                            kind 0x02 = Ed25519 public key (32 B)
                                            kind 0x03 = room_pk (32 B)
-                                           kind 0x04 = custom opaque bytes
+                                           kind 0x04 = asset_hash (32 B)
+                                           kind 0x05 = custom opaque bytes
 +..     2 B   description_len   u16 (LE)    UTF-8 description length
 +..     ...   description       utf8        Human-readable description
 +..     2 B   evidence_count    u16 (LE)    Number of evidence blobs
@@ -487,757 +488,372 @@ The type-specific tail fields are defined in Section 5.6.
 ## 5. Type registry and payload schemas
 
 All variable-length payloads are packed contiguously in the listed order.
-Absent optional fields are omitted; any length prefix is in bytes.
+Absent optional fields are omitted; lengths are byte lengths.
 
 ### 5.1 USER (type range `0x0100..=0x01FF`)
 
-Authority: `signer_pk` is the user's identity key. State is revisioned; only
-the highest valid revision per `(type, signer_pk)` is current.
+Authority: `signer_pk` is the user identity key. State is revisioned.
 
-#### `0x0101` UserMeta
+#### `0x0101` Identity
+
+Consolidates the former UserMeta and Identity types on the 114-byte signed
+statement header (Section 4.1), with `type = 0x0101` and `signature` as the
+Depth 1 user signature.
 
 ```text
 Payload:
-Offset  Size  Field             Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   1 B   name_len          u8          Display-name UTF-8 length
-+0x01   ...   display_name      utf8        Display name
-+..     32 B  enc_pk            [u8; 32]    X25519 public key for Private DMs
-+..     1 B   has_avatar        u8          0 or 1
-+..     ...   avatar            [32+AssetSource] present if has_avatar == 1:
-                                           blake3_hash [u8; 32] followed by
-                                           AssetSource
-+..     1 B   meta_count        u8          Number of extra metadata entries
-+..     ...   meta_entries      repeated    [key_len u8, key_utf8,
-                                             value_len u16 LE, value_utf8]
-──────────────────────────────────────────────────────────────────────────────
++0x00  1 B   kind             u8                0x00 Standard .. 0x05 Unofficial
++..    ...   badge            VerificationBadge Section 6.5 (2 B if unverified)
++..    1 B   handle_len       u8                1..=64
++..    ...   handle           utf8
++..    ...   profile          EntityProfile    Section 6.4
++..    32 B  enc_pk           [u8; 32]          X25519 public key for Private DMs
++..    1 B   meta_count       u8
++..    ...   meta_entries     repeated          [key_len u8, key_utf8,
+                                                  value_len u16 LE, value_utf8]
 ```
-
-A UserMeta carries:
-
-- `enc_pk`: the user's long-lived X25519 public key, required so other users
-  can create Private envelopes to this identity.
-- `display_name`: max 255 UTF-8 bytes.
-- `avatar`: BLAKE3 hash of the image bytes plus ranked `AssetSource` mirrors.
-  Image bytes are fetched out of band; max avatar size is 256 KiB and max
-  dimensions 256×256 px.
-- `meta_entries`: arbitrary string key/value profile metadata (for example
-  bio, pronouns, website), bounded only by the 4,096-byte class ceiling.
 
 #### `0x0102` UserStatus
 
-Latest-wins personal status/story pin.
-
 ```text
 Payload:
-Offset  Size  Field             Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   8 B   expires_at_ms     u64 (LE)    0 = no expiry; otherwise local
-                                           display expiry in Unix ms
-+0x08   ...   text              Text        Shared Text primitive (Section 6.1)
-+..     1 B   has_media         u8          0 or 1
-+..     ...   media             [32+AssetSource] present if has_media == 1:
-                                           blake3_hash [u8; 32] followed by
-                                           AssetSource
-──────────────────────────────────────────────────────────────────────────────
++0x00  8 B   expires_at_ms    u64 (LE)   0 = no expiry
++0x08  ...   body             Text       Section 6.1
++..    1 B   has_media        u8         0 or 1
++..    ...   media            MediaAttachment present iff has_media == 1
 ```
-
-A user has at most one current `UserStatus` per revision chain. Expired statuses
-are hidden locally after `expires_at_ms`. A sequence of personal posts is a
-personal room (ordinary ROOM class with the user's authority key), not a
-UserStatus stream.
-
-#### `0x0103` Identity
-
-Full self-signed profile snapshot with optional Depth-2 `IdentityIssuer`
-verification and Depth-3 organization affiliation overlay. Fixed header
-(327 bytes including shell) followed by variable profile bytes:
-
-```text
-0x0000  2 B   type_id                  u16 (LE)  0x0103
-0x0002  32 B  subject_pk               [u8; 32]  User Ed25519 identity key
-0x0022  8 B   sequence                 u64 (LE)  Monotonic revision
-0x002A  8 B   issued_at_ms             u64 (LE)  Original issuance/renewal anchor
-0x0032  8 B   expires_at_ms            u64 (LE)  Issuer term expiry (0 if unverified)
-0x003A  1 B   kind                     u8        IdentityKind 0x00..=0x05
-0x003B  2 B   max_affiliates           u16 (LE)  Depth-2 parent quota (0 for non-parents)
-0x003D  2 B   affiliate_slot           u16 (LE)  Depth-3 numbered seat
-0x003F  8 B   affiliate_expires_at_ms  u64 (LE)  Depth-3 affiliation expiry
-0x0047  64 B  user_sig                 [u8; 64]  Depth 1: subject signature
-0x0087  32 B  issuer_pk                [u8; 32]  IdentityIssuer key (zero if self-signed)
-0x00A7  64 B  issuer_sig               [u8; 64]  Depth 2: IdentityIssuer cosignature
-0x00E7  32 B  org_pk                   [u8; 32]  Approved parent org key (zero if none)
-0x0107  64 B  org_sig                  [u8; 64]  Depth 3: parent affiliation signature
-0x0147  1 B   handle_len               u8         1..=64
-0x0148  ...   handle                   utf8
-...     2 B   display_name_len         u16 (LE)   0..=256
-...     ...   display_name             utf8
-...     32 B  avatar_hash              [u8; 32]   BLAKE3 of avatar bytes
-```
-
-- `IdentityKind`: `0x00 Standard`, `0x01 Personal`, `0x02 Organization`,
-  `0x03 Community`, `0x04 Government`, `0x05 Unofficial`.
-- Verified kinds (`0x01..=0x05`) grant premium relay access and require an
-  `IdentityIssuer` cosignature. `Standard` is self-signed only.
-- Depth 1 signs `BLAKE3("toloo-identity-user-v1" || core fields)`.
-- Depth 2 signs `BLAKE3("toloo-identity-issuer-v1" || core || user_sig ||
-  issuer_pk || expires_at_ms || max_affiliates)` and requires term
-  `1 year <= expires_at_ms - issued_at_ms <= 5 years`.
-- Depth 3 signs `BLAKE3("toloo-identity-affiliate-v1" || identity_id ||
-  org_pk || affiliate_slot || affiliate_expires_at_ms)`. `identity_id` is
-  `BLAKE3("toloo-identity-id-v1" || leaf identity fields + issuer cosign)`.
-- A Depth-3 parent must itself hold a verified Depth-2 Organization,
-  Community, or Government identity. Validators require
-  `affiliate_slot < parent.max_affiliates` and
-  `affiliate_expires_at_ms <= parent.expires_at_ms`. Reassigning a slot with a
-  newer `issued_at_ms` supersedes the old member; equal/older conflicts are
-  rejected.
-
-Identity cosignature approval is executed by the hard-coded IdentityIssuer
-service; clients can publish a self-signed (`issuer_sig == 0`) draft while a
-central review is pending. No blocked recipient waits on network lookups:
-clients and relays verify the three Ed25519 signatures and quota bounds
-offline.
 
 ### 5.2 TRUST (type range `0x0200..=0x02FF`)
 
-Authority: `signer_pk` is an issuer, attester, or curator. TRUST envelopes are
-signed statements or pointers to signed policy feeds. They do not themselves
-create global bans or scores; receivers apply local trust policy.
-
-#### `0x0201` TrustVouch
+#### `0x0201` TrustVouch / `0x0202` TrustFlag
 
 ```text
 Payload:
-Offset  Size  Field       Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   32 B  target_pk   [u8; 32]    Identity being vouched for
-+0x20   2 B   note_len    u16 (LE)    UTF-8 note length
-+0x22   ...   note_utf8   utf8        Human-readable reason/note
-──────────────────────────────────────────────────────────────────────────────
-```
-
-#### `0x0202` TrustFlag
-
-```text
-Payload:
-Offset  Size  Field       Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   32 B  target_pk   [u8; 32]    Identity being flagged
-+0x20   2 B   note_len    u16 (LE)    UTF-8 note length
-+0x22   ...   note_utf8   utf8        Human-readable reason/note
-──────────────────────────────────────────────────────────────────────────────
++0x00  32 B  target_pk        [u8; 32]
++0x20  ...   note             Text       Shared Text primitive (Section 6.1)
 ```
 
 #### `0x0203` CuratorList
 
-Pointer to an external allowlist/blocklist feed. The feed bytes are not an
-envelope; they are an external UTF-8 JSON document pinned by hash.
-
 ```text
 Payload:
-Offset  Size  Field       Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   1 B   list_kind   u8          0 = block list, 1 = allow list,
-                                       other values invalid
-+0x01   32 B  blake3_hash [u8; 32]    BLAKE3 of the external list file
-+0x21   ...   source      AssetSource 1..=4 mirror URLs for the list file
-──────────────────────────────────────────────────────────────────────────────
++0x00  1 B   list_kind        u8         0 = block list, 1 = allow list
++0x01  ...   source           AssetSource Section 6.3; asset_format = 0x03 Json,
+                                          thumbhash_len = 0, hash = list file hash
 ```
 
-External curator list file (UTF-8 JSON, max 256 KiB):
-
-```json
-{
-  "version": 1,
-  "kind": "block",
-  "updated_at_ms": 1710000000000,
-  "entries": [
-    { "target_pk": "<64 lowercase hex>", "action": "block", "note": "reason" }
-  ]
-}
-```
-
-Clients fetch the list only when they choose to follow that curator. The raw
-file bytes MUST match `blake3_hash` before parsing.
+The external curator list file is UTF-8 JSON, max 256 KiB, verified against
+`source.blake3_hash` before parsing.
 
 #### `0x0204` ModerationAction
 
-Moderator-signed semantic label/takedown action. Uses the signed statement
-profile (`signer_pk` MUST equal the hard-coded Moderator authority). Payload is
-exactly 38 bytes:
+Uses the signed statement profile (`signer_pk` MUST be a trusted Moderator).
+Payload is exactly 38 bytes:
 
 ```text
-+0x00  1 B   target_kind    u8       1=eid, 2=room_id, 3=pubkey, 4=asset_hash
-+0x01  32 B  target         [u8;32]
-+0x21  1 B   action         u8       0=Label, 1=HardBan (Tier-1 only)
-+0x22  2 B   category       u16 LE   0x0001..=0x000F (see moderation table)
-+0x24  2 B   country_code   [u8;2]   ISO alpha-2 only for CourtOrder (0,0 = global)
++0x00  1 B   target_kind      u8        1=eid, 2=room_id, 3=pubkey,
+                                        4=asset_hash, 5=custom opaque (<=32 B)
++0x01  32 B  target           [u8; 32]
++0x21  1 B   action           u8        0=Label, 1=HardBan (Tier-1 only)
++0x22  2 B   category         u16 LE    0x0001..=0x000F
++0x24  2 B   country_code     [u8;2]    ISO alpha-2 only for CourtOrder (0,0=global)
 ```
 
-Categories and tiers:
-
-- **Tier 1 EmergencyPurge (HardBan):** Csam, Terrorism, Ncii, Malware, SelfHarm,
-  Doxxing — globally purged/blocked; never region-overrideable.
-- **Tier 2 LegalTakedown (Label):** Copyright, CourtOrder, Impersonation.
-- **Tier 3 PolicyLabel (Label):** HateSpeech, UnconstitutionalSymbol, Nsfw,
-  GraphicViolence, Gambling, Spam — mapped to client rendering via the bundled
-  regional policy table (`DE/EU` vs `US/Global`) or DirectoryCurator-signed
-  policy updates (`BLAKE3("toloo-moderation-policy-v1" || canonical_payload)`).
-
 ### 5.3 ROOM (type range `0x0300..=0x03FF`)
-
-Authority: `signer_pk` is the room authority key (`room_pk`) or an explicitly
-authorized delegated signer whose authorization is included in the signed
-payload. Room control envelopes are revisioned latest-wins state.
 
 #### `0x0301` RoomMeta
 
 ```text
 Payload:
-Offset  Size  Field             Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   1 B   title_len         u8          UTF-8 title length
-+0x01   ...   title_utf8        utf8        Room title
-+..     1 B   has_icon          u8          0 or 1
-+..     ...   icon              [32+AssetSource] present if has_icon == 1:
-                                           blake3_hash [u8; 32] followed by
-                                           AssetSource
-+..     1 B   channel_count     u8          User channel count
-+..     ...   channels          repeated    [channel_id u16 LE, name_len u8,
-                                             name_utf8] * channel_count
-──────────────────────────────────────────────────────────────────────────────
++0x00  ...   badge            VerificationBadge Section 6.5
++..    ...   profile          EntityProfile    Section 6.4 (title/icon/topic)
++..    1 B   channel_count    u8
++..    ...   channels         repeated [channel_id u16 LE, name_len u8, name_utf8]
 ```
 
-Room creation is the first signed `RoomMeta` (and initial `RoomRules`) for a
-new `room_pk`. `channel_id` values in `channels` MUST be unique and in
-`1..=65535`; channel 0 is reserved for official `RoomAnnounce` messages and is
-not listed as a user channel.
+Channel IDs are unique and in `1..=65535`; channel 0 is reserved.
 
 #### `0x0302` RoomRules
 
 ```text
-Payload:
-Offset  Size  Field             Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   1 B   min_pow_bits      u8          Required public-event PoW bits
-                                           (0..=32; >32 invalid)
-+0x01   2 B   slow_mode_sec     u16 (LE)    Minimum seconds between member
-                                           posts in a channel
-+0x03   4 B   retention_mins    u32 (LE)    Committed event retention;
-                                           0 = relay disk-quota/LRU
-+0x07   1 B   allow_media       u8          0 or 1
-+0x08   1 B   access_mode       u8          0 = Open, 1 = AllowlistOnly
-+0x09   1 B   has_curator       u8          0 or 1
-+0x0A   ...   curator           [32+AssetSource] present if has_curator == 1:
-                                           blake3_hash [u8; 32] followed by
-                                           AssetSource
-──────────────────────────────────────────────────────────────────────────────
++0x00  1 B   min_pow_bits     u8         0..=32
++0x01  2 B   slow_mode_sec    u16 LE
++0x03  4 B   retention_mins   u32 LE     0 = relay disk-quota/LRU
++0x07  1 B   allow_media      u8         0 or 1
++0x08  1 B   access_mode      u8         0 = Open, 1 = AllowlistOnly
++0x09  1 B   has_curator      u8         0 or 1
++0x0A  32 B  curator_pk       [u8;32]    present iff has_curator == 1; references
+                                        the curator's signed 0x0203 CuratorList
 ```
-
-`min_pow_bits > 32` is invalid. `access_mode` values other than 0 or 1 are
-invalid.
 
 #### `0x0303` RoomMember
 
-Membership and moderation role action. Join, leave, ban, unban, and role
-changes are state actions, not chat events.
-
 ```text
-Payload:
-Offset  Size  Field       Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   1 B   action      u8          0x01 = Join, 0x02 = Leave,
-                                       0x03 = Ban, 0x04 = Unban,
-                                       0x05 = SetRole
-+0x01   32 B  target_pk   [u8; 32]    Subject identity
-+0x21   1 B   role        u8          0 = Banned, 1 = Member, 2 = Moderator
-+0x22   2 B   note_len    u16 (LE)    Optional UTF-8 note length
-+0x24   ...   note_utf8   utf8        Optional note
-──────────────────────────────────────────────────────────────────────────────
++0x00  32 B  target_pk        [u8; 32]
++0x20  1 B   member_state     u8         0=None/Left, 1=Banned, 2=Member, 3=Moderator
++0x21  ...   note             Text       Shared Text primitive (Section 6.1)
 ```
 
-Role validation:
-
-- `Join` requires role `Member` or `Moderator`.
-- `Ban` requires role `Banned`.
-- `Unban` requires role `Member`.
-- `SetRole` requires role `Member` or `Moderator`.
-- `Leave` removes the target from the active member set and uses role
-  `Member` only as a wire placeholder.
-
-The latest valid ROOM revision defines the current role set.
+A member may self-leave (`signer_pk == target_pk`, `member_state == 0`) unless
+banned.
 
 #### `0x0304` RoomRotate
 
-Authority rotation within the same room identity.
-
 ```text
-Payload:
-Offset  Size  Field          Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   32 B  new_room_pk    [u8; 32]    New room authority Ed25519 key
-+0x20   2 B   reason_len     u16 (LE)    UTF-8 reason length
-+0x22   ...   reason_utf8    utf8        Reason
-──────────────────────────────────────────────────────────────────────────────
++0x00  32 B  new_room_pk      [u8; 32]
++0x20  ...   reason           Text
 ```
-
-`RoomRotate` is signed by the current `room_pk`; after verification, clients
-continue the same room identity with `new_room_pk`. It is not a room fork.
 
 #### `0x0305` RoomPin
 
 ```text
-Payload:
-Offset  Size  Field        Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   32 B  target_eid   [u8; 32]    Pinned EVENT eid
-+0x20   1 B   pin_action   u8          1 = Pin, 0 = Unpin; other values invalid
-──────────────────────────────────────────────────────────────────────────────
++0x00  32 B  target_eid       [u8; 32]
++0x20  1 B   pin_action       u8         1 = Pin, 0 = Unpin
 ```
 
 #### `0x0306` RoomAnnounce
 
-Official room announcement authored by the room authority key.
-
 ```text
-Payload:
-Offset  Size  Field       Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   2 B   channel_id  u16 (LE)    Announcement channel (0 = official)
-+0x02   ...   body        Text        Shared Text primitive (Section 6.1)
-──────────────────────────────────────────────────────────────────────────────
++0x00  2 B   channel_id       u16 LE
++0x02  ...   body             Text
++..    1 B   has_media        u8
++..    ...   media            MediaAttachment present iff has_media == 1
 ```
-
-Room announcements are ROOM envelopes, not user-authored EVENT messages.
 
 #### `0x0307` RoomFork
 
-A new room identity continues from a point in an existing room.
-
 ```text
-Payload:
-Offset  Size  Field               Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   32 B  original_room_pk    [u8; 32]    Room being forked
-+0x20   32 B  new_room_pk         [u8; 32]    Authority key of the new room
-+0x40   8 B   fork_point_seq      u64 (LE)    Original room control sequence
-                                           used as the fork base (0 = genesis)
-+0x48   32 B  fork_point_eid      [u8; 32]    Anchor eid; zero if fork base is a
-                                           control sequence root
-+0x68   2 B   reason_len          u16 (LE)    UTF-8 reason length
-+0x6A   ...   reason_utf8         utf8        Reason
-──────────────────────────────────────────────────────────────────────────────
++0x00  32 B  original_room_pk [u8; 32]
++0x20  32 B  new_room_pk      [u8; 32]
++0x40  8 B   fork_point_seq   u64 LE
++0x48  32 B  fork_point_eid   [u8; 32]
++0x68  ...   reason           Text
 ```
-
-`RoomFork` is signed by `new_room_pk`. It is a lineage claim, not permission
-from the original room; clients decide whether to follow a fork. The original
-room remains valid.
 
 #### `0x0308` RoomStateCheckpoint
 
-Compact signed control-state snapshot for catch-up and partition recovery.
-
-```text
-Payload:
-Offset  Size  Field          Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   8 B   state_seq      u64 (LE)    Room control sequence
-+0x08   32 B  state_root     [u8; 32]    Merkle root over room control state
-+0x28   32 B  members_root   [u8; 32]    Merkle root over membership state
-+0x48   32 B  rules_hash     [u8; 32]    BLAKE3 of current RoomRules payload
-+0x68   8 B   watermark_ts   u64 (LE)    Latest room-internal commit time
-──────────────────────────────────────────────────────────────────────────────
-```
-
-A checkpoint lets a peer fetch missing control objects instead of replaying
-all history; receivers still verify every signed control envelope they use.
+`[state_seq u64 LE][state_root 32][members_root 32][rules_hash 32]
+[watermark_ts u64 LE]` = 112 bytes. `state_root` commits the current RoomMeta,
+RoomRules, RoomMember, and RoomPin control state.
 
 ### 5.4 EVENT (type range `0x0001..=0x00FF`)
 
-Authority and lifecycle are defined in Section 4.2. EVENT payloads are
-append-only interactions.
-
-#### Event type table
+Six orthogonal core EVENT types:
 
 | Type ID | Name | Payload summary |
 | --- | --- | --- |
 | `0x0001` | Private | Encrypted wrapper around an inner EVENT (Section 4.3) |
-| `0x0002` | Message | Text plus optional media attachment/album |
+| `0x0002` | Message | Text/caption plus optional unified Attachment union |
 | `0x0003` | Reaction | Target eid plus emoji/custom AssetSource |
 | `0x0004` | Tombstone | Retracted/deleted target eid |
-| `0x0005` | Sticker | Emoji fallback plus AssetSource |
-| `0x0006` | Location | Static coordinates plus label |
-| `0x0007` | ContactCard | Shared identity contact card |
-| `0x0008` | Poll | Question plus 2–10 options |
-| `0x0009` | PollVote | Target poll eid plus option index |
-| `0x000A` | CallSignal | Ephemeral call signaling payload |
+| `0x0005` | PollVote | Target Poll Message eid plus option index |
+| `0x0006` | CallSignal | Ephemeral WebRTC signaling payload |
+
+Core types end at `0x0006`; dynamic registry types begin at `0x0007`.
 
 #### `0x0002` Message
 
-```text
-Payload:
-Offset  Size  Field             Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   ...   reply_header      [36]        Present iff HAS_REPLY flag is set:
-                                           target_eid [32], quote_offset u16,
-                                           quote_len u16
-+..     ...   body              Text        Message body or album caption
-+..     1 B   has_media         u8          0 = text-only; 1 = attachment follows
-+..     ...   attachment        [..]        Present iff has_media == 1:
-──────────────────────────────────────────────────────────────────────────────
-```
-
-Attachment layout (when `has_media == 1`):
-
-```text
-Offset  Size  Field             Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   1 B   media_kind        u8          0x01 Photo, 0x02 Video/GIF,
-                                           0x03 Audio, 0x04 Document
-+0x01   1 B   group_index       u8          0..=9
-+0x02   1 B   group_total       u8          1..=10
-+0x03   2 B   width             u16 (LE)    Pixels (0 if not applicable)
-+0x05   2 B   height            u16 (LE)    Pixels (0 if not applicable)
-+0x07   2 B   duration_sec      u16 (LE)    Seconds (0 if not applicable)
-+0x09   8 B   byte_size         u64 (LE)    Exact expected file size across
-                                           all mirrors
-+0x11   32 B  blake3_hash       [u8; 32]    BLAKE3 of file bytes
-+0x31   32 B  media_key         [u8; 32]    Optional ChaCha20-Poly1305 key;
-                                           zero if public
-+0x51   25 B  thumbhash         [u8; 25]    Instant blurry preview
-+0x6A   ...   source            AssetSource 1..=4 mirrors
-──────────────────────────────────────────────────────────────────────────────
-```
-
-Album grouping identity is `(sender_pk, room_or_tag, channel_id, timestamp_ms,
-media_kind, group_total)`. `group_index < group_total <= 10`. `HAS_REPLY` on
-an album is valid only when `group_index == 0`. Media bytes are fetched outside
-the protocol; the envelope carries metadata and mirrors only.
-
-#### `0x0003` Reaction
+Sticker, Location, ContactCard, and Poll are unified into Message attachments.
 
 ```text
 Payload:
-Offset  Size  Field          Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   32 B  target_eid     [u8; 32]    EVENT eid being reacted to
-+0x20   1 B   fallback_len   u8          UTF-8 length
-+0x21   ...   fallback_utf8  utf8        Unicode emoji/fallback
-+..     1 B   has_custom     u8          0 or 1
-+..     ...   custom_source  AssetSource present if has_custom == 1
-──────────────────────────────────────────────────────────────────────────────
++0x00  ...   reply_header     [36]       Present iff HAS_REPLY: target_eid [32],
+                                         quote_offset u16 LE, quote_len u16 LE
++..    ...   body             Text       Caption or Poll question. Empty text is
+                                         permitted iff attach_kind != 0x00 (pure
+                                         sticker/card/location/media/poll bubble);
+                                         text_len == 0 with attach_kind == 0x00 is
+                                         rejected so empty text-only messages are invalid.
++..    1 B   attach_kind      u8         0x00 None, 0x01 Media, 0x02 Location,
+                                         0x03 ContactCard, 0x04 Poll
++..    ...   attachment       [..]       Present iff attach_kind != 0x00:
 ```
 
-#### `0x0004` Tombstone
+- `0x01 Media`: `MediaAttachment` (Section 6.6).
+- `0x02 Location`: `[lat_e7 i32 LE][lon_e7 i32 LE][accuracy_m u16 LE]
+  [label_len u8][label_utf8]`; latitude `-900_000_000..=900_000_000`,
+  longitude `-1_800_000_000..=1_800_000_000`.
+- `0x03 ContactCard`: `[target_pk 32][name_len u8][display_name_utf8]
+  [relay_uri_len u16 LE][relay_uri_utf8]`; non-empty relay URI MUST start with
+  `toloo://relay/` and be <= 2,048 bytes.
+- `0x04 Poll`: `[poll_flags u8][option_count u8 2..=10]
+  [len u8, option_utf8] * option_count`. Poll option bits: bit 0
+  `ALLOW_MULTIPLE_CHOICE`, bit 1 `ANONYMOUS_VOTES`; other bits zero. `body`
+  serves as the poll question.
+
+`HAS_REPLY` on a media album is valid only when `group_index == 0`.
+
+#### `0x0003` Reaction / `0x0004` Tombstone
 
 ```text
-Payload:
-Offset  Size  Field       Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   32 B  target_eid  [u8; 32]    EVENT eid being retracted/deleted
-──────────────────────────────────────────────────────────────────────────────
+Reaction: [target_eid 32][fallback_len u8][fallback_utf8][has_custom u8]
+          [custom_source AssetSource iff has_custom == 1]
+Tombstone: [target_eid 32]
 ```
 
-Valid tombstone authorization:
-
-- original author (`sender_pk == target.sender_pk`), or
-- room authority (`sig_depth2` signed by room `room_pk`), or
-- a room moderator listed by current `RoomMember` state.
-
-#### `0x0005` Sticker
+#### `0x0005` PollVote
 
 ```text
-Payload:
-Offset  Size  Field          Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   ...   reply_header   [36]        Present iff HAS_REPLY flag is set
-+..     1 B   fallback_len   u8          UTF-8 length
-+..     ...   fallback_utf8  utf8        Unicode fallback
-+..     ...   source         AssetSource 1..=4 mirrors
-──────────────────────────────────────────────────────────────────────────────
+[target_eid 32][option_index u8 0..=9]
 ```
 
-#### `0x0006` Location
+PollVote separately mutates user poll state targeting a Message whose
+`attach_kind == 0x04`; single-choice polls replace the voter's previous choice.
+
+#### `0x0006` CallSignal
+
+Requires `EPHEMERAL_NO_STORE` on the outer header; when wrapped in Private, the
+flag MUST also be set on inner_flags.
 
 ```text
-Payload:
-Offset  Size  Field          Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   ...   reply_header   [36]        Present iff HAS_REPLY flag is set
-+..     4 B   lat_e7         i32 (LE)    Latitude multiplied by 1e7
-+..     4 B   lon_e7         i32 (LE)    Longitude multiplied by 1e7
-+..     2 B   accuracy_m     u16 (LE)    Horizontal accuracy in meters
-+..     1 B   label_len      u8          UTF-8 label length
-+..     ...   label_utf8     utf8        Human-readable label
-──────────────────────────────────────────────────────────────────────────────
-```
-
-Valid ranges: latitude `-90_000_0000..=90_000_0000`, longitude
-`-180_000_0000..=180_000_0000`.
-
-#### `0x0007` ContactCard
-
-```text
-Payload:
-Offset  Size  Field          Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   ...   reply_header   [36]        Present iff HAS_REPLY flag is set
-+..     32 B  target_pk      [u8; 32]    Shared identity Ed25519 key
-+..     1 B   name_len       u8          Display-name UTF-8 length
-+..     ...   display_name   utf8        Display name
-+..     2 B   relay_uri_len  u16 (LE)    0 if omitted
-+..     ...   relay_uri      utf8        Optional relay endpoint URI
-──────────────────────────────────────────────────────────────────────────────
-```
-
-#### `0x0008` Poll
-
-```text
-Payload:
-Offset  Size  Field          Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   ...   reply_header   [36]        Present iff HAS_REPLY flag is set
-+..     1 B   option_count   u8          2..=10
-+..     ...   question       Text        Poll question
-+..     ...   options        repeated    [len u8, option_utf8] * option_count
-──────────────────────────────────────────────────────────────────────────────
-```
-
-Each option is 1..=255 UTF-8 bytes. Poll target lookup uses the EVENT eid.
-
-#### `0x0009` PollVote
-
-```text
-Payload:
-Offset  Size  Field           Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   32 B  target_eid      [u8; 32]    Target Poll EVENT eid
-+0x20   1 B   option_index    u8          0..option_count-1
-──────────────────────────────────────────────────────────────────────────────
-```
-
-#### `0x000A` CallSignal
-
-Requires `EPHEMERAL_NO_STORE` and is never stored to disk by conforming relays.
-
-```text
-Payload:
-Offset  Size  Field             Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   16 B  call_id           [u8; 16]    Call session identifier
-+0x10   1 B   signal_kind       u8          Application-defined signal kind
-+0x11   2 B   sdp_or_cand_len   u16 (LE)    UTF-8 length
-+0x13   ...   sdp_or_cand       utf8        SDP or ICE candidate text
-──────────────────────────────────────────────────────────────────────────────
+[call_id 16][signal_kind u8][sdp_or_cand_len u16 LE][sdp_or_cand_utf8]
 ```
 
 ### 5.5 DIRECTORY (type range `0x0400..=0x04FF`)
 
-Authority: `signer_pk` is a publisher, relay operator, or catalog issuer.
-Directory envelopes are discovery/catalog pointers; they are not identity
-profiles or trust statements. Latest valid revision per `(type, signer_pk)` is
-current.
-
 #### `0x0401` RelayAnnounce
 
 ```text
-Payload:
-Offset  Size  Field      Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   2 B   uri_len    u16 (LE)    UTF-8 URI length
-+0x02   ...   uri_utf8   utf8        toloo://relay/... backup relay URI
-──────────────────────────────────────────────────────────────────────────────
+Payload: [uri_len u16 LE][uri_utf8]
 ```
 
-A RelayAnnounce is a signed service-endpoint advertisement; it is not a
-UserMeta and does not contain profile data.
+`uri_len` MUST be 0..=2048 and non-empty URI MUST start with `toloo://relay/`.
 
-#### `0x0402` AssetMarket
+#### `0x0402` DirectoryCatalog
 
-Signed pointer to an external sticker/emoji/theme market manifest.
+Unifies the former AssetMarket and AppMarket types.
 
 ```text
 Payload:
-Offset  Size  Field        Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   1 B   pack_kind    u8          0x01 Sticker, 0x02 Emoji, 0x03 Theme
-+0x01   32 B  blake3_hash  [u8; 32]    BLAKE3 of market.json (<= 256 KiB)
-+0x21   ...   source       AssetSource 1..=4 mirrors to market.json
-──────────────────────────────────────────────────────────────────────────────
++0x00  1 B   catalog_kind     u8         0x01 Sticker, 0x02 Emoji, 0x03 Theme, 0x04 MiniApp
++..    ...   badge            VerificationBadge Section 6.5
++..    ...   profile          EntityProfile    Section 6.4
++..    ...   source           AssetSource    Section 6.3; asset_format = 0x03 Json,
+                                          thumbhash_len = 0
 ```
 
-#### `0x0403` AppMarket
-
-Signed pointer to an external mini-app directory manifest.
-
-```text
-Payload:
-Offset  Size  Field        Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   32 B  blake3_hash  [u8; 32]    BLAKE3 of apps.json (<= 512 KiB)
-+0x20   ...   source       AssetSource 1..=4 mirrors to apps.json
-──────────────────────────────────────────────────────────────────────────────
-```
-
-#### External market manifests
-
-`market.json` and `apps.json` are external UTF-8 JSON documents, not binary
-envelopes. The envelope carries only the hash and mirrors; relays do not fetch
-manifests on behalf of clients. Clients fetch only on explicit user action,
-verify raw bytes against `blake3_hash`, enforce size limits, then parse.
-
-`market.json` schema (max 256 KiB):
+External `market.json` and `apps.json` entries standardize on:
 
 ```json
-{
-  "version": 1,
-  "kind": "sticker",
-  "name": "Example Pack",
-  "items": [
-    {
-      "id": "wave-1",
-      "name": "Wave",
-      "blake3": "<64 lowercase hex>",
-      "sources": ["tl/pack/wave.webp"]
-    }
-  ]
-}
+{ "blake3": "<64 hex>", "format": "webp|tgs|json", "thumbhash": "<optional base64>", "sources": ["tl/..."] }
 ```
 
-`apps.json` schema (max 512 KiB):
+#### `0x0403` (unassigned) / `0x0404` DirectoryListing
 
-```json
-{
-  "version": 1,
-  "name": "Example Apps",
-  "apps": [
-    {
-      "id": "notes",
-      "name": "Notes",
-      "entry": "https://apps.example/notes/index.html",
-      "icon_blake3": "<64 lowercase hex>",
-      "manifest_blake3": "<64 lowercase hex>"
-    }
-  ]
-}
-```
-
-Required fields and limits are enforced after JSON parsing; unknown fields are
-rejected or ignored according to the manifest version. `kind` in market
-manifests must match the `pack_kind` in the AssetMarket envelope.
+DirectoryListing is DirectoryCurator-signed listing/Sponsored placement.
 
 ### 5.6 REPORT (type range `0x0500..=0x05FF`)
 
-Authority and encryption are defined in Section 4.4. REPORT envelopes are
-delivered to an issuer endpoint, stored only by that issuer or in a local
-outbox, and never gossiped in room logs.
-
-| Type ID | Name | Type-specific tail in `ReportPayload` |
-| --- | --- | --- |
-| `0x0501` | Bug | `[app_version_len u8, app_version_utf8][os_len u8, os_utf8][steps_len u16, steps_utf8]` |
-| `0x0502` | Telemetry | `[schema_len u8, schema_utf8][metric_count u16, (key_len u8, key_utf8, val_len u16, val_utf8)*]` |
-| `0x0503` | Abuse | `[category u8][note_len u16, note_utf8]` |
-| `0x0504` | Fault | `[rule_id u16][proof_kind u8]` (evidence blobs contain signed conflicting objects/fault proof) |
-| `0x0505` | Manual | `[subject_len u16, subject_utf8][body_len u32, body_utf8]` |
-
-Objective `Fault` reports are verified against the named protocol rule and
-embedded evidence. `Abuse`/`Manual`/`Bug`/`Telemetry` reports are reviewed by
-the issuer as policy/data, not automatically converted into global bans.
-Issuers may publish TRUST list updates based on review.
+Type-specific ReportPayload tails are unchanged:
+`0x0501 Bug`, `0x0502 Telemetry`, `0x0503 Abuse`, `0x0504 Fault`, `0x0505 Manual`.
+ReportPayload targets accept `0x01 eid`, `0x02 pubkey`, `0x03 room_pk`,
+`0x04 asset_hash`, and `0x05 custom opaque bytes`.
 
 ## 6. Shared payload primitives
 
 ### 6.1 Text
 
-Used by Message, RoomAnnounce, UserStatus, Poll, and other text-bearing
-payloads.
-
 ```text
-Offset  Size  Field         Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   2 B   text_len      u16 (LE)    UTF-8 byte length
-+0x02   ...   text          utf8        Clean text; no markup tags
-+..     1 B   entity_count  u8          0..=255
-+..     ...   entities      repeated    [offset u16 LE, len u16 LE, kind u8,
-                                         extra_len u8, extra bytes] *
-                                         entity_count
-──────────────────────────────────────────────────────────────────────────────
++0x00  2 B   text_len      u16 LE
++0x02  ...   text          utf8
++..    1 B   entity_count  u8 0..=255
++..    ...   entities      repeated [offset u16 LE, len u16 LE, kind u8,
+                                      extra_len u16 LE, extra bytes]
 ```
 
-Entity kinds:
+`extra_len` is `u16 LE` so CustomEmoji AssetSource and ExplicitLink URLs are
+never truncated at 255 bytes; the maximum extra is 65,535 bytes.
 
-| Kind | Name | Extra bytes |
-| --- | --- | --- |
-| `0x01` | Bold | none (`extra_len = 0`) |
-| `0x02` | Italic | none |
-| `0x03` | Strikethrough | none |
-| `0x04` | Spoiler | none |
-| `0x05` | InlineCode | none |
-| `0x06` | CodeBlock | UTF-8 language tag (may be empty) |
-| `0x07` | Blockquote | none |
-| `0x08` | ExplicitLink | UTF-8 target URL (non-empty, no whitespace/control) |
-| `0x09` | CustomEmoji | AssetSource; span text is fallback Unicode emoji |
-| `0x0A` | Table | `[rows u8: 1..=32][cols u8: 1..=16]` followed by `(u16 LE) * rows * cols` cell end offsets |
-
-Entity validation:
-
-- `offset + len <= text_len` and both endpoints MUST be UTF-8 character
-  boundaries (`is_char_boundary`).
-- Entities MUST be sorted by offset ascending and non-overlapping:
-  `previous.offset + previous.len <= current.offset`.
-- `extra_len` is the exact extra byte count (max 255).
-- For `Table`, each cell end offset is an absolute UTF-8 byte offset within the
-  entity span `offset..offset+len`, monotonic non-decreasing, ending at or
-  before `offset+len`, and on a character boundary.
-- Unknown entity kinds are invalid.
+Entity kinds: `0x01 Bold`, `0x02 Italic`, `0x03 Strikethrough`, `0x04 Spoiler`,
+`0x05 InlineCode`, `0x06 CodeBlock (language utf8)`, `0x07 Blockquote`,
+`0x08 ExplicitLink (URL <= 2048 B)`, `0x09 CustomEmoji (AssetSource)`,
+`0x0A Table ([rows 1..=32][cols 1..=16][cell_end_offsets u16 LE * rows*cols])`.
 
 ### 6.2 ReplyHeader
 
-Present at the start of an EVENT payload when `flags & HAS_REPLY != 0`.
-
-```text
-Offset  Size  Field         Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   32 B  target_eid    [u8; 32]    EVENT eid being replied to
-+0x20   2 B   quote_offset  u16 (LE)    Byte offset into target text
-+0x22   2 B   quote_len     u16 (LE)    Quoted byte length
-──────────────────────────────────────────────────────────────────────────────
-```
-
-The target must exist in the same room/scope when known; clients render the
-quoted range and may reject references that are out of bounds.
+`[target_eid 32][quote_offset u16 LE][quote_len u16 LE]` = 36 bytes.
 
 ### 6.3 AssetSource
 
-Binary layout of ranked external mirror pointers:
+Single content-addressed external asset pointer (deduplicates hashes, media
+metadata, previews, and mirrors):
 
 ```text
-Offset  Size  Field      Type        Description
-──────────────────────────────────────────────────────────────────────────────
-+0x00   1 B   url_count  u8          1..=4
-+..     ...   entries    repeated    [len u16 LE, utf8_bytes] * url_count
-──────────────────────────────────────────────────────────────────────────────
++0x00  32 B  blake3_hash    [u8; 32]   BLAKE3 of external file bytes
++0x20  1 B   asset_format   u8         0x00 Generic/Raw, 0x01 WebP, 0x02 Tgs,
+                                       0x03 Json, 0x04 MediaStream
++0x21  1 B   thumbhash_len  u8         0 or 25..=40
++0x22  ...   thumbhash      [u8; thumbhash_len]
++..    1 B   url_count      u8         1..=4
++..    ...   urls           repeated [len u16 LE, utf8_bytes]
 ```
 
-Rules:
+- `thumbhash_len` MUST be 0 or 25..=40; values 1..=24 and >40 are invalid.
+- `thumbhash_len` MUST be 0 when `asset_format == 0x03 Json` (CuratorList and
+  DirectoryCatalog).
+- URL entries are 1..=2048 UTF-8 bytes with prefixes `tl/`, `gh/`, `npm/`,
+  `https://`, or `http://`; expansion is HTTPS-first as before.
+- Relays MUST NOT fetch AssetSource URLs during validation/gossip.
 
-- Each entry is 1..=2,048 UTF-8 bytes, non-empty.
-- Allowed prefixes: `tl/`, `gh/`, `npm/`, `https://`, `http://`.
-- Expansion order tries HTTPS mirrors before plain `http://`.
-  - `tl/<path>` → `https://toloo.org/<path>` mirror entries
-  - `gh/<user>/<repo>[@<ref>]/<path>` →
-    `https://raw.githubusercontent.com/<user>/<repo>/<ref_or_HEAD>/<path>`,
-    `https://cdn.jsdelivr.net/gh/<user>/<repo>[@<ref>]/<path>`
-  - `npm/<pkg>[@<ver>]/<path>` →
-    `https://cdn.jsdelivr.net/npm/<pkg>[@<ver>]/<path>`,
-    `https://unpkg.com/<pkg>[@<ver>]/<path>`
-  - `https://<host>/<path>` → direct HTTPS mirror
-  - `http://<host>/<path>` → direct HTTP mirror (must be content-verified by
-    the enclosing `blake3_hash`)
-- URL entries are strings only; envelopes never embed media bytes.
-- Asset fetching is client-side and on demand; relays MUST NOT fetch
-  AssetSource URLs during envelope validation or gossip.
+### 6.4 EntityProfile
+
+Shared across Users, Rooms, Sticker/Emoji/Theme Packs, and App Directories:
+
+```text
++0x00  1 B   name_len     u8 1..=255
++..    ...   name         utf8 display name/title
++..    2 B   about_len    u16 LE 0..=1024
++..    ...   about        utf8 bio/topic/description
++..    1 B   has_avatar   u8 0 or 1
++..    ...   avatar       AssetSource iff has_avatar == 1; max 256 KiB,
+                          max 256x256 px, optional 25..=40 B ThumbHash
+```
+
+### 6.5 VerificationBadge
+
+Optional issuer/org attestation block. Unverified badges consume exactly 2 B
+(`has_issuer_sig = 0`, `has_org_sig = 0`).
+
+```text
++0x00  1 B   has_issuer_sig  u8 0 or 1
+[if 1:]
++..    8 B   issued_at_ms     u64 LE
++..    8 B   expires_at_ms    u64 LE
++..    2 B   max_affiliates   u16 LE
++..    32 B  issuer_pk        [u8; 32]
++..    64 B  issuer_sig       [u8; 64]
++..    1 B   has_org_sig      u8 0 or 1
+[if 1:]
++..    32 B  org_pk           [u8; 32]
++..    2 B   affiliate_slot   u16 LE
++..    8 B   affiliate_expires_at_ms u64 LE
++..    64 B  org_sig          [u8; 64]
+```
+
+Unused issuer/org fields MUST be zero when their presence flag is 0.
+
+### 6.6 MediaAttachment
+
+Shared by Message media attachments, UserStatus, and RoomAnnounce.
+
+```text
++0x00  1 B   media_kind    u8  0x01 Photo, 0x02 Video/GIF, 0x03 Audio,
+                               0x04 Document, 0x05 Sticker
++0x01  1 B   group_index   u8  0..=9
++0x02  1 B   group_total   u8  1..=10, group_index < group_total
++0x03  2 B   width         u16 LE
++0x05  2 B   height        u16 LE
++0x07  2 B   duration_sec  u16 LE
++0x09  8 B   byte_size     u64 LE > 0
++0x11  32 B  media_key     [u8; 32] (zero if public)
++0x31  ...   source        AssetSource
+```
+
+Media byte validation: WebP static/animated profiles enforce 512x512 max
+(stickers/photos/videos), 256x256 / 256 KiB avatars/icons, 100x100 custom
+emojis, max 512 KiB and 90 frames; TGS enforces exact 512x512, 60 FPS, <=3.0s /
+180 frames, <=64 KiB compressed, strict Telegram Lottie subset. RGBA frame-0
+ThumbHash encodes to 25..=40 bytes (with optional alpha).
 
 ## 7. Serialization: files, URIs, and QR pages
 
@@ -1375,35 +991,40 @@ merged in place; it MUST NOT be treated as a duplicate to drop.
 
 | Class | Standard type IDs |
 | --- | --- |
-| EVENT | `0x0001` Private, `0x0002` Message, `0x0003` Reaction, `0x0004` Tombstone, `0x0005` Sticker, `0x0006` Location, `0x0007` ContactCard, `0x0008` Poll, `0x0009` PollVote, `0x000A` CallSignal |
-| USER | `0x0101` UserMeta, `0x0102` UserStatus |
-| TRUST | `0x0201` TrustVouch, `0x0202` TrustFlag, `0x0203` CuratorList |
-| ROOM | `0x0301` RoomMeta, `0x0302` RoomRules, `0x0303` RoomMember, `0x0304` RoomRotate, `0x0305` RoomPin, `0x0306` RoomAnnounce, `0x0307` RoomFork, `0x0308` RoomStateCheckpoint |
-| DIRECTORY | `0x0401` RelayAnnounce, `0x0402` AssetMarket, `0x0403` AppMarket |
+| EVENT | `0x0001` Private, `0x0002` Message, `0x0003` Reaction, `0x0004` Tombstone, `0x0005` PollVote, `0x0006` CallSignal |
+| USER | `0x0101` Identity, `0x0102` UserStatus |
+| TRUST | `0x0201` TrustVouch, `0x0202` TrustFlag, `0x0203` CuratorList, `0x0204` ModerationAction |
+| ROOM | `0x0301` RoomMeta, `0x0302` RoomRules, `0x0303` RoomMember, `0x0304` RoomRotate, `0x0305` RoomPin, `0x0306` RoomAnnounce, `0x0307` RoomFork, `0x0308` RoomStateCheckpoint, `0x0309` RoomGenesis, `0x030A` RoomSequencerCert, `0x030B` RoomMerge |
+| DIRECTORY | `0x0401` RelayAnnounce, `0x0402` DirectoryCatalog, `0x0404` DirectoryListing |
 | REPORT | `0x0501` Bug, `0x0502` Telemetry, `0x0503` Abuse, `0x0504` Fault, `0x0505` Manual |
 
-Maximum total sizes: 4,096 bytes for EVENT, USER, TRUST, ROOM, and DIRECTORY;
-65,536 bytes for REPORT.
+Dynamic EVENT registry types occupy `0x0007..=0x00FF`. Maximum total sizes:
+4,096 bytes for EVENT/USER/TRUST/ROOM/DIRECTORY; 65,536 bytes for REPORT.
 
 ## 11. Constants
 
 | Constant | Value | Meaning |
 | --- | --- | --- |
 | `ENVELOPE_SHELL_BYTES` | `2` | Global type ID shell size |
-| `MAX_SMALL_ENVELOPE_BYTES` | `4,096` | Max total for USER/TRUST/ROOM/EVENT/DIRECTORY |
+| `MAX_ENVELOPE_BYTES` | `4,096` | Max total for non-REPORT envelopes |
 | `MAX_REPORT_ENVELOPE_BYTES` | `65,536` | Max total for REPORT |
 | `EVENT_HEADER_BYTES` | `286` | EVENT header including common shell |
 | `EVENT_MAX_PAYLOAD_BYTES` | `3,800` | Max EVENT payload |
+| `STATEMENT_PREFIX_BYTES` | `114` | Signed statement header including shell |
 | `UNCOMMITTED_TTL_MS` | `300,000` | Depth 1 draft lifetime |
-| `MAX_PRIVATE_INNER_BYTES` | `3,715` | Max Private decrypted inner payload |
-| `MAX_PRIVATE_TEXT_BYTES` | `3,711` | Max plain Message text inside Private |
-| `MAX_PUBLIC_TEXT_BYTES` | `3,796` | Max plain Message text in public event |
+| `PRIVATE_INNER_HEADER_LEN` | `6` | inner type + inner flags + burn duration |
+| `MAX_PRIVATE_PLAINTEXT_BYTES` | `3,720` | Max decrypted Private plaintext |
+| `MAX_PRIVATE_INNER_BYTES` | `3,714` | Max Private inner payload |
+| `DM_MAX_PLAINTEXT_BYTES` | `3,710` | Max plain Message text inside Private |
+| `PUBLIC_MAX_PLAINTEXT_BYTES` | `3,796` | Max plain Message text in public event |
 | `MAX_ASSET_URL_BYTES` | `2,048` | Max bytes per AssetSource entry |
 | `MAX_ASSET_MIRRORS` | `4` | Max entries in AssetSource |
-| `MAX_MEDIA_GROUP_ITEMS` | `10` | Max items in homogeneous media album |
-| `MAX_FUTURE_SKEW_MS` | `300,000` | Max author timestamp ahead of relay clock |
-| `MAX_POW_BITS` | `32` | Max `RoomRules.min_pow_bits` |
-| `DM_TAG_EPOCH_MS` | `86,400,000` | One day for rotating DM tag epoch |
+| `MIN_THUMBHASH_BYTES` | `25` | Min ThumbHash bytes when present |
+| `MAX_THUMBHASH_BYTES` | `40` | Max ThumbHash bytes |
+| `MAX_MEDIA_GROUP_ITEMS` | `10` | Max items in media album |
+| `MAX_FUTURE_SKEW_MS` | `300,000` | Max future timestamp / DM tag skew |
+| `MAX_POW_BITS` | `32` | Max RoomRules.min_pow_bits |
+| `DM_TAG_EPOCH_MS` | `86,400,000` | One day rotating DM tag epoch |
 
 ## 12. Layering and version independence
 

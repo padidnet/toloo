@@ -2206,3 +2206,60 @@ mod cipher_prologue_and_ws_path {
         assert!(decode_ws_frame_batch(b"plain").unwrap().is_none());
     }
 }
+
+mod protocol_unification {
+    use toloo::protocol::envelope::{FLAG_EPHEMERAL_NO_STORE, INNER_FLAG_BURN_AFTER_READ};
+    use toloo::protocol::private::*;
+    use toloo::protocol::types::{TYPE_CALL_SIGNAL, TYPE_MESSAGE};
+
+    #[test]
+    fn private_call_signal_ephemeral_propagation_and_burn_rules() {
+        let header = PrivateInnerHeader {
+            inner_event_type: TYPE_CALL_SIGNAL,
+            inner_flags: FLAG_EPHEMERAL_NO_STORE,
+            burn_after_sec: 0,
+        };
+        validate_private_flag_propagation(FLAG_EPHEMERAL_NO_STORE, &header).unwrap();
+        assert_eq!(
+            validate_private_flag_propagation(0, &header),
+            Err(PrivateError::InnerFlagsPropagation)
+        );
+        let missing_inner = PrivateInnerHeader {
+            inner_event_type: TYPE_CALL_SIGNAL,
+            inner_flags: 0,
+            burn_after_sec: 0,
+        };
+        assert!(
+            validate_private_flag_propagation(FLAG_EPHEMERAL_NO_STORE, &missing_inner).is_err()
+        );
+        let burn = PrivateInnerHeader {
+            inner_event_type: TYPE_MESSAGE,
+            inner_flags: INNER_FLAG_BURN_AFTER_READ,
+            burn_after_sec: 30,
+        };
+        assert_eq!(
+            validate_private_flag_propagation(INNER_FLAG_BURN_AFTER_READ, &burn),
+            Err(PrivateError::OuterBurnAfterRead)
+        );
+        validate_private_flag_propagation(0, &burn).unwrap();
+    }
+
+    #[test]
+    fn rotating_dm_tag_lookup_accepts_midnight_skew_window() {
+        let pair_key = [0x44; 32];
+        let ts = DM_TAG_EPOCH_MS * 20_000 + 1;
+        let previous = rotating_dm_tag(&pair_key, 19_999);
+        let current = rotating_dm_tag(&pair_key, 20_000);
+        let next = rotating_dm_tag(&pair_key, 20_001);
+        assert!(rotating_dm_tag_matches(&pair_key, &previous, ts));
+        assert!(rotating_dm_tag_matches(&pair_key, &current, ts));
+        assert!(rotating_dm_tag_matches(&pair_key, &next, ts));
+        let candidates = dm_tag_candidates(&pair_key, ts);
+        assert_eq!(candidates, [previous, current, next]);
+        assert!(!rotating_dm_tag_matches(
+            &pair_key,
+            &rotating_dm_tag(&pair_key, 20_002),
+            ts
+        ));
+    }
+}

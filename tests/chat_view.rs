@@ -829,3 +829,42 @@ fn mock_wallet_and_custom_authority_warning_render_and_update(cx: &mut TestAppCo
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn standalone_sticker_message_with_empty_body_renders_media_without_empty_caption(
+    cx: &mut TestAppContext,
+) {
+    use toloo::client::data::MessageMedia;
+    let (handle, view) = mount(cx);
+    let (room_index, message_id, message_index) = cx.update(|cx| {
+        let store = view.read(cx).store();
+        let room = store.active_room();
+        let index = room.messages.len() - 1;
+        (store.active_index(), room.messages[index].id, index)
+    });
+    let thumbhash = toloo::protocol::encode_thumbhash_rgba(
+        2,
+        2,
+        &[
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ],
+    )
+    .unwrap();
+    let media = MessageMedia {
+        media_kind: 5,
+        blake3_hash: [0x24; 32],
+        thumbhash,
+        alt: "Sticker".to_owned(),
+    };
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.set_message_media(room_index, message_id, Some(media), Some(""), cx);
+        });
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("message-media", message_index)).is_some());
+        assert!(window.try_find(("message-text", message_index)).is_none());
+    })
+    .unwrap();
+}

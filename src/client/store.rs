@@ -166,6 +166,20 @@ impl ChatStore {
         Some(message)
     }
 
+    /// Replace the rendered caption/text of a stored message (protocol adapter/tests).
+    pub fn set_message_text(&mut self, room_index: usize, message_id: u64, text: &str) -> bool {
+        let Some(room) = self.rooms.get_mut(room_index) else {
+            return false;
+        };
+        let Some(message) = room.messages.iter_mut().find(|m| m.id == message_id) else {
+            return false;
+        };
+        message.text = SharedString::from(text.to_owned());
+        message.direction = first_strong_direction(text);
+        message.single_emoji = is_single_emoji(text);
+        true
+    }
+
     /// Attach or clear unified media preview metadata on a room message.
     pub fn set_message_media(
         &mut self,

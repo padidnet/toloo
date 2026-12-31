@@ -1881,3 +1881,33 @@ mod chunk_resume {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+mod thumbhash {
+    use toloo::client::media::ThumbhashCache;
+    use toloo::protocol::{decode_thumbhash_rgba, encode_thumbhash_rgba};
+
+    #[test]
+    fn client_thumbhash_cache_decodes_in_background_by_blake3_hash() {
+        let thumb = encode_thumbhash_rgba(
+            2,
+            2,
+            &[
+                255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 64, 255, 255, 255, 0,
+            ],
+        )
+        .unwrap();
+        let hash = [0xAB; 32];
+        let mut cache = ThumbhashCache::new();
+        assert!(cache.request(hash, &thumb));
+        assert!(!cache.request(hash, &thumb));
+        let decoded = cache.wait_for(&hash).expect("background decode completed");
+        assert_eq!(decoded.hash, hash);
+        assert_eq!(decoded.width, 32);
+        assert_eq!(decoded.height, 32);
+        assert_eq!(
+            decoded.rgba.as_slice(),
+            decode_thumbhash_rgba(&thumb).unwrap().as_slice()
+        );
+        assert_eq!(cache.cached_count(), 1);
+    }
+}
