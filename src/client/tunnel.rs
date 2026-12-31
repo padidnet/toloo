@@ -6,6 +6,7 @@
 //! endpoints while keeping winners open and closing losing virtual streams.
 
 use crate::api::sync::RawChunkRangeRequest;
+use crate::transport::proxy_dial::{ProxyDialError, resolve_target_spec};
 use crate::transport::stealth::{CipherMode, ProxyUri};
 pub use crate::transport::tunnel::{
     MAX_TUNNEL_DIAL_INNER_BYTES, PROXY_WS_MODE_SPLICE, PROXY_WS_MODE_TUNNEL, ProbeWinner,
@@ -13,8 +14,6 @@ pub use crate::transport::tunnel::{
     TUNNEL_FRAME_STREAM_DATA, TunnelCipher, TunnelError, TunnelFrame, TunnelWriter,
     proxy_dial_header_from_open, race_proxy_probes, read_native_tunnel_frame, read_ws_tunnel_frame,
 };
-use crate::transport::tunnel::{ProxyDialError, resolve_target_spec};
-use crate::transport::ws::WebSocket;
 
 /// Decide whether a raw archive download is large enough to prefer a dedicated
 /// Mode 2 0-RTT zero-copy splice stream instead of the multiplexed tunnel.
