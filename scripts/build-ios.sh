@@ -4,6 +4,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# Match the Xcode project's minimum iOS version so Rust, cc-built C
+# dependencies (zstd-sys), and the Xcode link all agree on the deployment target.
+export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-16.0}"
+
 PROFILE="release"
 CONFIGURATION="Release"
 RUST_TARGET="aarch64-apple-ios"
