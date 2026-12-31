@@ -428,7 +428,7 @@ impl IdentityRecord {
         let content = self.content_id_with_payload(&payload);
         let mut hasher = blake3::Hasher::new();
         hasher.update(DOMAIN_USER);
-        hasher.update(statement_signature_digest(&content));
+        hasher.update(&statement_signature_digest(&content));
         *hasher.finalize().as_bytes()
     }
 
@@ -444,7 +444,7 @@ impl IdentityRecord {
         let content = self.content_id_with_payload(&payload);
         let mut hasher = blake3::Hasher::new();
         hasher.update(DOMAIN_ISSUER);
-        hasher.update(content);
+        hasher.update(&content);
         hasher.update(&self.user_sig);
         hasher.update(&self.badge.issuer_pk);
         hasher.update(&self.badge.issued_at_ms.to_le_bytes());
@@ -460,7 +460,7 @@ impl IdentityRecord {
         let content = self.content_id_with_payload(&payload);
         let mut hasher = blake3::Hasher::new();
         hasher.update(DOMAIN_ID);
-        hasher.update(content);
+        hasher.update(&content);
         hasher.update(&self.user_sig);
         hasher.update(&self.badge.issuer_pk);
         hasher.update(&self.badge.issuer_sig);

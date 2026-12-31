@@ -1146,27 +1146,29 @@ pub fn render_profile_summary(
     } else {
         kind.name().to_owned()
     };
-    div()
-        .id("entity-profile")
-        .test_support()
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .child(profile.name.clone()),
-        )
-        .when(kind != IdentityKind::Standard, |row| {
-            row.child(
+    div().child(
+        div()
+            .id("entity-profile")
+            .test_support()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
                 div()
-                    .px(px(6.))
-                    .py(px(2.))
-                    .rounded(px(6.))
-                    .child(SharedString::from(badge_label)),
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(profile.name.clone()),
             )
-        })
+            .when(kind != IdentityKind::Standard, |row| {
+                row.child(
+                    div()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(6.))
+                        .child(SharedString::from(badge_label)),
+                )
+            }),
+    )
 }
 
 fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> AnyElement {

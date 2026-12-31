@@ -84,7 +84,7 @@ pub struct WebpInfo {
 }
 
 /// Parsed TGS metadata.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TgsInfo {
     pub width: u16,
     pub height: u16,

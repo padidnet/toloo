@@ -729,8 +729,8 @@ pub fn aggregate_poll_votes(
         voters: vec![Vec::new(); option_count],
     };
     let mut seen: Vec<([u8; 32], u8)> = Vec::new();
-    for (voter, option) in votes {
-        let option = *option as usize;
+    for (voter, option_byte) in votes {
+        let option = *option_byte as usize;
         if option >= option_count {
             return Err(PrimitiveError::Invalid("poll vote option"));
         }
@@ -747,7 +747,7 @@ pub fn aggregate_poll_votes(
             tally.voters[option].push(*voter);
             tally.counts[option] += 1;
         }
-        seen.push((*voter, *option));
+        seen.push((*voter, *option_byte));
     }
     Ok(tally)
 }
