@@ -27,26 +27,6 @@ fn asset_bytes(format: u8) -> Vec<u8> {
     .unwrap()
 }
 
-fn asset_source() -> Vec<u8> {
-    let thumb = encode_thumbhash_rgba(
-        2,
-        2,
-        &[
-            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
-        ],
-    )
-    .unwrap();
-    AssetSource::new(
-        [0x11; 32],
-        ASSET_FORMAT_WEBP,
-        thumb,
-        vec!["https://example.org/a.webp".to_owned()],
-    )
-    .unwrap()
-    .encode()
-    .unwrap()
-}
-
 fn text(value: &str) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&(value.len() as u16).to_le_bytes());
