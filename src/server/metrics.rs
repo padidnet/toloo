@@ -143,10 +143,10 @@ impl Metrics {
             current.peak_rss_bytes = current.peak_rss_bytes.max(counter.peak_rss_bytes);
             current.process_cpu_ns = counter.process_cpu_ns;
         });
-        self.counter
+        *self
+            .counter
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
     }
 
     pub fn reset(&self) {
