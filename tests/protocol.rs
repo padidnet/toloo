@@ -905,7 +905,7 @@ mod asset {
         assert!(alpha.len() >= 25 && alpha.len() <= 40);
         assert_eq!(decode_thumbhash_rgba(&alpha).unwrap().len(), 32 * 32 * 4);
         assert!(validate_thumbhash(&opaque).is_ok());
-        assert!(validate_thumbhash(&vec![0; 24]).is_err());
+        assert!(validate_thumbhash(&[0u8; 24]).is_err());
         assert_eq!(
             encode_thumbhash_rgba(2, 2, &[0; 4]),
             Err(AssetError::InvalidThumbhash)
