@@ -1,0 +1,141 @@
+name: Toloo
+options:
+  bundleIdPrefix: dev.toloo
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+targets:
+  Toloo:
+    type: application
+    platform: iOS
+    sources:
+      - path: App.swift
+        type: file
+        buildPhase: sources
+      - path: Embedding.h
+        type: file
+        buildPhase: headers
+      - path: LaunchScreen.storyboard
+        type: file
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.toloo.app
+        PRODUCT_NAME: Toloo
+        INFOPLIST_FILE: Info.plist
+        TARGETED_DEVICE_FAMILY: "1,2"
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: "Embedding.h"
+        CLANG_ENABLE_MODULES: YES
+        CLANG_ENABLE_OBJC_ARC: YES
+        ENABLE_BITCODE: NO
+        ENABLE_DEBUG_DYLIB: NO
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        OTHER_LINK_BINARY_WITH_LIBRARIES_SECTION_TYPE: static
+        DEAD_CODE_STRIPPING: NO
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+        DEVELOPMENT_TEAM: ""
+        VALID_ARCHS: "arm64"
+        ARCHS: "arm64"
+        ONLY_ACTIVE_ARCH: NO
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-force_load"
+          - "$(TOLOO_STATIC_LIB)"
+          - "-lc++"
+          - "-framework"
+          - "UIKit"
+          - "-framework"
+          - "Metal"
+          - "-framework"
+          - "MetalKit"
+          - "-framework"
+          - "QuartzCore"
+          - "-framework"
+          - "CoreGraphics"
+          - "-framework"
+          - "CoreText"
+          - "-framework"
+          - "CoreFoundation"
+          - "-framework"
+          - "Foundation"
+          - "-framework"
+          - "Security"
+          - "-framework"
+          - "SystemConfiguration"
+          - "-framework"
+          - "AudioToolbox"
+          - "-framework"
+          - "WebKit"
+          - "-framework"
+          - "CoreMedia"
+          - "-framework"
+          - "AVFoundation"
+          - "-framework"
+          - "LocalAuthentication"
+          - "-framework"
+          - "Contacts"
+          - "-framework"
+          - "EventKit"
+          - "-framework"
+          - "StoreKit"
+          - "-framework"
+          - "LinkPresentation"
+          - "-framework"
+          - "CoreMotion"
+          - "-ObjC"
+        HEADER_SEARCH_PATHS:
+          - "$(PROJECT_DIR)"
+        "TOLOO_STATIC_LIB[sdk=iphonesimulator*]": "$(PROJECT_DIR)/../../target/aarch64-apple-ios-sim/release/libtoloo.a"
+        "TOLOO_STATIC_LIB[sdk=iphoneos*]": "$(PROJECT_DIR)/../../target/aarch64-apple-ios/release/libtoloo.a"
+      configs:
+        Debug:
+          GCC_OPTIMIZATION_LEVEL: "0"
+          DEBUG_INFORMATION_FORMAT: dwarf
+          SWIFT_OPTIMIZATION_LEVEL: "-Onone"
+          "TOLOO_STATIC_LIB[sdk=iphonesimulator*]": "$(PROJECT_DIR)/../../target/aarch64-apple-ios-sim/debug/libtoloo.a"
+          "TOLOO_STATIC_LIB[sdk=iphoneos*]": "$(PROJECT_DIR)/../../target/aarch64-apple-ios/debug/libtoloo.a"
+        Release:
+          GCC_OPTIMIZATION_LEVEL: "s"
+          DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+          SWIFT_OPTIMIZATION_LEVEL: "-O"
+          "TOLOO_STATIC_LIB[sdk=iphonesimulator*]": "$(PROJECT_DIR)/../../target/aarch64-apple-ios-sim/release/libtoloo.a"
+          "TOLOO_STATIC_LIB[sdk=iphoneos*]": "$(PROJECT_DIR)/../../target/aarch64-apple-ios/release/libtoloo.a"
+    preBuildScripts:
+      - name: "Build Rust static library"
+        basedOnDependencyAnalysis: false
+        shell: /bin/bash
+        script: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          RUST_PROJECT_DIR="${PROJECT_DIR}/../.."
+          cd "${RUST_PROJECT_DIR}"
+
+          if [ "${PLATFORM_NAME}" = "iphonesimulator" ]; then
+            RUST_TARGET="aarch64-apple-ios-sim"
+          else
+            RUST_TARGET="aarch64-apple-ios"
+          fi
+
+          if [ "${CONFIGURATION}" = "Release" ]; then
+            CARGO_FLAGS="--release"
+            PROFILE_DIR="release"
+          else
+            CARGO_FLAGS=""
+            PROFILE_DIR="debug"
+          fi
+
+          LIB_PATH="${RUST_PROJECT_DIR}/target/${RUST_TARGET}/${PROFILE_DIR}/libtoloo.a"
+          if [ "${TOLOO_SKIP_RUST_XCODE_BUILD:-0}" = "1" ] && [ -f "${LIB_PATH}" ]; then
+            echo "Using prebuilt ${LIB_PATH}"
+            exit 0
+          fi
+
+          rustup target add "${RUST_TARGET}" >/dev/null 2>&1 || true
+          cargo build --locked --lib --target "${RUST_TARGET}" ${CARGO_FLAGS}

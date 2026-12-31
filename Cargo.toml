@@ -10,7 +10,7 @@ publish = false
 autotests = false
 
 [lib]
-crate-type = ["rlib", "cdylib"]
+crate-type = ["rlib", "cdylib", "staticlib"]
 
 [features]
 default = ["client"]
@@ -63,8 +63,21 @@ crossterm = { version = "0.28", optional = true }
 memmap2 = { version = "0.9", optional = true }
 libc = { version = "0.2", optional = true }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+[target.'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+
+# Mobile GPUI platform (Android Vulkan/GLES via NDK, iOS Metal via UIKit).
+# Pinned to a tested gpui-mobile revision that shares official gpui 0.3.0 with gpui-kit.
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "247d46235e3f5b09db8ef69c216d5ce3b354ce4e", default-features = false, features = ["clipboard"] }
+log = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6.1", features = ["native-activity"] }
+android_logger = "0.15"
+
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = "0.6"
 
 [dev-dependencies]
 gpui-kit = { version = "1.2.0", features = ["test-support"] }

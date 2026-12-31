@@ -4,9 +4,9 @@ use core::fmt;
 
 use ed25519_dalek::SigningKey;
 
+use crate::api::encode_hex;
 use crate::client::store::LocalStore;
 use crate::protocol::private::public_key_for;
-use crate::update::head::encode_hex;
 
 /// Logical identity key name in [`LocalStore`].
 pub const IDENTITY_KIND_ED25519: &str = "ed25519";

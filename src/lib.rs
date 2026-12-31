@@ -15,13 +15,19 @@ pub mod api;
 pub mod config;
 pub mod protocol;
 pub mod transport;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 pub mod update;
 
 #[cfg(all(feature = "client", not(target_arch = "wasm32")))]
 pub mod client;
 
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "client", any(target_os = "android", target_os = "ios")))]
+pub mod mobile;
+
+#[cfg(all(
+    feature = "server",
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
 pub mod server;
 
 #[cfg(all(feature = "wasm", target_arch = "wasm32"))]

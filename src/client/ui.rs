@@ -60,6 +60,8 @@ pub struct ChatView {
     authorities: AuthoritySet,
     authority_warning: Option<String>,
     show_mock_status: bool,
+    compact_layout: bool,
+    mobile_sidebar_open: bool,
     thumbhash_cache: RefCell<ThumbhashCache>,
     _subscriptions: Vec<Subscription>,
 }
@@ -161,6 +163,8 @@ impl ChatView {
             authorities,
             authority_warning,
             show_mock_status: options.mock,
+            compact_layout: false,
+            mobile_sidebar_open: false,
             thumbhash_cache: RefCell::new(ThumbhashCache::new()),
             _subscriptions: vec![subscription, key_interceptor],
         }
@@ -323,6 +327,7 @@ impl ChatView {
 
         self.selected_messages.clear();
         self.selection_anchor = None;
+        self.mobile_sidebar_open = false;
         let count = self
             .store
             .active_room_opt()
@@ -456,6 +461,7 @@ impl ChatView {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let weak = cx.entity().downgrade();
+        let compact = self.compact_layout;
         let room_list = uniform_list(
             "room-list",
             self.store.room_count(),
@@ -470,15 +476,40 @@ impl ChatView {
         .w_full()
         .h_full();
 
+        let close_button = div()
+            .id("sidebar-close")
+            .test_support()
+            .h(px(32.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(9.))
+            .bg(theme::pill_bg())
+            .text_color(theme::text_soft())
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .cursor_pointer()
+            .on_click(
+                cx.listener(|this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                    this.mobile_sidebar_open = false;
+                    cx.notify();
+                }),
+            )
+            .child("Close");
+
         div()
-            .w(px(SIDEBAR_WIDTH))
-            .min_w(px(SIDEBAR_WIDTH))
+            .when(compact, |sidebar| sidebar.w_full().min_w(px(0.)))
+            .when(!compact, |sidebar| {
+                sidebar.w(px(SIDEBAR_WIDTH)).min_w(px(SIDEBAR_WIDTH))
+            })
             .h_full()
             .flex()
             .flex_col()
             .bg(theme::sidebar())
-            .border_r_1()
-            .border_color(theme::border())
+            .when(!compact, |sidebar| {
+                sidebar.border_r_1().border_color(theme::border())
+            })
             .child(
                 div()
                     .px(px(16.))
@@ -508,12 +539,58 @@ impl ChatView {
                                     .child(self.sidebar_summary.clone()),
                             ),
                     )
-                    .child(badge("Mock", theme::accent_soft(), theme::accent())),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .when(compact, |row| row.child(close_button))
+                            .child(badge("Mock", theme::accent_soft(), theme::accent())),
+                    ),
             )
             .child(div().flex_1().min_h_0().w_full().child(room_list))
             .when(self.show_mock_status, |sidebar| {
                 sidebar.child(self.render_mock_status())
             })
+    }
+
+    fn render_sidebar_toggle(&self, cx: &mut Context<Self>) -> Div {
+        let bar = || {
+            div()
+                .w(px(15.))
+                .h(px(1.5))
+                .rounded(px(1.))
+                .bg(theme::text_soft())
+        };
+        div()
+            .id("mobile-sidebar-toggle")
+            .test_support()
+            .w(px(36.))
+            .h(px(36.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(10.))
+            .bg(theme::pill_bg())
+            .border_1()
+            .border_color(theme::border_strong())
+            .cursor_pointer()
+            .on_click(
+                cx.listener(|this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                    this.mobile_sidebar_open = true;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(bar())
+                    .child(bar())
+                    .child(bar()),
+            )
     }
 
     fn render_mock_status(&self) -> Div {
@@ -631,17 +708,24 @@ impl ChatView {
             return self.render_selection_header(cx);
         }
 
+        let compact = self.compact_layout;
+        let header_height = if compact { px(64.) } else { px(76.) };
+        let header_px = if compact { px(12.) } else { px(24.) };
         let Some(room) = self.store.active_room_opt() else {
             return div()
-                .h(px(76.))
+                .h(header_height)
                 .w_full()
                 .flex_shrink_0()
-                .px(px(24.))
+                .px(header_px)
                 .flex()
                 .items_center()
+                .gap(px(9.))
                 .bg(theme::header())
                 .border_b_1()
                 .border_color(theme::border())
+                .when(compact, |header| {
+                    header.child(self.render_sidebar_toggle(cx))
+                })
                 .child(
                     div()
                         .text_lg()
@@ -663,13 +747,14 @@ impl ChatView {
         };
 
         div()
-            .h(px(76.))
+            .h(header_height)
             .w_full()
             .flex_shrink_0()
-            .px(px(24.))
+            .px(header_px)
             .flex()
             .items_center()
             .justify_between()
+            .gap(px(8.))
             .bg(theme::header())
             .border_b_1()
             .border_color(theme::border())
@@ -677,16 +762,18 @@ impl ChatView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(if compact { px(9.) } else { px(12.) })
                     .min_w_0()
+                    .when(compact, |left| left.child(self.render_sidebar_toggle(cx)))
                     .child(
                         div()
-                            .w(px(42.))
-                            .h(px(42.))
+                            .w(if compact { px(36.) } else { px(42.) })
+                            .h(if compact { px(36.) } else { px(42.) })
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(21.))
+                            .rounded(if compact { px(18.) } else { px(21.) })
                             .bg(theme::avatar(room.avatar_tone))
                             .text_color(theme::avatar_text())
                             .font_weight(FontWeight::SEMIBOLD)
@@ -721,23 +808,27 @@ impl ChatView {
                     .items_center()
                     .gap(px(8.))
                     .flex_shrink_0()
-                    .child(badge(
-                        room.language_badge.clone(),
-                        theme::chip_bg(),
-                        theme::text_secondary(),
-                    ))
+                    .when(!compact, |chips| {
+                        chips.child(badge(
+                            room.language_badge.clone(),
+                            theme::chip_bg(),
+                            theme::text_secondary(),
+                        ))
+                    })
                     .child(badge(direction_label, direction_bg, direction_fg)),
             )
     }
 
     fn render_selection_header(&self, cx: &mut Context<Self>) -> Div {
         let count = self.selected_messages.len();
+        let compact = self.compact_layout;
         let button = |id: &'static str, label: &'static str| {
             div()
                 .id(id)
                 .test_support()
                 .h(px(36.))
                 .px(px(14.))
+                .when(compact, |button| button.h(px(32.)).px(px(9.)).text_xs())
                 .flex()
                 .items_center()
                 .justify_center()
@@ -753,13 +844,13 @@ impl ChatView {
         };
 
         div()
-            .h(px(76.))
+            .h(if compact { px(64.) } else { px(76.) })
             .w_full()
             .flex_shrink_0()
-            .px(px(24.))
+            .px(if compact { px(10.) } else { px(24.) })
             .flex()
             .items_center()
-            .gap(px(12.))
+            .gap(if compact { px(8.) } else { px(12.) })
             .bg(theme::selection_bar())
             .border_b_1()
             .border_color(theme::border())
@@ -775,19 +866,23 @@ impl ChatView {
                     .flex()
                     .flex_col()
                     .gap(px(1.))
+                    .min_w_0()
                     .child(
                         div()
-                            .text_lg()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text_primary())
+                            .when(compact, |label| label.text_base())
+                            .when(!compact, |label| label.text_lg())
                             .child(format!("{count} selected")),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child("Esc to cancel · Del to delete"),
-                    ),
+                    .when(!compact, |summary| {
+                        summary.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme::text_muted())
+                                .child("Esc to cancel · Del to delete"),
+                        )
+                    }),
             )
             .child(div().flex_1())
             .child(button("copy-selected", "Copy").on_click(cx.listener(
@@ -849,14 +944,15 @@ impl ChatView {
     }
 
     fn render_composer(&self, cx: &mut Context<Self>) -> Div {
+        let compact = self.compact_layout;
         div()
             .w_full()
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(10.))
-            .px(px(20.))
-            .py(px(14.))
+            .gap(if compact { px(8.) } else { px(10.) })
+            .px(if compact { px(10.) } else { px(20.) })
+            .py(if compact { px(10.) } else { px(14.) })
             .bg(theme::header())
             .border_t_1()
             .border_color(theme::border())
@@ -892,8 +988,8 @@ impl ChatView {
                         div()
                             .id("send-button")
                             .test_support()
-                            .h(px(40.))
-                            .px(px(18.))
+                            .h(if compact { px(38.) } else { px(40.) })
+                            .px(if compact { px(13.) } else { px(18.) })
                             .flex()
                             .items_center()
                             .justify_center()
@@ -953,14 +1049,16 @@ impl ChatView {
                             .accessibility_label(status.parts_label()),
                     ),
             )
-            .child(
-                div()
-                    .id("composer-budget-parts")
-                    .test_support()
-                    .text_xs()
-                    .text_color(label_color)
-                    .child(status.parts_label()),
-            )
+            .when(!self.compact_layout, |indicator| {
+                indicator.child(
+                    div()
+                        .id("composer-budget-parts")
+                        .test_support()
+                        .text_xs()
+                        .text_color(label_color)
+                        .child(status.parts_label()),
+                )
+            })
             .into_any_element()
     }
 
@@ -978,16 +1076,38 @@ impl ChatView {
 }
 
 impl Render for ChatView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let compact = gpui_kit::is_mobile() || window.viewport_size().width < px(768.);
+        self.compact_layout = compact;
+
+        let (safe_top, safe_bottom, safe_left, safe_right) = if gpui_kit::is_mobile() {
+            let safe = window.insets().safe_area;
+            (safe.top, safe.bottom, safe.left, safe.right)
+        } else {
+            (px(0.), px(0.), px(0.), px(0.))
+        };
+        let root = div()
             .flex()
             .w_full()
             .h_full()
+            .pt(safe_top)
+            .pb(safe_bottom)
+            .pl(safe_left)
+            .pr(safe_right)
             .bg(theme::canvas())
             .text_color(theme::text_primary())
-            .child(TextSelectionLayer)
-            .child(self.render_sidebar(cx))
-            .child(self.render_main(cx))
+            .child(TextSelectionLayer);
+
+        if compact {
+            if self.mobile_sidebar_open {
+                root.child(self.render_sidebar(cx))
+            } else {
+                root.child(self.render_main(cx))
+            }
+        } else {
+            root.child(self.render_sidebar(cx))
+                .child(self.render_main(cx))
+        }
     }
 }
 
@@ -1247,6 +1367,7 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
         None
     };
 
+    let compact = this.compact_layout;
     let selected = this.selected_messages.contains(&id);
     let selection_active = !this.selected_messages.is_empty();
     let selection_count = this.selected_messages.len();
@@ -1259,13 +1380,13 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
     };
 
     let bubble = div()
-        .max_w(relative(0.68))
+        .max_w(relative(if compact { 0.86 } else { 0.68 }))
         .min_w_0()
         .flex()
         .flex_col()
         .gap(px(4.))
-        .px(px(14.))
-        .py(px(10.))
+        .px(if compact { px(11.) } else { px(14.) })
+        .py(if compact { px(9.) } else { px(10.) })
         .rounded(px(14.))
         .border_1()
         .when(is_own, |bubble| {
@@ -1394,8 +1515,8 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
     let checkbox = div()
         .id(("message-checkbox", ix))
         .test_support()
-        .w(px(20.))
-        .h(px(20.))
+        .w(if compact { px(18.) } else { px(20.) })
+        .h(if compact { px(18.) } else { px(20.) })
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -1500,8 +1621,8 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
         .w_full()
         .flex()
         .items_start()
-        .gap(px(10.))
-        .px(px(24.))
+        .gap(px(if compact { 7. } else { 10. }))
+        .px(if compact { px(10.) } else { px(24.) })
         .py(px(5.))
         .when(selected, |row| row.bg(theme::message_selected()))
         .hover(move |style| {
@@ -1520,13 +1641,13 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
             .child(checkbox)
             .child(
                 div()
-                    .w(px(28.))
-                    .h(px(28.))
+                    .w(if compact { px(24.) } else { px(28.) })
+                    .h(if compact { px(24.) } else { px(28.) })
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(14.))
+                    .rounded(if compact { px(12.) } else { px(14.) })
                     .bg(theme::avatar(ix))
                     .text_color(theme::avatar_text())
                     .text_xs()

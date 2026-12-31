@@ -67,6 +67,52 @@ cd web && npm ci && npm run build
 # Static output: web/dist/
 ```
 
+## Android + iOS (GPUI mobile)
+
+The `gpui-mobile` backend supplies the native Android (Vulkan/GLES via NDK) and
+iOS (Metal via UIKit) platforms for the same `ChatView` used on desktop. The
+dependency is pinned to a tested `gpui-mobile` revision that shares official
+`gpui = 0.3.0` with `gpui-kit 1.2.0`; the hosts use the current
+`Application::with_platform`, `gpui_kit::init`, and fullscreen
+`WindowOptions { window_bounds: None, .. }` entry points rather than copying
+example code.
+
+- `src/mobile.rs` exports the Android `android_main` entry (cdylib loaded by
+  `dev.gpui.mobile.GpuiActivity`) and the iOS `gpui_ios_register_app` callback
+  (staticlib linked into the Swift UIKit host).
+- `mobile/android/` is a Gradle project packaging `libtoloo.so` into a
+  NativeActivity APK (`arm64-v8a`, API 26+). It compiles the Java helpers
+  shipped by the pinned `gpui-mobile` checkout from Cargo's git cache.
+- `mobile/ios/` is an XcodeGen project embedding GPUI in a Swift UIKit
+  container, with a `CADisplayLink` frame source, safe-area/keyboard-aware
+  layout, and an unsigned `.ipa` packaging script.
+- Mobile layout adapts the same palette and components for phone widths: a
+  full-width room drawer opened from the header, compact header/composer
+  spacing, wider bubbles, and safe-area insets on both platforms.
+
+Prerequisites: Rust stable with `aarch64-linux-android` (Android) or
+`aarch64-apple-ios` (iOS), `cargo-ndk`, Android SDK/NDK + JDK 17, and for iOS
+macOS + Xcode + `xcodegen` (`brew install xcodegen`).
+
+```bash
+# Unsigned release Android APK (arm64-v8a)
+./scripts/build-android.sh --release
+# Output: mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk
+
+# Unsigned release iOS .ipa (device arm64)
+./scripts/build-ios.sh --release
+# Output: mobile/ios/build/toloo-ios-release-unsigned.ipa
+
+# Local debug builds / iOS simulator
+./scripts/build-android.sh --debug
+./scripts/build-ios.sh --debug --simulator
+```
+
+CI jobs `android` and `ios` build these artifacts without signing and upload
+`toloo-android-unsigned-apk` and `toloo-ios-unsigned-ipa`. The iOS host is
+device-only in CI because the `.ipa` must contain an arm64 device build;
+simulator builds remain available locally.
+
 ## Run
 
 Requirements: a recent stable Rust toolchain and the GPUI native dependencies for your platform (on Debian/Ubuntu: `build-essential`, `pkg-config`, `libfontconfig-dev`, `libwayland-dev`, `libx11-xcb-dev`, `libxcb-randr0-dev`, `libxcb-xfixes0-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`).
@@ -132,7 +178,7 @@ The repository setup script is idempotent and skips adding `[padidnet]` to `/etc
 
 ## Test
 
-All checks run through GitHub Actions; see `.github/workflows/ci.yml`. The `quality` job runs formatting, lint, and tests; the `server` job checks the server-only feature set and binary; the `performance` job runs the release-profile frame-budget gate and uploads a `perf-report` artifact.
+All checks run through GitHub Actions; see `.github/workflows/ci.yml`. The `quality` job runs formatting, lint, and tests; the `server` job checks the server-only feature set and binary; the `web` job builds the wasm bridge and static SolidJS app; the `android` and `ios` jobs build unsigned mobile artifacts; the `performance` job runs the release-profile frame-budget gate and uploads a `perf-report` artifact.
 
 ```bash
 cargo fmt --all -- --check
@@ -173,6 +219,7 @@ src/
 │   ├── toloo.rs            # GPUI client binary (required-features = ["client"])
 │   └── toloo-server.rs     # Relay daemon with keygen/uri subcommands and --tui
 ├── wasm.rs                 # wasm-bindgen bridge for outbound Noise WS + protocol helpers
+├── mobile.rs               # Android/iOS GPUI mobile entry points (pinned gpui-mobile)
 ├── client/                 # Feature-gated GPUI client
 │   ├── mod.rs
 │   ├── theme.rs
@@ -206,6 +253,10 @@ src/
 | `web/` | Static SolidJS + Vite web client (responsive desktop/tablet/phone copy of GPUI). |
 | `scripts/build-wasm.sh` | Builds the wasm32 `wasm` feature and runs `wasm-bindgen --target web`. |
 | `scripts/build-web.sh` | Builds wasm + static web bundle into `web/dist/`. |
+| `mobile/android/` | Gradle host project packaging `libtoloo.so` into an unsigned NativeActivity APK. |
+| `mobile/ios/` | XcodeGen + Swift UIKit host project producing an unsigned arm64 `.ipa`. |
+| `scripts/build-android.sh` | Builds the Android arm64 release APK via `cargo-ndk` + Gradle. |
+| `scripts/build-ios.sh` | Builds the iOS unsigned device `.ipa` (or simulator `.app`) via XcodeGen + `xcodebuild`. |
 
 ## Design notes
 
