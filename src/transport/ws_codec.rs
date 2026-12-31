@@ -134,6 +134,19 @@ pub fn decode_ws_frame_batch(message: &[u8]) -> io::Result<Option<Vec<Vec<u8>>>>
     Ok(Some(frames))
 }
 
+/// Decode a binary WebSocket message into Noise transport frames.
+///
+/// A single encrypted frame has a random first byte, so it can start with
+/// `0xFE` by chance (~1 in 256). Only treat the message as a coalesced batch
+/// when its batch structure actually parses; otherwise pass the original
+/// single frame through unchanged.
+pub fn decode_ws_message_frames(message: &[u8]) -> Vec<Vec<u8>> {
+    match decode_ws_frame_batch(message) {
+        Ok(Some(frames)) => frames,
+        Ok(None) | Err(_) => vec![message.to_vec()],
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn ws_client_key() -> Result<String, TransportError> {
     let mut nonce = [0u8; 16];

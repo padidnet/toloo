@@ -82,6 +82,6 @@ pub use tunnel::{
 pub use ws::{WS_PING_INTERVAL_SECS, WebSocket};
 pub use ws_client::{WsClientError, WsNoiseClient, relay_ws_url};
 pub use ws_codec::{
-    MAX_WS_COALESCED_FRAMES, decode_ws_frame_batch, encode_ws_frame, encode_ws_frame_batch,
-    ws_accept_key, ws_path_for,
+    MAX_WS_COALESCED_FRAMES, decode_ws_frame_batch, decode_ws_message_frames, encode_ws_frame,
+    encode_ws_frame_batch, ws_accept_key, ws_path_for,
 };

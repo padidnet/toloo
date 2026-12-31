@@ -27,7 +27,7 @@ use toloo::server::{
 use toloo::transport::{
     CipherMode, DataPacketBuffer, FRAME_TYPE_ARCHIVE_CHUNK, FRAME_TYPE_DATA, FrameHeader,
     ProxyList, ProxyReplayGuard, RelayConfig, ResumeBody, WebSocket, build_responder_with_cipher,
-    decode_ws_frame_batch, encode_ws_frame_batch, handshake_ephemeral_key, has_known_magic,
+    decode_ws_message_frames, encode_ws_frame_batch, handshake_ephemeral_key, has_known_magic,
     read_data_packet_with_cipher, read_init_packet_with_payload, read_tcp_packet,
     read_ws_data_frame_with_cipher, read_ws_handshake_init_with_payload, tcp_length_mask,
     write_data_packet_buffered_with_cipher, write_response_packet, write_tcp_packet,
@@ -1635,11 +1635,7 @@ fn handle_ws_connection(shared: Arc<Shared>, stream: TcpStream) {
     }
     while let Ok(Some(message)) = ws.recv_binary() {
         record_network(&shared, message.len() as u64, 0, 1);
-        let messages = match decode_ws_frame_batch(&message) {
-            Ok(Some(frames)) => frames,
-            Ok(None) => vec![message],
-            Err(_) => continue,
-        };
+        let messages = decode_ws_message_frames(&message);
         for message in messages {
             let (header, payload) =
                 match read_ws_data_frame_with_cipher(shared.ws_cipher, &mut transport, &message) {

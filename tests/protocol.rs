@@ -2250,6 +2250,12 @@ mod cipher_prologue_and_ws_path {
         assert_eq!(decoded[0], b"one");
         assert_eq!(decoded[2], b"three");
         assert!(decode_ws_frame_batch(b"plain").unwrap().is_none());
+        let ambiguous_single = [0xFEu8, 0x00, 0x00, 0x01, 0x02];
+        assert_eq!(
+            decode_ws_message_frames(&ambiguous_single),
+            vec![ambiguous_single.to_vec()]
+        );
+        assert_eq!(decode_ws_message_frames(&batch), decoded);
     }
 }
 

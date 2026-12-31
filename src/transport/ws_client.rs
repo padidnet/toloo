@@ -16,7 +16,7 @@ use crate::transport::noise::{
     write_ws_handshake_init_with_payload,
 };
 use crate::transport::stealth::{CipherMode, FrameHeader, RelayUri, StealthError};
-use crate::transport::ws_codec::{decode_ws_frame_batch, ws_path_for};
+use crate::transport::ws_codec::{decode_ws_message_frames, ws_path_for};
 
 /// Outbound WebSocket Noise client error.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -212,17 +212,13 @@ impl WsNoiseClient {
     }
 
     /// Open one WS binary message, including server-side coalesced `0xFE`
-    /// frame batches, preserving Noise nonce order.
+    /// frame batches, preserving Noise nonce order. Single encrypted frames
+    /// that merely begin with `0xFE` are passed through as single frames.
     pub fn open_message(
         &mut self,
         message: &[u8],
     ) -> Result<Vec<(FrameHeader, Vec<u8>)>, WsClientError> {
-        let batch = decode_ws_frame_batch(message)
-            .map_err(|error| TransportError::Io(error.to_string()))?;
-        let messages = match batch {
-            Some(frames) => frames,
-            None => vec![message.to_vec()],
-        };
+        let messages = decode_ws_message_frames(message);
         let cipher = self.cipher;
         let transport = self
             .transport

@@ -10,8 +10,8 @@ use crate::transport::noise::TransportError;
 use crate::transport::ws_codec::{MAX_WS_MESSAGE_BYTES, ws_client_key};
 
 pub use crate::transport::ws_codec::{
-    MAX_WS_COALESCED_FRAMES, decode_ws_frame_batch, encode_ws_frame, encode_ws_frame_batch,
-    ws_accept_key, ws_path_for,
+    MAX_WS_COALESCED_FRAMES, decode_ws_frame_batch, decode_ws_message_frames, encode_ws_frame,
+    encode_ws_frame_batch, ws_accept_key, ws_path_for,
 };
 
 /// WebSocket keepalive Ping cadence in seconds.

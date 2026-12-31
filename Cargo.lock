@@ -8168,7 +8168,7 @@ dependencies = [
 
 [[package]]
 name = "toloo"
-version = "0.5.7"
+version = "0.5.8"
 dependencies = [
  "android-activity",
  "android_logger",
