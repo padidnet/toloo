@@ -5,8 +5,8 @@ use core::fmt;
 use snow::{HandshakeState, TransportState};
 
 use crate::transport::stealth::{
-    FRAME_HEADER_LEN, FrameHeader, MAGIC_DATA, MAGIC_HANDSHAKE_INIT, MAGIC_HANDSHAKE_RESPONSE,
-    StealthConfig,
+    CipherMode, FRAME_HEADER_LEN, FrameHeader, MAGIC_DATA, MAGIC_HANDSHAKE_INIT,
+    MAGIC_HANDSHAKE_RESPONSE, StealthConfig,
 };
 
 /// Noise cipher suite used by Toloo Stealth Transport.
@@ -14,7 +14,9 @@ pub const NOISE_PATTERN: &str = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
 /// Maximum Noise transport overhead for ChaChaPoly/BLAKE2s IK (16-byte tag).
 pub const NOISE_TAG_LEN: usize = 16;
 /// Maximum handshake message payload buffer.
-const HANDSHAKE_BUF_LEN: usize = 512;
+const HANDSHAKE_BUF_LEN: usize = 8192;
+/// Maximum 0-RTT request bytes packed into Noise_IKpsk2 Flight 1.
+pub const MAX_FLIGHT1_PAYLOAD_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransportError {
@@ -51,36 +53,104 @@ impl From<snow::Error> for TransportError {
     }
 }
 
-/// Build a Noise_IKpsk2 initiator handshake (client side).
+/// Build a Noise_IKpsk2 initiator handshake (client side) with the default
+/// ChaChaPoly prologue binding.
 pub fn build_initiator(
     local_private_key: &[u8; 32],
     remote_public_key: &[u8; 32],
     psk: &[u8; 32],
+) -> Result<HandshakeState, TransportError> {
+    build_initiator_with_cipher(
+        local_private_key,
+        remote_public_key,
+        psk,
+        CipherMode::ChaChaPoly,
+    )
+}
+
+/// Build a Noise_IKpsk2 initiator with the 1-byte cipher mode bound into the
+/// Noise prologue.
+pub fn build_initiator_with_cipher(
+    local_private_key: &[u8; 32],
+    remote_public_key: &[u8; 32],
+    psk: &[u8; 32],
+    cipher: CipherMode,
 ) -> Result<HandshakeState, TransportError> {
     Ok(snow::Builder::new(
         NOISE_PATTERN
             .parse()
             .map_err(|error| TransportError::Noise(format!("{error:?}")))?,
     )
+    .prologue(&[cipher.as_u8()])
     .local_private_key(local_private_key)
     .remote_public_key(remote_public_key)
     .psk(2, psk)
     .build_initiator()?)
 }
 
-/// Build a Noise_IKpsk2 responder handshake (relay side).
+/// Build a Noise_IKpsk2 responder handshake (relay side) with the default
+/// ChaChaPoly prologue binding.
 pub fn build_responder(
     local_private_key: &[u8; 32],
     psk: &[u8; 32],
+) -> Result<HandshakeState, TransportError> {
+    build_responder_with_cipher(local_private_key, psk, CipherMode::ChaChaPoly)
+}
+
+/// Build a Noise_IKpsk2 responder with the 1-byte cipher mode bound into the
+/// Noise prologue.
+pub fn build_responder_with_cipher(
+    local_private_key: &[u8; 32],
+    psk: &[u8; 32],
+    cipher: CipherMode,
 ) -> Result<HandshakeState, TransportError> {
     Ok(snow::Builder::new(
         NOISE_PATTERN
             .parse()
             .map_err(|error| TransportError::Noise(format!("{error:?}")))?,
     )
+    .prologue(&[cipher.as_u8()])
     .local_private_key(local_private_key)
     .psk(2, psk)
     .build_responder()?)
+}
+
+fn encode_flight1_payload(
+    device_id: u64,
+    initial_payload: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    if initial_payload.len() > MAX_FLIGHT1_PAYLOAD_BYTES {
+        return Err(TransportError::InvalidHandshake(
+            "flight1 payload too large",
+        ));
+    }
+    let mut payload = Vec::with_capacity(10 + initial_payload.len());
+    payload.extend_from_slice(&device_id.to_le_bytes());
+    if !initial_payload.is_empty() {
+        payload.extend_from_slice(&(initial_payload.len() as u16).to_le_bytes());
+        payload.extend_from_slice(initial_payload);
+    }
+    Ok(payload)
+}
+
+fn decode_flight1_payload(payload: &[u8]) -> Result<(u64, &[u8]), TransportError> {
+    if payload.len() < 8 {
+        return Err(TransportError::InvalidHandshake("missing device_id"));
+    }
+    let device_id = u64::from_le_bytes(payload[..8].try_into().unwrap());
+    if payload.len() == 8 {
+        return Ok((device_id, &[]));
+    }
+    if payload.len() < 10 {
+        return Err(TransportError::InvalidHandshake("short flight1 payload"));
+    }
+    let len = u16::from_le_bytes(payload[8..10].try_into().unwrap()) as usize;
+    if len == 0 || len > MAX_FLIGHT1_PAYLOAD_BYTES || payload.len() != 10 + len {
+        return Err(TransportError::InvalidHandshake(
+            "invalid flight1 payload length",
+        ));
+    }
+    Ok((device_id, &payload[10..]))
 }
 
 /// Wrap Noise handshake message 1 with H1 magic and S1 junk padding.
@@ -89,8 +159,19 @@ pub fn write_init_packet(
     handshake: &mut HandshakeState,
     device_id: u64,
 ) -> Result<Vec<u8>, TransportError> {
-    let mut noise = [0u8; HANDSHAKE_BUF_LEN];
-    let len = handshake.write_message(&device_id.to_le_bytes(), &mut noise)?;
+    write_init_packet_with_payload(config, handshake, device_id, &[])
+}
+
+/// Wrap Noise handshake message 1 with an encrypted 0-RTT initial payload.
+pub fn write_init_packet_with_payload(
+    config: &StealthConfig,
+    handshake: &mut HandshakeState,
+    device_id: u64,
+    initial_payload: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    let payload = encode_flight1_payload(device_id, initial_payload)?;
+    let mut noise = [0u8; HANDSHAKE_BUF_LEN + MAX_FLIGHT1_PAYLOAD_BYTES];
+    let len = handshake.write_message(&payload, &mut noise)?;
     let junk = config
         .random_junk(config.s1 as usize)
         .map_err(|error| TransportError::Noise(error.to_string()))?;
@@ -107,17 +188,24 @@ pub fn read_init_packet(
     handshake: &mut HandshakeState,
     packet: &[u8],
 ) -> Result<u64, TransportError> {
+    Ok(read_init_packet_with_payload(config, handshake, packet)?.0)
+}
+
+/// Strip H1/S1 and read a Noise handshake Init plus optional 0-RTT payload.
+pub fn read_init_packet_with_payload(
+    config: &StealthConfig,
+    handshake: &mut HandshakeState,
+    packet: &[u8],
+) -> Result<(u64, Vec<u8>), TransportError> {
     let body = strip_packet(
         packet,
         config.magic[MAGIC_HANDSHAKE_INIT],
         config.s1 as usize,
     )?;
-    let mut payload = [0u8; HANDSHAKE_BUF_LEN];
+    let mut payload = [0u8; HANDSHAKE_BUF_LEN + MAX_FLIGHT1_PAYLOAD_BYTES];
     let len = handshake.read_message(body, &mut payload)?;
-    if len < 8 {
-        return Err(TransportError::InvalidHandshake("missing device_id"));
-    }
-    Ok(u64::from_le_bytes(payload[..8].try_into().unwrap()))
+    let (device_id, initial) = decode_flight1_payload(&payload[..len])?;
+    Ok((device_id, initial.to_vec()))
 }
 
 /// Write Noise handshake response with H2 magic, S2 padding, and relay time.
@@ -181,16 +269,45 @@ pub fn write_data_packet_buffered<'a>(
     payload: &[u8],
     buffer: &'a mut DataPacketBuffer,
 ) -> Result<&'a [u8], TransportError> {
+    write_data_packet_buffered_with_cipher(
+        config,
+        CipherMode::ChaChaPoly,
+        transport,
+        header,
+        payload,
+        buffer,
+    )
+}
+
+/// Encrypt one multiplexed frame using the listener cipher mode. `None` emits
+/// authenticated raw binary frames (`H4 magic + FrameHeader + payload`).
+pub fn write_data_packet_buffered_with_cipher<'a>(
+    config: &StealthConfig,
+    cipher: CipherMode,
+    transport: &mut TransportState,
+    header: &FrameHeader,
+    payload: &[u8],
+    buffer: &'a mut DataPacketBuffer,
+) -> Result<&'a [u8], TransportError> {
     let DataPacketBuffer { plain, packet } = buffer;
     plain.clear();
     plain.reserve(FRAME_HEADER_LEN + payload.len());
     plain.extend_from_slice(&header.encode_tcp_masked());
     plain.extend_from_slice(payload);
     packet.clear();
-    packet.resize(4 + plain.len() + NOISE_TAG_LEN, 0);
-    packet[..4].copy_from_slice(&config.magic[MAGIC_DATA].to_le_bytes());
-    let len = transport.write_message(plain, &mut packet[4..])?;
-    packet.truncate(4 + len);
+    match cipher {
+        CipherMode::ChaChaPoly => {
+            packet.resize(4 + plain.len() + NOISE_TAG_LEN, 0);
+            packet[..4].copy_from_slice(&config.magic[MAGIC_DATA].to_le_bytes());
+            let len = transport.write_message(plain, &mut packet[4..])?;
+            packet.truncate(4 + len);
+        }
+        CipherMode::None => {
+            packet.reserve(4 + plain.len());
+            packet.extend_from_slice(&config.magic[MAGIC_DATA].to_le_bytes());
+            packet.extend_from_slice(plain);
+        }
+    }
     Ok(packet)
 }
 
@@ -201,8 +318,18 @@ pub fn write_data_packet(
     header: &FrameHeader,
     payload: &[u8],
 ) -> Result<Vec<u8>, TransportError> {
+    write_data_packet_with_cipher(config, CipherMode::ChaChaPoly, transport, header, payload)
+}
+
+pub fn write_data_packet_with_cipher(
+    config: &StealthConfig,
+    cipher: CipherMode,
+    transport: &mut TransportState,
+    header: &FrameHeader,
+    payload: &[u8],
+) -> Result<Vec<u8>, TransportError> {
     let mut buffer = DataPacketBuffer::default();
-    write_data_packet_buffered(config, transport, header, payload, &mut buffer)
+    write_data_packet_buffered_with_cipher(config, cipher, transport, header, payload, &mut buffer)
         .map(|bytes| bytes.to_vec())
 }
 
@@ -212,15 +339,30 @@ pub fn read_data_packet(
     transport: &mut TransportState,
     packet: &[u8],
 ) -> Result<(FrameHeader, Vec<u8>), TransportError> {
+    read_data_packet_with_cipher(config, CipherMode::ChaChaPoly, transport, packet)
+}
+
+pub fn read_data_packet_with_cipher(
+    config: &StealthConfig,
+    cipher: CipherMode,
+    transport: &mut TransportState,
+    packet: &[u8],
+) -> Result<(FrameHeader, Vec<u8>), TransportError> {
     if packet.len() < 4
         || u32::from_le_bytes(packet[..4].try_into().unwrap()) != config.magic[MAGIC_DATA]
     {
         return Err(TransportError::InvalidMagic);
     }
-    let ciphertext = &packet[4..];
-    let mut plain = vec![0u8; ciphertext.len()];
-    let len = transport.read_message(ciphertext, &mut plain)?;
-    plain.truncate(len);
+    let body = &packet[4..];
+    let plain = match cipher {
+        CipherMode::ChaChaPoly => {
+            let mut plain = vec![0u8; body.len()];
+            let len = transport.read_message(body, &mut plain)?;
+            plain.truncate(len);
+            plain
+        }
+        CipherMode::None => body.to_vec(),
+    };
     if plain.len() < FRAME_HEADER_LEN {
         return Err(TransportError::Truncated);
     }
@@ -241,8 +383,17 @@ pub fn write_ws_handshake_init(
     handshake: &mut HandshakeState,
     device_id: u64,
 ) -> Result<Vec<u8>, TransportError> {
-    let mut noise = [0u8; HANDSHAKE_BUF_LEN];
-    let len = handshake.write_message(&device_id.to_le_bytes(), &mut noise)?;
+    write_ws_handshake_init_with_payload(handshake, device_id, &[])
+}
+
+pub fn write_ws_handshake_init_with_payload(
+    handshake: &mut HandshakeState,
+    device_id: u64,
+    initial_payload: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    let payload = encode_flight1_payload(device_id, initial_payload)?;
+    let mut noise = [0u8; HANDSHAKE_BUF_LEN + MAX_FLIGHT1_PAYLOAD_BYTES];
+    let len = handshake.write_message(&payload, &mut noise)?;
     Ok(noise[..len].to_vec())
 }
 
@@ -251,12 +402,17 @@ pub fn read_ws_handshake_init(
     handshake: &mut HandshakeState,
     message: &[u8],
 ) -> Result<u64, TransportError> {
-    let mut payload = [0u8; HANDSHAKE_BUF_LEN];
+    Ok(read_ws_handshake_init_with_payload(handshake, message)?.0)
+}
+
+pub fn read_ws_handshake_init_with_payload(
+    handshake: &mut HandshakeState,
+    message: &[u8],
+) -> Result<(u64, Vec<u8>), TransportError> {
+    let mut payload = [0u8; HANDSHAKE_BUF_LEN + MAX_FLIGHT1_PAYLOAD_BYTES];
     let len = handshake.read_message(message, &mut payload)?;
-    if len < 8 {
-        return Err(TransportError::InvalidHandshake("missing device_id"));
-    }
-    Ok(u64::from_le_bytes(payload[..8].try_into().unwrap()))
+    let (device_id, initial) = decode_flight1_payload(&payload[..len])?;
+    Ok((device_id, initial.to_vec()))
 }
 
 /// Write a Noise_IKpsk2 handshake Response message for WebSocket framing.
@@ -289,16 +445,31 @@ pub fn write_ws_data_frame(
     header: &FrameHeader,
     payload: &[u8],
 ) -> Result<Vec<u8>, TransportError> {
+    write_ws_data_frame_with_cipher(CipherMode::ChaChaPoly, transport, header, payload)
+}
+
+/// Encrypt/encode one WS transport frame using the listener cipher mode.
+pub fn write_ws_data_frame_with_cipher(
+    cipher: CipherMode,
+    transport: &mut TransportState,
+    header: &FrameHeader,
+    payload: &[u8],
+) -> Result<Vec<u8>, TransportError> {
     if payload.len() > u16::MAX as usize {
         return Err(TransportError::InvalidHandshake("frame payload too large"));
     }
     let mut plain = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
     plain.extend_from_slice(&header.encode());
     plain.extend_from_slice(payload);
-    let mut ciphertext = vec![0u8; plain.len() + NOISE_TAG_LEN];
-    let len = transport.write_message(&plain, &mut ciphertext)?;
-    ciphertext.truncate(len);
-    Ok(ciphertext)
+    match cipher {
+        CipherMode::ChaChaPoly => {
+            let mut ciphertext = vec![0u8; plain.len() + NOISE_TAG_LEN];
+            let len = transport.write_message(&plain, &mut ciphertext)?;
+            ciphertext.truncate(len);
+            Ok(ciphertext)
+        }
+        CipherMode::None => Ok(plain),
+    }
 }
 
 /// Decrypt one multiplexed frame from a Noise_IKpsk2-over-WebSocket message.
@@ -306,12 +477,26 @@ pub fn read_ws_data_frame(
     transport: &mut TransportState,
     message: &[u8],
 ) -> Result<(FrameHeader, Vec<u8>), TransportError> {
-    if message.len() < NOISE_TAG_LEN + FRAME_HEADER_LEN {
-        return Err(TransportError::Truncated);
-    }
-    let mut plain = vec![0u8; message.len()];
-    let len = transport.read_message(message, &mut plain)?;
-    plain.truncate(len);
+    read_ws_data_frame_with_cipher(CipherMode::ChaChaPoly, transport, message)
+}
+
+pub fn read_ws_data_frame_with_cipher(
+    cipher: CipherMode,
+    transport: &mut TransportState,
+    message: &[u8],
+) -> Result<(FrameHeader, Vec<u8>), TransportError> {
+    let plain = match cipher {
+        CipherMode::ChaChaPoly => {
+            if message.len() < NOISE_TAG_LEN + FRAME_HEADER_LEN {
+                return Err(TransportError::Truncated);
+            }
+            let mut plain = vec![0u8; message.len()];
+            let len = transport.read_message(message, &mut plain)?;
+            plain.truncate(len);
+            plain
+        }
+        CipherMode::None => message.to_vec(),
+    };
     if plain.len() < FRAME_HEADER_LEN {
         return Err(TransportError::Truncated);
     }

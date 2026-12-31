@@ -15,18 +15,22 @@ use toloo::api::sync::{
     MAX_RAW_CHUNK_FRAGMENT_BYTES, RAW_CHUNK_FRAME_HEADER_BYTES, RawChunkFrameHeader, RawChunkPlan,
     RawChunkRangePlan, encode_raw_chunk_frame_into,
 };
-use toloo::api::{API_STREAM_ID, ApiMessage, decode_message, encode_message};
+use toloo::api::{
+    API_STREAM_ID, ApiMessage, decode_message, encode_message, parse_idempotent_flight1_payload,
+};
 use toloo::server::{
     CostTimer, DashboardStats, Metrics, PrivateRelayPolicy, ProxyPolicy, ProxyUdpRouter,
     RelayTomlConfig, Router, RouterProfile, ServerRole, StorageBrokerHandle, Supervisor,
     TieredConfig, run_dashboard, serve_proxy_native_tcp_shared, serve_proxy_websocket_shared,
 };
 use toloo::transport::{
-    DataPacketBuffer, FRAME_TYPE_ARCHIVE_CHUNK, FRAME_TYPE_DATA, FrameHeader, ProxyList,
-    ProxyReplayGuard, RelayConfig, ResumeBody, WebSocket, build_responder, handshake_ephemeral_key,
-    has_known_magic, read_data_packet, read_init_packet, read_tcp_packet, read_ws_data_frame,
-    read_ws_handshake_init, tcp_length_mask, write_data_packet_buffered, write_response_packet,
-    write_tcp_packet, write_ws_data_frame, write_ws_handshake_response,
+    CipherMode, DataPacketBuffer, FRAME_TYPE_ARCHIVE_CHUNK, FRAME_TYPE_DATA, FrameHeader,
+    ProxyList, ProxyReplayGuard, RelayConfig, ResumeBody, WebSocket, build_responder,
+    build_responder_with_cipher, handshake_ephemeral_key, has_known_magic, read_data_packet,
+    read_data_packet_with_cipher, read_init_packet_with_payload, read_tcp_packet,
+    read_ws_data_frame_with_cipher, read_ws_handshake_init_with_payload, tcp_length_mask,
+    write_data_packet_buffered_with_cipher, write_response_packet, write_tcp_packet,
+    write_ws_data_frame_with_cipher, write_ws_handshake_response, ws_path_for,
 };
 
 const HELP: &str = "\
@@ -140,6 +144,9 @@ struct Shared {
     policy: PrivateRelayPolicy,
     proxy_list: ProxyList,
     metrics: Option<Arc<Metrics>>,
+    udp_cipher: CipherMode,
+    tcp_cipher: CipherMode,
+    ws_cipher: CipherMode,
 }
 
 struct UdpSession {
@@ -450,9 +457,13 @@ fn spawn_node_daemon(
         Some(path) => Some(toloo::config::load_authorities(path).map_err(|e| e.to_string())?),
         None => None,
     };
+    let capacity = section
+        .max_pool_bytes
+        .map(|max| options.capacity.min(max))
+        .unwrap_or(options.capacity);
     let broker = StorageBrokerHandle::open_with_config(
         &pool_path,
-        options.capacity,
+        capacity,
         &registry_dir,
         &quarantine_path,
         authorities,
@@ -536,6 +547,9 @@ fn spawn_node_daemon(
         policy,
         proxy_list,
         metrics: metrics_handle,
+        udp_cipher: section.udp_cipher,
+        tcp_cipher: section.tcp_cipher,
+        ws_cipher: section.ws_cipher,
     });
     if !shared.proxy_list.is_empty() {
         eprintln!(
@@ -618,44 +632,60 @@ fn spawn_proxy_daemon(
     if section.listen_udp.is_none() && section.listen_tcp.is_none() && section.listen_ws.is_none() {
         return Err("proxy role has no listeners configured".to_owned());
     }
-    let shared = Arc::new(ProxyShared {
-        config: config.clone(),
-        policy: ProxyPolicy {
-            allow_private_targets: section.allow_private_targets,
-            max_rate_kbps: section.max_rate_kbps,
-            connect_timeout_ms: 5000,
-        },
-        replay: Arc::new(Mutex::new(ProxyReplayGuard::new())),
-    });
+    let base_policy = ProxyPolicy {
+        allow_private_targets: section.allow_private_targets,
+        max_rate_kbps: section.max_rate_kbps,
+        connect_timeout_ms: 5000,
+        max_streams_per_conn: section.max_streams_per_conn.max(1),
+        cipher: CipherMode::ChaChaPoly,
+        udp_anti_amplification: true,
+    };
+    let replay = Arc::new(Mutex::new(ProxyReplayGuard::new()));
+    let proxy_for_cipher = |cipher: CipherMode| {
+        Arc::new(ProxyShared {
+            config: config.clone(),
+            policy: ProxyPolicy {
+                cipher,
+                ..base_policy
+            },
+            replay: replay.clone(),
+        })
+    };
     let workers = section.workers.clamp(1, 32);
     if let Some(addr) = &section.listen_udp {
         let socket = UdpSocket::bind(addr)
             .map_err(|error| format!("cannot bind proxy UDP {addr}: {error}"))?;
-        let udp_shared = shared.clone();
+        let udp_shared = proxy_for_cipher(section.udp_cipher);
         thread::spawn(move || run_proxy_udp_loop(udp_shared, socket));
         eprintln!("toloo-server proxy UDP listening on {addr}");
     }
     if let Some(addr) = &section.listen_tcp {
         let listener = TcpListener::bind(addr)
             .map_err(|error| format!("cannot bind proxy TCP {addr}: {error}"))?;
-        let tcp_shared = shared.clone();
+        let tcp_shared = proxy_for_cipher(section.tcp_cipher);
         thread::spawn(move || run_proxy_tcp_listener(tcp_shared, listener, workers, false));
         eprintln!("toloo-server proxy TCP listening on {addr}");
     }
     if let Some(addr) = &section.listen_ws {
         let listener = TcpListener::bind(addr)
             .map_err(|error| format!("cannot bind proxy WS {addr}: {error}"))?;
-        let ws_shared = shared.clone();
+        let ws_shared = proxy_for_cipher(section.ws_cipher);
         thread::spawn(move || run_proxy_tcp_listener(ws_shared, listener, workers, true));
         eprintln!("toloo-server proxy WebSocket listening on ws://{addr}");
     }
     eprintln!(
         "proxy URI (ws): {}",
-        config.proxy_invite_uri(toloo::transport::UriTransport::WebSocket)
+        config.proxy_invite_uri_with_cipher(
+            toloo::transport::UriTransport::WebSocket,
+            section.ws_cipher
+        )
     );
     eprintln!(
         "proxy URI (tcp): {}",
-        config.proxy_invite_uri(toloo::transport::UriTransport::StealthTcp)
+        config.proxy_invite_uri_with_cipher(
+            toloo::transport::UriTransport::StealthTcp,
+            section.tcp_cipher
+        )
     );
     Ok(())
 }
@@ -870,6 +900,7 @@ fn send_udp_frame(
     addr: SocketAddr,
     transport: &mut TransportState,
     buffer: &mut DataPacketBuffer,
+    cipher: CipherMode,
     frame_type: u8,
     payload: &[u8],
 ) -> bool {
@@ -883,7 +914,14 @@ fn send_udp_frame(
         flags: 0,
         reserved: 0,
     };
-    match write_data_packet_buffered(&shared.config.stealth, transport, &frame, payload, buffer) {
+    match write_data_packet_buffered_with_cipher(
+        &shared.config.stealth,
+        cipher,
+        transport,
+        &frame,
+        payload,
+        buffer,
+    ) {
         Ok(packet) if socket.send_to(packet, addr).is_ok() => {
             record_network(shared, 0, packet.len() as u64, 1);
             true
@@ -897,6 +935,7 @@ fn send_tcp_frame(
     stream: &mut TcpStream,
     transport: &mut TransportState,
     buffer: &mut DataPacketBuffer,
+    cipher: CipherMode,
     frame_type: u8,
     payload: &[u8],
 ) -> bool {
@@ -910,7 +949,14 @@ fn send_tcp_frame(
         flags: 0,
         reserved: 0,
     };
-    match write_data_packet_buffered(&shared.config.stealth, transport, &frame, payload, buffer) {
+    match write_data_packet_buffered_with_cipher(
+        &shared.config.stealth,
+        cipher,
+        transport,
+        &frame,
+        payload,
+        buffer,
+    ) {
         Ok(packet) if write_tcp_packet(stream, packet, shared.tcp_mask).is_ok() => {
             record_network(shared, 0, packet.len() as u64, 1);
             true
@@ -948,7 +994,8 @@ fn run_udp_loop(shared: Arc<Shared>, socket: UdpSocket) {
         }
         let magic = shared.config.stealth.magic;
         if packet.len() >= 4 && packet[..4] == magic[0].to_le_bytes() {
-            if let Some(accepted) = accept_handshake(&shared, packet, Some(addr)) {
+            if let Some(accepted) = accept_handshake(&shared, packet, Some(addr), shared.udp_cipher)
+            {
                 let mut released_workers = Vec::new();
                 for old in [accepted.session.replaced_id, accepted.session.evicted_id]
                     .into_iter()
@@ -966,6 +1013,7 @@ fn run_udp_loop(shared: Arc<Shared>, socket: UdpSocket) {
                     release_worker(&shared, worker_id);
                 }
                 let worker_id = accepted.session.worker_id;
+                let initial_payload = accepted.session.initial_payload;
                 let response_ok = socket.send_to(&accepted.response, addr).is_ok();
                 if response_ok {
                     sessions.insert(
@@ -979,6 +1027,25 @@ fn run_udp_loop(shared: Arc<Shared>, socket: UdpSocket) {
                             ),
                         },
                     );
+                    if !initial_payload.is_empty()
+                        && let Some(session) = sessions.get_mut(&addr)
+                    {
+                        let responses = handle_api_payload(&shared, &initial_payload);
+                        for output in responses {
+                            if let ApiOutput::Data(frame_type, response) = output {
+                                let _ = send_udp_frame(
+                                    &shared,
+                                    &socket,
+                                    addr,
+                                    &mut session.transport,
+                                    &mut session.packet_buf,
+                                    shared.udp_cipher,
+                                    frame_type,
+                                    &response,
+                                );
+                            }
+                        }
+                    }
                 } else {
                     release_worker(&shared, worker_id);
                 }
@@ -989,9 +1056,12 @@ fn run_udp_loop(shared: Arc<Shared>, socket: UdpSocket) {
             let Some(session) = sessions.get_mut(&addr) else {
                 continue;
             };
-            let Ok((header, payload)) =
-                read_data_packet(&shared.config.stealth, &mut session.transport, packet)
-            else {
+            let Ok((header, payload)) = read_data_packet_with_cipher(
+                &shared.config.stealth,
+                shared.udp_cipher,
+                &mut session.transport,
+                packet,
+            ) else {
                 continue;
             };
             if header.frame_type != FRAME_TYPE_DATA {
@@ -1008,6 +1078,7 @@ fn run_udp_loop(shared: Arc<Shared>, socket: UdpSocket) {
                                 addr,
                                 &mut session.transport,
                                 &mut session.packet_buf,
+                                shared.udp_cipher,
                                 frame_type,
                                 &response,
                             );
@@ -1021,6 +1092,7 @@ fn run_udp_loop(shared: Arc<Shared>, socket: UdpSocket) {
                                     addr,
                                     &mut session.transport,
                                     &mut session.packet_buf,
+                                    shared.udp_cipher,
                                     frame_type,
                                     bytes,
                                 );
@@ -1094,7 +1166,7 @@ fn handle_tcp_connection(shared: Arc<Shared>, mut stream: TcpStream) {
         }
         let magic = shared.config.stealth.magic;
         if session.is_none() && packet.len() >= 4 && packet[..4] == magic[0].to_le_bytes() {
-            let Some(accepted) = accept_handshake(&shared, &packet, None) else {
+            let Some(accepted) = accept_handshake(&shared, &packet, None, shared.tcp_cipher) else {
                 increment_dropped(&shared);
                 break;
             };
@@ -1102,6 +1174,7 @@ fn handle_tcp_connection(shared: Arc<Shared>, mut stream: TcpStream) {
                 release_worker(&shared, accepted.session.worker_id);
                 break;
             }
+            let initial_payload = accepted.session.initial_payload;
             session = Some(TcpSession {
                 transport: accepted.session.transport,
                 sender_pk: accepted.session.sender_pk,
@@ -1109,11 +1182,32 @@ fn handle_tcp_connection(shared: Arc<Shared>, mut stream: TcpStream) {
                 worker_id: accepted.session.worker_id,
                 packet_buf: DataPacketBuffer::with_capacity(MAX_RAW_CHUNK_FRAGMENT_BYTES),
             });
+            if !initial_payload.is_empty()
+                && let Some(active) = session.as_mut()
+            {
+                let responses = handle_api_payload(&shared, &initial_payload);
+                for output in responses {
+                    if let ApiOutput::Data(frame_type, response) = output {
+                        let _ = send_tcp_frame(
+                            &shared,
+                            &mut stream,
+                            &mut active.transport,
+                            &mut active.packet_buf,
+                            shared.tcp_cipher,
+                            frame_type,
+                            &response,
+                        );
+                    }
+                }
+            }
         } else if let Some(active) = session.as_mut() {
             if packet.len() >= 4 && packet[..4] == magic[3].to_le_bytes() {
-                let Ok((header, payload)) =
-                    read_data_packet(&shared.config.stealth, &mut active.transport, &packet)
-                else {
+                let Ok((header, payload)) = read_data_packet_with_cipher(
+                    &shared.config.stealth,
+                    shared.tcp_cipher,
+                    &mut active.transport,
+                    &packet,
+                ) else {
                     continue;
                 };
                 if header.frame_type != FRAME_TYPE_DATA {
@@ -1129,6 +1223,7 @@ fn handle_tcp_connection(shared: Arc<Shared>, mut stream: TcpStream) {
                                     &mut stream,
                                     &mut active.transport,
                                     &mut active.packet_buf,
+                                    shared.tcp_cipher,
                                     frame_type,
                                     &response,
                                 );
@@ -1141,6 +1236,7 @@ fn handle_tcp_connection(shared: Arc<Shared>, mut stream: TcpStream) {
                                         &mut stream,
                                         &mut active.transport,
                                         &mut active.packet_buf,
+                                        shared.tcp_cipher,
                                         frame_type,
                                         bytes,
                                     );
@@ -1155,6 +1251,7 @@ fn handle_tcp_connection(shared: Arc<Shared>, mut stream: TcpStream) {
                                         &mut stream,
                                         &mut active.transport,
                                         &mut active.packet_buf,
+                                        shared.tcp_cipher,
                                         frame_type,
                                         bytes,
                                     );
@@ -1200,12 +1297,14 @@ struct AcceptedSession {
     worker_id: u64,
     replaced_id: Option<u64>,
     evicted_id: Option<u64>,
+    initial_payload: Vec<u8>,
 }
 
 fn accept_handshake(
     shared: &Shared,
     packet: &[u8],
     peer: Option<SocketAddr>,
+    cipher: CipherMode,
 ) -> Option<AcceptedHandshake> {
     let config = &shared.config;
     let ephemeral = handshake_ephemeral_key(packet, config.stealth.s1 as usize)?;
@@ -1219,8 +1318,13 @@ fn accept_handshake(
             return None;
         }
     }
-    let mut handshake = build_responder(&config.private_key, &config.psk).ok()?;
-    let device_id = read_init_packet(&config.stealth, &mut handshake, packet).ok()?;
+    let mut handshake =
+        build_responder_with_cipher(&config.private_key, &config.psk, cipher).ok()?;
+    let (device_id, initial_payload) =
+        read_init_packet_with_payload(&config.stealth, &mut handshake, packet).ok()?;
+    if !initial_payload.is_empty() && parse_idempotent_flight1_payload(&initial_payload).is_none() {
+        return None;
+    }
     let sender_pk: [u8; 32] = handshake.get_remote_static()?.try_into().ok()?;
     let response = write_response_packet(&config.stealth, &mut handshake, now_seconds).ok()?;
     let transport = handshake.into_transport_mode().ok()?;
@@ -1249,6 +1353,7 @@ fn accept_handshake(
             worker_id,
             replaced_id: outcome.replaced.map(|old| old.session_id),
             evicted_id: outcome.evicted.map(|old| old.session_id),
+            initial_payload,
         },
     };
     publish_stats(shared);
@@ -1267,6 +1372,7 @@ fn send_ws_frame(
     shared: &Shared,
     ws: &mut WebSocket,
     transport: &mut TransportState,
+    cipher: CipherMode,
     frame_type: u8,
     payload: &[u8],
 ) -> bool {
@@ -1280,13 +1386,90 @@ fn send_ws_frame(
         flags: 0,
         reserved: 0,
     };
-    match write_ws_data_frame(transport, &frame, payload) {
+    match write_ws_data_frame_with_cipher(cipher, transport, &frame, payload) {
         Ok(message) if ws.send_binary(&message).is_ok() => {
             record_network(shared, 0, message.len() as u64, 1);
             true
         }
         _ => false,
     }
+}
+
+fn flush_ws_batch(shared: &Shared, ws: &mut WebSocket, pending: &mut Vec<Vec<u8>>) -> bool {
+    if pending.is_empty() {
+        return true;
+    }
+    if pending.len() > 1 {
+        let refs: Vec<&[u8]> = pending.iter().map(Vec::as_slice).collect();
+        if let Ok(Some(batch)) = encode_ws_frame_batch(&refs)
+            && ws.send_binary(&batch).is_ok()
+        {
+            record_network(shared, 0, batch.len() as u64, 1);
+            pending.clear();
+            return true;
+        }
+    }
+    let mut ok = true;
+    for frame in pending.iter() {
+        if ws.send_binary(frame).is_err() {
+            ok = false;
+            break;
+        }
+        record_network(shared, 0, frame.len() as u64, 1);
+    }
+    pending.clear();
+    ok
+}
+
+fn send_ws_api_outputs(
+    shared: &Shared,
+    ws: &mut WebSocket,
+    transport: &mut TransportState,
+    cipher: CipherMode,
+    outputs: Vec<ApiOutput>,
+) {
+    let mut pending: Vec<Vec<u8>> = Vec::new();
+    for output in outputs {
+        match output {
+            ApiOutput::Data(frame_type, response) => {
+                if response.len() > u16::MAX as usize {
+                    continue;
+                }
+                let frame = FrameHeader {
+                    frame_type,
+                    stream_id: API_STREAM_ID,
+                    payload_len: response.len() as u16,
+                    flags: 0,
+                    reserved: 0,
+                };
+                if let Ok(encrypted) =
+                    write_ws_data_frame_with_cipher(cipher, transport, &frame, &response)
+                {
+                    pending.push(encrypted);
+                    if pending.len() >= toloo::transport::MAX_WS_COALESCED_FRAMES {
+                        let _ = flush_ws_batch(shared, ws, &mut pending);
+                    }
+                }
+            }
+            ApiOutput::RawChunk(plan) => {
+                let _ = flush_ws_batch(shared, ws, &mut pending);
+                let timer = CostTimer::start(shared.metrics.as_ref());
+                stream_raw_plan(shared, &plan, |frame_type, bytes| {
+                    let _ = send_ws_frame(shared, ws, transport, cipher, frame_type, bytes);
+                });
+                timer.finish(false);
+            }
+            ApiOutput::RawChunkRange(plan) => {
+                let _ = flush_ws_batch(shared, ws, &mut pending);
+                let timer = CostTimer::start(shared.metrics.as_ref());
+                stream_raw_range_plan(shared, &plan, |frame_type, bytes| {
+                    let _ = send_ws_frame(shared, ws, transport, cipher, frame_type, bytes);
+                });
+                timer.finish(false);
+            }
+        }
+    }
+    let _ = flush_ws_batch(shared, ws, &mut pending);
 }
 
 fn run_ws_loop(shared: Arc<Shared>, listener: TcpListener) {
@@ -1300,7 +1483,8 @@ fn run_ws_loop(shared: Arc<Shared>, listener: TcpListener) {
 }
 
 fn handle_ws_connection(shared: Arc<Shared>, stream: TcpStream) {
-    let mut ws = match WebSocket::accept(stream) {
+    let expected_path = ws_path_for(&shared.config.public_key, &shared.config.psk);
+    let mut ws = match WebSocket::accept_with_path(stream, Some(&expected_path)) {
         Ok(ws) => ws,
         Err(_) => {
             increment_dropped(&shared);
@@ -1331,20 +1515,29 @@ fn handle_ws_connection(shared: Arc<Shared>, stream: TcpStream) {
             return;
         }
     }
-    let mut handshake = match build_responder(&shared.config.private_key, &shared.config.psk) {
+    let mut handshake = match build_responder_with_cipher(
+        &shared.config.private_key,
+        &shared.config.psk,
+        shared.ws_cipher,
+    ) {
         Ok(handshake) => handshake,
         Err(_) => {
             increment_dropped(&shared);
             return;
         }
     };
-    let device_id = match read_ws_handshake_init(&mut handshake, &first) {
-        Ok(device_id) => device_id,
-        Err(_) => {
-            increment_dropped(&shared);
-            return;
-        }
-    };
+    let (device_id, initial_payload) =
+        match read_ws_handshake_init_with_payload(&mut handshake, &first) {
+            Ok(values) => values,
+            Err(_) => {
+                increment_dropped(&shared);
+                return;
+            }
+        };
+    if !initial_payload.is_empty() && parse_idempotent_flight1_payload(&initial_payload).is_none() {
+        increment_dropped(&shared);
+        return;
+    }
     let sender_pk: [u8; 32] = match handshake
         .get_remote_static()
         .and_then(|bytes| bytes.try_into().ok())
@@ -1392,46 +1585,47 @@ fn handle_ws_connection(shared: Arc<Shared>, stream: TcpStream) {
         router.register_device(sender_pk, device_id, session_id, None, now_ms());
     }
     publish_stats(&shared);
+    if !initial_payload.is_empty() {
+        let responses = handle_api_payload(&shared, &initial_payload);
+        send_ws_api_outputs(
+            &shared,
+            &mut ws,
+            &mut transport,
+            shared.ws_cipher,
+            responses,
+        );
+    }
     while let Ok(Some(message)) = ws.recv_binary() {
         record_network(&shared, message.len() as u64, 0, 1);
-        let (header, payload) = match read_ws_data_frame(&mut transport, &message) {
-            Ok(frame) => frame,
+        let messages = match decode_ws_frame_batch(&message) {
+            Ok(Some(frames)) => frames,
+            Ok(None) => vec![message],
             Err(_) => continue,
         };
-        if header.frame_type != FRAME_TYPE_DATA {
-            continue;
-        }
-        if header.stream_id == API_STREAM_ID {
-            let responses = handle_api_payload(&shared, &payload);
-            for output in responses {
-                match output {
-                    ApiOutput::Data(frame_type, response) => {
-                        let _ =
-                            send_ws_frame(&shared, &mut ws, &mut transport, frame_type, &response);
-                    }
-                    ApiOutput::RawChunk(plan) => {
-                        let timer = CostTimer::start(shared.metrics.as_ref());
-                        stream_raw_plan(&shared, &plan, |frame_type, bytes| {
-                            let _ =
-                                send_ws_frame(&shared, &mut ws, &mut transport, frame_type, bytes);
-                        });
-                        timer.finish(false);
-                    }
-                    ApiOutput::RawChunkRange(plan) => {
-                        let timer = CostTimer::start(shared.metrics.as_ref());
-                        stream_raw_range_plan(&shared, &plan, |frame_type, bytes| {
-                            let _ =
-                                send_ws_frame(&shared, &mut ws, &mut transport, frame_type, bytes);
-                        });
-                        timer.finish(false);
-                    }
-                }
+        for message in messages {
+            let (header, payload) =
+                match read_ws_data_frame_with_cipher(shared.ws_cipher, &mut transport, &message) {
+                    Ok(frame) => frame,
+                    Err(_) => continue,
+                };
+            if header.frame_type != FRAME_TYPE_DATA {
+                continue;
             }
-        } else if shared.policy.admits(&payload) {
-            let _ = shared.broker.accept_batch(vec![payload], now_ms());
-            publish_stats(&shared);
-        } else {
-            increment_dropped(&shared);
+            if header.stream_id == API_STREAM_ID {
+                let responses = handle_api_payload(&shared, &payload);
+                send_ws_api_outputs(
+                    &shared,
+                    &mut ws,
+                    &mut transport,
+                    shared.ws_cipher,
+                    responses,
+                );
+            } else if shared.policy.admits(&payload) {
+                let _ = shared.broker.accept_batch(vec![payload], now_ms());
+                publish_stats(&shared);
+            } else {
+                increment_dropped(&shared);
+            }
         }
     }
     {

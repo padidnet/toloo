@@ -8,6 +8,8 @@
 use core::fmt;
 use std::path::PathBuf;
 
+use crate::transport::stealth::CipherMode;
+
 /// Invalid multi-role config error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigError {
@@ -41,6 +43,12 @@ pub struct NodeSection {
     pub listen_ws: Option<String>,
     pub workers: usize,
     pub pool_path: Option<PathBuf>,
+    /// Default listener cipher (`chachapoly` unless overridden).
+    pub cipher: CipherMode,
+    pub udp_cipher: CipherMode,
+    pub tcp_cipher: CipherMode,
+    pub ws_cipher: CipherMode,
+    pub max_pool_bytes: Option<u64>,
 }
 
 impl Default for NodeSection {
@@ -52,6 +60,11 @@ impl Default for NodeSection {
             listen_ws: None,
             workers: 4,
             pool_path: None,
+            cipher: CipherMode::ChaChaPoly,
+            udp_cipher: CipherMode::ChaChaPoly,
+            tcp_cipher: CipherMode::ChaChaPoly,
+            ws_cipher: CipherMode::ChaChaPoly,
+            max_pool_bytes: None,
         }
     }
 }
@@ -66,6 +79,12 @@ pub struct ProxySection {
     pub workers: usize,
     pub max_rate_kbps: u32,
     pub allow_private_targets: bool,
+    pub cipher: CipherMode,
+    pub udp_cipher: CipherMode,
+    pub tcp_cipher: CipherMode,
+    pub ws_cipher: CipherMode,
+    pub max_streams_per_conn: usize,
+    pub max_pool_bytes: Option<u64>,
 }
 
 impl Default for ProxySection {
@@ -78,6 +97,12 @@ impl Default for ProxySection {
             workers: 4,
             max_rate_kbps: 0,
             allow_private_targets: false,
+            cipher: CipherMode::ChaChaPoly,
+            udp_cipher: CipherMode::ChaChaPoly,
+            tcp_cipher: CipherMode::ChaChaPoly,
+            ws_cipher: CipherMode::ChaChaPoly,
+            max_streams_per_conn: 128,
+            max_pool_bytes: None,
         }
     }
 }
@@ -164,6 +189,25 @@ impl RelayTomlConfig {
                         "pool_path" => {
                             node.pool_path = Some(PathBuf::from(parse_string(value, line_number)?));
                         }
+                        "cipher" => {
+                            let cipher = parse_cipher(value, line_number)?;
+                            node.cipher = cipher;
+                            node.udp_cipher = cipher;
+                            node.tcp_cipher = cipher;
+                            node.ws_cipher = cipher;
+                        }
+                        "listen_udp_cipher" | "udp_cipher" | "cipher_udp" => {
+                            node.udp_cipher = parse_cipher(value, line_number)?;
+                        }
+                        "listen_tcp_cipher" | "tcp_cipher" | "cipher_tcp" => {
+                            node.tcp_cipher = parse_cipher(value, line_number)?;
+                        }
+                        "listen_ws_cipher" | "ws_cipher" | "cipher_ws" => {
+                            node.ws_cipher = parse_cipher(value, line_number)?;
+                        }
+                        "max_pool_bytes" | "max_disk_bytes" => {
+                            node.max_pool_bytes = Some(parse_u64(value, line_number)?);
+                        }
                         other => {
                             return Err(ConfigError::new(
                                 line_number,
@@ -195,6 +239,28 @@ impl RelayTomlConfig {
                         }
                         "allow_private_targets" => {
                             proxy.allow_private_targets = parse_bool(value, line_number)?;
+                        }
+                        "cipher" => {
+                            let cipher = parse_cipher(value, line_number)?;
+                            proxy.cipher = cipher;
+                            proxy.udp_cipher = cipher;
+                            proxy.tcp_cipher = cipher;
+                            proxy.ws_cipher = cipher;
+                        }
+                        "listen_udp_cipher" | "udp_cipher" | "cipher_udp" => {
+                            proxy.udp_cipher = parse_cipher(value, line_number)?;
+                        }
+                        "listen_tcp_cipher" | "tcp_cipher" | "cipher_tcp" => {
+                            proxy.tcp_cipher = parse_cipher(value, line_number)?;
+                        }
+                        "listen_ws_cipher" | "ws_cipher" | "cipher_ws" => {
+                            proxy.ws_cipher = parse_cipher(value, line_number)?;
+                        }
+                        "max_streams_per_conn" => {
+                            proxy.max_streams_per_conn = parse_usize(value, line_number)?.max(1);
+                        }
+                        "max_pool_bytes" | "max_disk_bytes" => {
+                            proxy.max_pool_bytes = Some(parse_u64(value, line_number)?);
                         }
                         other => {
                             return Err(ConfigError::new(
@@ -305,6 +371,18 @@ fn parse_string(value: &str, line: usize) -> Result<String, ConfigError> {
         return Ok(value[1..value.len() - 1].to_owned());
     }
     Err(ConfigError::new(line, "expected quoted string value"))
+}
+
+fn parse_cipher(value: &str, line: usize) -> Result<CipherMode, ConfigError> {
+    let raw = if value.len() >= 2
+        && ((value.starts_with('"') && value.ends_with('"'))
+            || (value.starts_with('\'') && value.ends_with('\'')))
+    {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    };
+    CipherMode::parse(raw).ok_or_else(|| ConfigError::new(line, "unknown cipher mode"))
 }
 
 fn parse_bool(value: &str, line: usize) -> Result<bool, ConfigError> {

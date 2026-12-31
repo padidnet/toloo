@@ -25,7 +25,8 @@ pub use message::{
     MAX_API_MESSAGE_BYTES, MAX_ARTIFACT_BYTES, MAX_OPAQUE_ENVELOPE_BYTES, MAX_OPAQUE_SYNC_LIMIT,
     MAX_REGISTRY_TRANSFER_BYTES, MAX_RELEASE_HEAD_BYTES, MAX_RELEASE_PROOF_BYTES, OpaqueSyncRecord,
     OpaqueSyncRequest, OpaqueSyncStatus, RegistryApplyResult, RegistryGetRequest, RegistryTransfer,
-    ValidationStatus, decode_message, encode_message,
+    ValidationStatus, decode_message, encode_message, is_idempotent_flight1_message,
+    parse_idempotent_flight1_payload,
 };
 pub use push::{
     MAX_DEVICE_TOKEN_BYTES, MAX_UNACKED_PUSHES, PUSH_GATEWAY_URL, PUSH_LEASE_MS, PushAckCursor,

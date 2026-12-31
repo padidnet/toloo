@@ -77,6 +77,12 @@ impl From<std::io::Error> for ProxyDialError {
     }
 }
 
+impl From<crate::transport::noise::TransportError> for ProxyDialError {
+    fn from(error: crate::transport::noise::TransportError) -> Self {
+        Self::Noise(error.to_string())
+    }
+}
+
 impl From<snow::Error> for ProxyDialError {
     fn from(error: snow::Error) -> Self {
         Self::Noise(error.to_string())
@@ -362,31 +368,50 @@ pub fn resolve_proxy_target(
     allow_private_targets: bool,
 ) -> Result<SocketAddr, ProxyDialError> {
     header.validate()?;
-    match header.addr_type {
+    resolve_target_spec(
+        header.addr_type,
+        &header.target_addr,
+        header.target_port,
+        allow_private_targets,
+    )
+}
+
+/// Resolve one explicit (addr_type, addr, port) target under anti-SSRF policy.
+pub fn resolve_target_spec(
+    addr_type: u8,
+    target_addr: &str,
+    target_port: u16,
+    allow_private_targets: bool,
+) -> Result<SocketAddr, ProxyDialError> {
+    if target_port == 0 || target_addr.is_empty() || target_addr.len() > 255 {
+        return Err(ProxyDialError::InvalidHeader("target"));
+    }
+    match addr_type {
         PROXY_ADDR_IPV4 => {
-            let ip = header
-                .target_addr
+            let ip = target_addr
                 .parse::<Ipv4Addr>()
                 .map_err(|_| ProxyDialError::InvalidHeader("ipv4"))?;
             let ip = IpAddr::V4(ip);
             if !allow_private_targets && !is_global_ip(ip) {
                 return Err(ProxyDialError::PrivateTarget);
             }
-            Ok(SocketAddr::new(ip, header.target_port))
+            Ok(SocketAddr::new(ip, target_port))
         }
         PROXY_ADDR_IPV6 => {
-            let ip = header
-                .target_addr
+            let ip = target_addr
                 .parse::<Ipv6Addr>()
                 .map_err(|_| ProxyDialError::InvalidHeader("ipv6"))?;
             let ip = IpAddr::V6(ip);
             if !allow_private_targets && !is_global_ip(ip) {
                 return Err(ProxyDialError::PrivateTarget);
             }
-            Ok(SocketAddr::new(ip, header.target_port))
+            Ok(SocketAddr::new(ip, target_port))
         }
         PROXY_ADDR_DOMAIN => {
-            let addresses: Vec<SocketAddr> = (header.target_addr.as_str(), header.target_port)
+            if target_addr.parse::<IpAddr>().is_ok() {
+                return Err(ProxyDialError::InvalidHeader("domain"));
+            }
+            let addresses: Vec<SocketAddr> = (target_addr, target_port)
                 .to_socket_addrs()
                 .map_err(|_| ProxyDialError::TargetResolution)?
                 .collect();

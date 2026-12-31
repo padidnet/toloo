@@ -8,6 +8,10 @@ use crate::transport::noise::TransportError;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_MESSAGE_BYTES: usize = 512 * 1024;
+/// WebSocket keepalive Ping cadence in seconds.
+pub const WS_PING_INTERVAL_SECS: u64 = 20;
+/// Maximum encrypted frames coalesced into one WS binary message.
+pub const MAX_WS_COALESCED_FRAMES: usize = 32;
 const MAX_WS_HEADER_BYTES: usize = 16 * 1024;
 const OPCODE_CONTINUATION: u8 = 0x0;
 const OPCODE_TEXT: u8 = 0x1;
@@ -25,13 +29,31 @@ pub struct WebSocket {
 impl WebSocket {
     /// Accept a server-side WebSocket upgrade on `stream`.
     pub fn accept(stream: TcpStream) -> Result<Self, TransportError> {
+        Self::accept_with_path(stream, None)
+    }
+
+    /// Accept a WebSocket upgrade and require the exact request path.
+    pub fn accept_with_path(
+        stream: TcpStream,
+        expected_path: Option<&str>,
+    ) -> Result<Self, TransportError> {
         let mut stream = stream;
         let headers = read_http_headers(&mut stream, false)?;
         let text = String::from_utf8_lossy(&headers);
         let mut lines = text.split("\r\n");
         let request_line = lines.next().unwrap_or_default();
-        if !request_line.starts_with("GET ") || !request_line.contains("HTTP/1.1") {
+        let mut request_parts = request_line.split_whitespace();
+        if request_parts.next() != Some("GET")
+            || request_parts.next().is_none()
+            || request_parts.next() != Some("HTTP/1.1")
+        {
             return Err(TransportError::InvalidHandshake("websocket request line"));
+        }
+        let request_path = request_line.split_whitespace().nth(1).unwrap_or_default();
+        if let Some(expected) = expected_path
+            && request_path != expected
+        {
+            return Err(TransportError::InvalidHandshake("websocket path mismatch"));
         }
         let mut key = None;
         let mut upgrade_ok = false;
@@ -113,46 +135,27 @@ impl WebSocket {
         })
     }
 
+    /// Send a WebSocket Ping control frame (used for 20s CDN keepalives).
+    pub fn send_ping(&mut self, payload: &[u8]) -> io::Result<()> {
+        self.send_frame(OPCODE_PING, payload)
+    }
+
+    /// Clone the underlying TCP handle for lock-protected frame writers.
+    pub fn try_clone_stream(&self) -> io::Result<TcpStream> {
+        self.stream.try_clone()
+    }
+
+    pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        self.stream.set_read_timeout(timeout)
+    }
+
     /// Send one binary message.
     pub fn send_binary(&mut self, payload: &[u8]) -> io::Result<()> {
         self.send_frame(OPCODE_BINARY, payload)
     }
 
     fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
-        if payload.len() > MAX_WS_MESSAGE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "websocket payload too large",
-            ));
-        }
-        let mut frame = Vec::with_capacity(payload.len() + 14);
-        frame.push(0x80 | (opcode & 0x0f));
-        let masked = self.client;
-        let mask_bit = if masked { 0x80 } else { 0 };
-        let len = payload.len();
-        if len < 126 {
-            frame.push(mask_bit | len as u8);
-        } else if len <= u16::MAX as usize {
-            frame.push(mask_bit | 126);
-            frame.extend_from_slice(&(len as u16).to_be_bytes());
-        } else {
-            frame.push(mask_bit | 127);
-            frame.extend_from_slice(&(len as u64).to_be_bytes());
-        }
-        if masked {
-            let mut mask = [0u8; 4];
-            getrandom::getrandom(&mut mask)
-                .map_err(|_| io::Error::other("websocket mask random"))?;
-            frame.extend_from_slice(&mask);
-            frame.extend(
-                payload
-                    .iter()
-                    .enumerate()
-                    .map(|(index, byte)| byte ^ mask[index % 4]),
-            );
-        } else {
-            frame.extend_from_slice(payload);
-        }
+        let frame = encode_ws_frame(self.client, opcode, payload)?;
         self.stream.write_all(&frame)?;
         self.stream.flush()
     }
@@ -261,6 +264,130 @@ impl WebSocket {
     pub fn stream_mut(&mut self) -> &mut TcpStream {
         &mut self.stream
     }
+}
+
+/// Encode one RFC 6455 frame (masking client->server frames when `client` is
+/// true). Used by multiplexed proxy writers that hold a cloned TCP handle.
+pub fn encode_ws_frame(client: bool, opcode: u8, payload: &[u8]) -> io::Result<Vec<u8>> {
+    if payload.len() > MAX_WS_MESSAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "websocket payload too large",
+        ));
+    }
+    let mut frame = Vec::with_capacity(payload.len() + 14);
+    frame.push(0x80 | (opcode & 0x0f));
+    let mask_bit = if client { 0x80 } else { 0 };
+    let len = payload.len();
+    if len < 126 {
+        frame.push(mask_bit | len as u8);
+    } else if len <= u16::MAX as usize {
+        frame.push(mask_bit | 126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        frame.push(mask_bit | 127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    if client {
+        let mut mask = [0u8; 4];
+        getrandom::getrandom(&mut mask).map_err(|_| io::Error::other("websocket mask random"))?;
+        frame.extend_from_slice(&mask);
+        frame.extend(
+            payload
+                .iter()
+                .enumerate()
+                .map(|(index, byte)| byte ^ mask[index % 4]),
+        );
+    } else {
+        frame.extend_from_slice(payload);
+    }
+    Ok(frame)
+}
+
+/// Deterministic CDN-facing WebSocket ingress path:
+/// `/ws/<hex(BLAKE3("toloo-ws-path" || pk || psk)[0..16])>`.
+pub fn ws_path_for(public_key: &[u8; 32], psk: &[u8; 32]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"toloo-ws-path");
+    hasher.update(public_key);
+    hasher.update(psk);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(35);
+    hex.push_str("/ws/");
+    for byte in &digest.as_bytes()[..16] {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+/// Encode a batch of small encrypted frames into one WS binary message.
+/// Format: `[0xFE][u16 count][u16 len + frame bytes]...`.
+pub fn encode_ws_frame_batch(frames: &[&[u8]]) -> io::Result<Option<Vec<u8>>> {
+    if frames.is_empty() || frames.len() > MAX_WS_COALESCED_FRAMES {
+        return Ok(None);
+    }
+    let total: usize = frames.iter().map(|frame| 2 + frame.len()).sum();
+    if total + 3 > MAX_WS_MESSAGE_BYTES {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(3 + total);
+    out.push(0xFE);
+    out.extend_from_slice(&(frames.len() as u16).to_le_bytes());
+    for frame in frames {
+        if frame.len() > u16::MAX as usize {
+            return Ok(None);
+        }
+        out.extend_from_slice(&(frame.len() as u16).to_le_bytes());
+        out.extend_from_slice(frame);
+    }
+    Ok(Some(out))
+}
+
+/// Decode a coalesced WS binary message, or return `None` for a single frame.
+pub fn decode_ws_frame_batch(message: &[u8]) -> io::Result<Option<Vec<Vec<u8>>>> {
+    if message.first() != Some(&0xFE) {
+        return Ok(None);
+    }
+    if message.len() < 3 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short websocket frame batch",
+        ));
+    }
+    let count = u16::from_le_bytes([message[1], message[2]]) as usize;
+    if count == 0 || count > MAX_WS_COALESCED_FRAMES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid websocket frame batch count",
+        ));
+    }
+    let mut offset = 3usize;
+    let mut frames = Vec::with_capacity(count);
+    for _ in 0..count {
+        if offset + 2 > message.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated websocket frame batch",
+            ));
+        }
+        let len = u16::from_le_bytes([message[offset], message[offset + 1]]) as usize;
+        offset += 2;
+        if len == 0 || offset + len > message.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated websocket frame batch item",
+            ));
+        }
+        frames.push(message[offset..offset + len].to_vec());
+        offset += len;
+    }
+    if offset != message.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing websocket frame batch bytes",
+        ));
+    }
+    Ok(Some(frames))
 }
 
 fn read_http_headers(stream: &mut TcpStream, _client: bool) -> io::Result<Vec<u8>> {

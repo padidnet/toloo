@@ -545,3 +545,26 @@ fn validate_reason(reason: Option<&str>) -> Result<(), ApiError> {
     }
     Ok(())
 }
+/// Whether an API message is safe to process as a 0-RTT Noise Flight-1
+/// payload before Flight 2 completes. Only idempotent read/sync operations
+/// are allowed; writes, pushes, registry apply, refill, and merge mutations
+/// must wait for the established session.
+pub fn is_idempotent_flight1_message(message: &ApiMessage) -> bool {
+    matches!(
+        message,
+        ApiMessage::Hello { .. }
+            | ApiMessage::RegistryGet { .. }
+            | ApiMessage::HeadRequest { .. }
+            | ApiMessage::SyncSliceRequest { .. }
+            | ApiMessage::FetchSeqRange { .. }
+            | ApiMessage::FetchByEid { .. }
+            | ApiMessage::RoomHistoryRequest { .. }
+    )
+}
+
+/// Decode a Flight-1 payload and accept it only if it is an idempotent
+/// read/sync API operation.
+pub fn parse_idempotent_flight1_payload(payload: &[u8]) -> Option<ApiMessage> {
+    let message = decode_message(payload).ok()?;
+    is_idempotent_flight1_message(&message).then_some(message)
+}

@@ -71,6 +71,66 @@ impl MimicTemplate {
     }
 }
 
+/// Per-listener steady-state transport cipher mode.
+///
+/// `ChaChaPoly` is the default full Noise transport encryption. `None` is
+/// auth-only: handshake Flights 1/2 are still full Noise_IKpsk2 (bound by the
+/// prologue cipher byte) but steady-state frames are raw binary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CipherMode {
+    None,
+    ChaChaPoly,
+}
+
+impl Default for CipherMode {
+    fn default() -> Self {
+        Self::ChaChaPoly
+    }
+}
+
+impl CipherMode {
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::None => 0x00,
+            Self::ChaChaPoly => 0x01,
+        }
+    }
+
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0x00 => Some(Self::None),
+            0x01 => Some(Self::ChaChaPoly),
+            _ => None,
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "none" | "0" | "c0" | "auth" | "auth-only" => Some(Self::None),
+            "chachapoly" | "chacha" | "1" | "c1" | "full" => Some(Self::ChaChaPoly),
+            _ => None,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ChaChaPoly => "chachapoly",
+        }
+    }
+
+    pub const fn uri_value(self) -> &'static str {
+        match self {
+            Self::None => "0",
+            Self::ChaChaPoly => "1",
+        }
+    }
+
+    pub const fn is_default(self) -> bool {
+        matches!(self, Self::ChaChaPoly)
+    }
+}
+
 /// Per-relay randomized stealth configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StealthConfig {
@@ -285,18 +345,36 @@ impl RelayConfig {
     }
 
     pub fn invite_uri(&self) -> String {
+        self.invite_uri_with_cipher(CipherMode::ChaChaPoly)
+    }
+
+    pub fn invite_uri_with_cipher(&self, cipher: CipherMode) -> String {
+        let cipher_tag = if cipher.is_default() {
+            String::new()
+        } else {
+            format!("&c={}", cipher.uri_value())
+        };
         format!(
-            "toloo://relay/{}:{}?pk={}&psk={}&{}",
+            "toloo://relay/{}:{}?pk={}&psk={}&{}{}",
             format_host(&self.host),
             self.port,
             encode_b64url(&self.public_key),
             encode_b64url(&self.psk),
-            self.stealth.uri_component()
+            self.stealth.uri_component(),
+            cipher_tag
         )
     }
 
     /// Invite URI for the same key material when serving the proxy role.
     pub fn proxy_invite_uri(&self, transport: UriTransport) -> String {
+        self.proxy_invite_uri_with_cipher(transport, CipherMode::ChaChaPoly)
+    }
+
+    pub fn proxy_invite_uri_with_cipher(
+        &self,
+        transport: UriTransport,
+        cipher: CipherMode,
+    ) -> String {
         ProxyUri {
             host: self.host.clone(),
             port: self.port,
@@ -304,6 +382,7 @@ impl RelayConfig {
             ppsk: self.psk,
             stealth: self.stealth.clone(),
             transport,
+            cipher,
         }
         .invite_uri()
     }
@@ -376,6 +455,7 @@ pub struct RelayUri {
     pub public_key: [u8; 32],
     pub psk: [u8; 32],
     pub stealth: StealthConfig,
+    pub cipher: CipherMode,
 }
 
 impl RelayUri {
@@ -397,23 +477,31 @@ impl RelayUri {
             .find_map(|pair| pair.strip_prefix("pk="))
             .ok_or(StealthError::InvalidUri("missing pk"))?;
         let public_key = decode_b64url_32(public_key)?;
+        let cipher = parse_cipher_query(query)?;
         Ok(Self {
             host,
             port,
             public_key,
             psk,
             stealth,
+            cipher,
         })
     }
 
     pub fn invite_uri(&self) -> String {
+        let cipher_tag = if self.cipher.is_default() {
+            String::new()
+        } else {
+            format!("&c={}", self.cipher.uri_value())
+        };
         format!(
-            "toloo://relay/{}:{}?pk={}&psk={}&{}",
+            "toloo://relay/{}:{}?pk={}&psk={}&{}{}",
             format_host(&self.host),
             self.port,
             encode_b64url(&self.public_key),
             encode_b64url(&self.psk),
-            self.stealth.uri_component()
+            self.stealth.uri_component(),
+            cipher_tag
         )
     }
 }
@@ -454,6 +542,7 @@ pub struct ProxyUri {
     pub ppsk: [u8; 32],
     pub stealth: StealthConfig,
     pub transport: UriTransport,
+    pub cipher: CipherMode,
 }
 
 impl ProxyUri {
@@ -470,6 +559,7 @@ impl ProxyUri {
         let mut public_key = None;
         let mut ppsk = None;
         let mut transport = UriTransport::StealthTcp;
+        let mut cipher = CipherMode::ChaChaPoly;
         let mut has_stealth = false;
         let mut stealth_query = Vec::new();
         for pair in query.split('&') {
@@ -480,6 +570,10 @@ impl ProxyUri {
                 "pk" => public_key = Some(decode_b64url_32(value)?),
                 "ppsk" | "psk" => ppsk = Some(decode_b64url_32(value)?),
                 "t" | "transport" | "proto" => transport = UriTransport::parse(value)?,
+                "c" | "cipher" => {
+                    cipher = CipherMode::parse(value)
+                        .ok_or(StealthError::InvalidUri("unknown cipher mode"))?;
+                }
                 "h" | "s" | "j" | "i1" => {
                     has_stealth = true;
                     stealth_query.push(pair);
@@ -504,18 +598,25 @@ impl ProxyUri {
             ppsk,
             stealth,
             transport,
+            cipher,
         })
     }
 
     pub fn invite_uri(&self) -> String {
+        let cipher_tag = if self.cipher.is_default() {
+            String::new()
+        } else {
+            format!("&c={}", self.cipher.uri_value())
+        };
         format!(
-            "toloo://proxy/{}:{}?pk={}&ppsk={}&t={}&{}",
+            "toloo://proxy/{}:{}?pk={}&ppsk={}&t={}&{}{}",
             format_host(&self.host),
             self.port,
             encode_b64url(&self.public_key),
             encode_b64url(&self.ppsk),
             self.transport.name(),
-            self.stealth.uri_component()
+            self.stealth.uri_component(),
+            cipher_tag
         )
     }
 }
@@ -546,6 +647,18 @@ impl TolooUri {
             Self::Proxy(uri) => uri.invite_uri(),
         }
     }
+}
+
+fn parse_cipher_query(query: &str) -> Result<CipherMode, StealthError> {
+    for pair in query.split('&') {
+        if let Some(value) = pair
+            .strip_prefix("c=")
+            .or_else(|| pair.strip_prefix("cipher="))
+        {
+            return CipherMode::parse(value).ok_or(StealthError::InvalidUri("unknown cipher mode"));
+        }
+    }
+    Ok(CipherMode::ChaChaPoly)
 }
 
 fn format_host(host: &str) -> String {

@@ -1333,7 +1333,7 @@ mod server_pool_and_bridge {
     use toloo::protocol::types::{TYPE_MESSAGE, TYPE_MODERATION_ACTION, TYPE_PRIVATE};
     use toloo::transport::path::{PathKey, PathScoreEntry};
     use toloo::transport::proxy::ProxyEndpoint;
-    use toloo::transport::stealth::{MimicTemplate, RelayUri, StealthConfig};
+    use toloo::transport::stealth::{CipherMode, MimicTemplate, RelayUri, StealthConfig};
 
     fn server_uri(seed: u16) -> (String, [u8; 32]) {
         let mut hasher = blake3::Hasher::new();
@@ -1359,6 +1359,7 @@ mod server_pool_and_bridge {
                 junk_max: 128,
                 mimic: MimicTemplate::Quic,
             },
+            cipher: CipherMode::ChaChaPoly,
         };
         (uri.invite_uri(), public_key)
     }

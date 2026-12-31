@@ -20,14 +20,20 @@ pub mod proxy;
 pub mod proxy_dial;
 pub mod stealth;
 pub mod tcp;
+pub mod tunnel;
 pub mod ws;
 
 pub use noise::{
-    DataPacketBuffer, NOISE_PATTERN, NOISE_TAG_LEN, TransportError, build_initiator,
-    build_responder, handshake_ephemeral_key, has_known_magic, read_data_packet, read_init_packet,
-    read_response_packet, read_ws_data_frame, read_ws_handshake_init, read_ws_handshake_response,
-    write_data_packet, write_data_packet_buffered, write_init_packet, write_response_packet,
-    write_ws_data_frame, write_ws_handshake_init, write_ws_handshake_response,
+    DataPacketBuffer, MAX_FLIGHT1_PAYLOAD_BYTES, NOISE_PATTERN, NOISE_TAG_LEN, TransportError,
+    build_initiator, build_initiator_with_cipher, build_responder, build_responder_with_cipher,
+    handshake_ephemeral_key, has_known_magic, read_data_packet, read_data_packet_with_cipher,
+    read_init_packet, read_init_packet_with_payload, read_response_packet, read_ws_data_frame,
+    read_ws_data_frame_with_cipher, read_ws_handshake_init, read_ws_handshake_init_with_payload,
+    read_ws_handshake_response, write_data_packet, write_data_packet_buffered,
+    write_data_packet_buffered_with_cipher, write_data_packet_with_cipher, write_init_packet,
+    write_init_packet_with_payload, write_response_packet, write_ws_data_frame,
+    write_ws_data_frame_with_cipher, write_ws_handshake_init, write_ws_handshake_init_with_payload,
+    write_ws_handshake_response,
 };
 pub use path::{
     PATH_COOLDOWN_BACKOFF_SECS, PATH_ENTRY_LEN, PATH_HOT_RESUME_SECS, PATH_KEY_LEN,
@@ -44,14 +50,23 @@ pub use proxy_dial::{
     ProxyDialError, ProxyDialHeader, ProxyReplayGuard, build_native_first_flight,
     build_proxy_dial_message, build_websocket_first_flight, is_global_ip, open_native_first_flight,
     open_proxy_dial_message, open_websocket_first_flight, resolve_proxy_target,
-    validate_proxy_header,
+    resolve_target_spec, validate_proxy_header,
 };
 pub use stealth::{
-    FRAME_HEADER_LEN, FRAME_TYPE_ARCHIVE_CHUNK, FRAME_TYPE_DATA, FRAME_TYPE_RESUME,
+    CipherMode, FRAME_HEADER_LEN, FRAME_TYPE_ARCHIVE_CHUNK, FRAME_TYPE_DATA, FRAME_TYPE_RESUME,
     FRAME_TYPE_SYNC_SLICE, FrameHeader, MAGIC_DATA, MAGIC_HANDSHAKE_INIT, MAGIC_HANDSHAKE_RESPONSE,
     MAGIC_RESUME, MimicTemplate, ProxyUri, RESUME_BODY_LEN, RESUME_PACKET_LEN, RelayConfig,
     RelayUri, ReplayFilter, ResumeBody, SYNC_SLICE_LEN, StealthConfig, StealthError, SyncSlice,
     TolooUri, UriTransport, decode_b64url, encode_b64url,
 };
 pub use tcp::{MAX_TCP_PACKET_BYTES, read_tcp_packet, tcp_length_mask, write_tcp_packet};
-pub use ws::{WebSocket, ws_accept_key};
+pub use tunnel::{
+    MAX_TUNNEL_DIAL_INNER_BYTES, PROXY_WS_MODE_SPLICE, PROXY_WS_MODE_TUNNEL, ProbeWinner,
+    ProxyDialOpen, ProxyTunnelClient, TUNNEL_FRAME_PROXY_DIAL, TUNNEL_FRAME_STREAM_CLOSE,
+    TUNNEL_FRAME_STREAM_DATA, TunnelCipher, TunnelError, TunnelFrame, TunnelWriter,
+    proxy_dial_header_from_open, race_proxy_probes, read_native_tunnel_frame, read_ws_tunnel_frame,
+};
+pub use ws::{
+    MAX_WS_COALESCED_FRAMES, WS_PING_INTERVAL_SECS, WebSocket, decode_ws_frame_batch,
+    encode_ws_frame, encode_ws_frame_batch, ws_accept_key, ws_path_for,
+};

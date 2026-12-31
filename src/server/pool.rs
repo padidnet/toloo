@@ -33,7 +33,7 @@ use crate::server::metrics::{CostCounter, CostTimer, Metrics};
 
 const DEFAULT_CAPACITY: u64 = 64 * 1024 * 1024;
 const DEFAULT_CHECKPOINT_EVERY: u64 = 1024;
-const SNAPSHOT_MAGIC: &[u8; 8] = b"TLOOIDX2";
+const SNAPSHOT_MAGIC: &[u8; 8] = b"TLOOIDX3";
 const EMPTY_OFFSET: u64 = u64::MAX;
 const RECORD_HEADER_LEN: usize = 4;
 const EVENT_OFFSET_COMMIT_TS: usize = 0x96;
@@ -228,6 +228,7 @@ pub struct StoragePool {
     path: PathBuf,
     tiered: TieredConfig,
     archive: ArchiveStore,
+    max_disk_bytes: u64,
     metrics: Option<std::sync::Arc<Metrics>>,
 }
 
@@ -332,6 +333,7 @@ impl StoragePool {
             path,
             tiered,
             archive,
+            max_disk_bytes: capacity,
             metrics,
         };
         if !pool.load_snapshot() {
@@ -348,6 +350,15 @@ impl StoragePool {
     /// Replace the accepted dynamic registry used for validation.
     pub fn set_registry(&mut self, registry: Option<VerifiedRegistry>) {
         self.registry = registry;
+    }
+
+    /// Enforce a maximum logical pool disk size (also bounds ring-mode wraps).
+    pub fn set_max_pool_bytes(&mut self, max_bytes: u64) {
+        self.max_disk_bytes = max_bytes.max(RECORD_HEADER_LEN as u64 + 1);
+    }
+
+    pub fn max_pool_bytes(&self) -> u64 {
+        self.capacity.min(self.max_disk_bytes)
     }
 
     pub fn stats(&self) -> PoolStats {
@@ -394,10 +405,11 @@ impl StoragePool {
         let record_len = (RECORD_HEADER_LEN as u64)
             .checked_add(bytes.len() as u64)
             .ok_or(PoolError::Full)?;
+        let limit = self.max_pool_bytes();
         let mut offset = self.data_end;
         let mut end = offset.checked_add(record_len).ok_or(PoolError::Full)?;
-        if end > self.capacity {
-            if self.tiered.ring_mode && record_len <= self.capacity {
+        if end > limit {
+            if self.tiered.ring_mode && record_len <= limit {
                 let _ = std::fs::remove_file(&self.snapshot_path);
                 offset = 0;
                 end = record_len;
@@ -415,7 +427,7 @@ impl StoragePool {
         self.mmap[start + RECORD_HEADER_LEN..end as usize].copy_from_slice(bytes);
         fence(Ordering::Release);
         self.data_end = end;
-        if self.tiered.ring_mode && end + RECORD_HEADER_LEN as u64 <= self.capacity {
+        if self.tiered.ring_mode && end + RECORD_HEADER_LEN as u64 <= limit {
             let stop = (end + RECORD_HEADER_LEN as u64) as usize;
             self.mmap[end as usize..stop].fill(0);
         }
@@ -934,17 +946,27 @@ impl StoragePool {
     }
 
     /// Write an atomic `index.snap` checkpoint next to the pool file.
+    ///
+    /// The snapshot carries a BLAKE3 hash of the active `pool.dat` prefix and
+    /// a self-checksum. On startup a stale/torn snapshot falls back to a full
+    /// pool scan that truncates any partial torn write.
     pub fn checkpoint(&mut self) -> Result<(), PoolError> {
         let tmp_path = self.snapshot_path.with_extension("snap.tmp");
-        let mut tmp = File::create(&tmp_path)?;
-        tmp.write_all(SNAPSHOT_MAGIC)?;
-        tmp.write_all(&self.capacity.to_le_bytes())?;
-        tmp.write_all(&self.data_end.to_le_bytes())?;
-        tmp.write_all(&(self.index.len as u64).to_le_bytes())?;
+        let tail_checksum = *blake3::hash(&self.mmap[..self.data_end as usize]).as_bytes();
+        let mut bytes = Vec::with_capacity(8 + 24 + self.index.len.saturating_mul(16) + 64);
+        bytes.extend_from_slice(SNAPSHOT_MAGIC);
+        bytes.extend_from_slice(&self.capacity.to_le_bytes());
+        bytes.extend_from_slice(&self.data_end.to_le_bytes());
+        bytes.extend_from_slice(&(self.index.len as u64).to_le_bytes());
         for (fingerprint, offset) in self.index.entries() {
-            tmp.write_all(&fingerprint.to_le_bytes())?;
-            tmp.write_all(&offset.to_le_bytes())?;
+            bytes.extend_from_slice(&fingerprint.to_le_bytes());
+            bytes.extend_from_slice(&offset.to_le_bytes());
         }
+        bytes.extend_from_slice(&tail_checksum);
+        let snapshot_checksum = blake3::hash(&bytes);
+        bytes.extend_from_slice(snapshot_checksum.as_bytes());
+        let mut tmp = File::create(&tmp_path)?;
+        tmp.write_all(&bytes)?;
         tmp.sync_all()?;
         std::fs::rename(&tmp_path, &self.snapshot_path)?;
         self.appended_since_checkpoint = 0;
@@ -958,35 +980,50 @@ impl StoragePool {
     }
 
     fn load_snapshot(&mut self) -> bool {
-        let Ok(mut file) = File::open(&self.snapshot_path) else {
+        let Ok(bytes) = std::fs::read(&self.snapshot_path) else {
             return false;
         };
-        let mut magic = [0u8; 8];
-        if file.read_exact(&mut magic).is_err() || &magic != SNAPSHOT_MAGIC {
+        if bytes.len() < 8 + 24 + 32 + 32 || &bytes[..8] != SNAPSHOT_MAGIC {
             return false;
         }
-        let mut fixed = [0u8; 24];
-        if file.read_exact(&mut fixed).is_err() {
+        let body_len = bytes.len() - 32;
+        let expected = blake3::hash(&bytes[..body_len]);
+        if expected.as_bytes().as_slice() != &bytes[body_len..] {
             return false;
         }
-        let capacity = u64::from_le_bytes(fixed[0..8].try_into().unwrap());
-        let data_end = u64::from_le_bytes(fixed[8..16].try_into().unwrap());
-        let count = u64::from_le_bytes(fixed[16..24].try_into().unwrap()) as usize;
-        if capacity != self.capacity || data_end > self.capacity {
+        let capacity = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let data_end = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+        let count = u64::from_le_bytes(bytes[24..32].try_into().unwrap()) as usize;
+        if capacity != self.capacity || data_end > self.capacity || data_end > self.max_pool_bytes()
+        {
+            return false;
+        }
+        let entries_end = 32usize.checked_add(count.saturating_mul(16));
+        let Some(entries_end) = entries_end else {
+            return false;
+        };
+        if entries_end + 32 + 32 != bytes.len() {
+            return false;
+        }
+        let stored_tail: [u8; 32] = bytes[entries_end..entries_end + 32].try_into().unwrap();
+        let actual_tail = *blake3::hash(&self.mmap[..data_end as usize]).as_bytes();
+        if stored_tail != actual_tail {
             return false;
         }
         let mut index = FlatIndex::with_capacity_power_of_two((count * 3).max(16));
+        let mut offset = 32usize;
         for _ in 0..count {
-            let mut entry = [0u8; 16];
-            if file.read_exact(&mut entry).is_err() {
+            if offset + 16 > entries_end {
                 return false;
             }
-            let fingerprint = u64::from_le_bytes(entry[0..8].try_into().unwrap());
-            let offset = u64::from_le_bytes(entry[8..16].try_into().unwrap());
-            if offset >= data_end {
+            let fingerprint = u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+            let record_offset =
+                u64::from_le_bytes(bytes[offset + 8..offset + 16].try_into().unwrap());
+            offset += 16;
+            if record_offset >= data_end {
                 return false;
             }
-            index.insert(fingerprint, offset);
+            index.insert(fingerprint, record_offset);
         }
         self.data_end = data_end;
         self.index = index;
@@ -1026,6 +1063,13 @@ impl StoragePool {
         }
         self.data_end = offset;
         self.index = index;
+        if (offset as usize) < self.mmap.len() {
+            let had_torn_tail = self.mmap[offset as usize..].iter().any(|byte| *byte != 0);
+            self.mmap[offset as usize..].fill(0);
+            if had_torn_tail {
+                self.mmap.flush()?;
+            }
+        }
         if self.data_end > 0 {
             self.checkpoint()?;
         }

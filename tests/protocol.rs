@@ -1996,3 +1996,130 @@ mod websocket_and_proxy_dial {
         output.write_all(b"unused").unwrap();
     }
 }
+
+mod cipher_prologue_and_ws_path {
+    use toloo::transport::noise::*;
+    use toloo::transport::stealth::{
+        CipherMode, FrameHeader, ProxyUri, RelayConfig, RelayUri, UriTransport,
+    };
+    use toloo::transport::ws::*;
+
+    #[test]
+    fn cipher_mode_prologue_binds_none_and_chachapoly_handshakes() {
+        let relay = RelayConfig::generate("relay.example", 443).unwrap();
+        let mut wrong_psk = relay.psk;
+        wrong_psk[0] ^= 1;
+        let client_private = [0x44u8; 32];
+        let mut client = build_initiator_with_cipher(
+            &client_private,
+            &relay.public_key,
+            &relay.psk,
+            CipherMode::None,
+        )
+        .unwrap();
+        let mut server =
+            build_responder_with_cipher(&relay.private_key, &relay.psk, CipherMode::ChaChaPoly)
+                .unwrap();
+        let init =
+            write_init_packet_with_payload(&relay.stealth, &mut client, 7, b"resume-request")
+                .unwrap();
+        assert!(read_init_packet_with_payload(&relay.stealth, &mut server, &init).is_err());
+
+        let mut server =
+            build_responder_with_cipher(&relay.private_key, &relay.psk, CipherMode::None).unwrap();
+        let (device_id, payload) =
+            read_init_packet_with_payload(&relay.stealth, &mut server, &init).unwrap();
+        assert_eq!(device_id, 7);
+        assert_eq!(payload, b"resume-request");
+        let response = write_response_packet(&relay.stealth, &mut server, 1_800_000_000).unwrap();
+        let ts = read_response_packet(&relay.stealth, &mut client, &response).unwrap();
+        assert_eq!(ts, 1_800_000_000);
+        let mut client_transport = client.into_transport_mode().unwrap();
+        let mut server_transport = server.into_transport_mode().unwrap();
+        let header = FrameHeader {
+            frame_type: 1,
+            stream_id: 5,
+            payload_len: 5,
+            flags: 0,
+            reserved: 0,
+        };
+        let packet = write_data_packet_with_cipher(
+            &relay.stealth,
+            CipherMode::None,
+            &mut client_transport,
+            &header,
+            b"plain",
+        )
+        .unwrap();
+        assert_eq!(packet.len(), 4 + 8 + 5);
+        let (decoded, plain) = read_data_packet_with_cipher(
+            &relay.stealth,
+            CipherMode::None,
+            &mut server_transport,
+            &packet,
+        )
+        .unwrap();
+        assert_eq!(decoded, header);
+        assert_eq!(plain, b"plain");
+
+        let ws_frame = write_ws_data_frame_with_cipher(
+            CipherMode::None,
+            &mut client_transport,
+            &header,
+            b"raw-ws",
+        )
+        .unwrap();
+        assert_eq!(ws_frame.len(), 8 + 6);
+        let (decoded_ws, payload_ws) =
+            read_ws_data_frame_with_cipher(CipherMode::None, &mut server_transport, &ws_frame)
+                .unwrap();
+        assert_eq!(decoded_ws, header);
+        assert_eq!(payload_ws, b"raw-ws");
+
+        let mut ws_client = build_initiator_with_cipher(
+            &client_private,
+            &relay.public_key,
+            &wrong_psk,
+            CipherMode::ChaChaPoly,
+        )
+        .unwrap();
+        let mut ws_server = build_responder(&relay.private_key, &relay.psk).unwrap();
+        let ws_init = write_ws_handshake_init_with_payload(&mut ws_client, 11, b"sync").unwrap();
+        assert!(read_ws_handshake_init_with_payload(&mut ws_server, &ws_init).is_err());
+    }
+
+    #[test]
+    fn urn_cipher_tags_ws_path_and_frame_batch_are_canonical() {
+        let config = RelayConfig::generate("relay.example", 443).unwrap();
+        assert!(!config.invite_uri().contains("&c="));
+        let none_uri = config.invite_uri_with_cipher(CipherMode::None);
+        assert!(none_uri.contains("&c=0"));
+        let parsed = RelayUri::parse(&none_uri).unwrap();
+        assert_eq!(parsed.cipher, CipherMode::None);
+        assert_eq!(parsed.invite_uri(), none_uri);
+        let default_parsed = RelayUri::parse(&config.invite_uri()).unwrap();
+        assert_eq!(default_parsed.cipher, CipherMode::ChaChaPoly);
+        let proxy_uri =
+            config.proxy_invite_uri_with_cipher(UriTransport::WebSocket, CipherMode::None);
+        assert!(proxy_uri.contains("c=0"));
+        let proxy_parsed = ProxyUri::parse(&proxy_uri).unwrap();
+        assert_eq!(proxy_parsed.cipher, CipherMode::None);
+        assert_eq!(proxy_parsed.invite_uri(), proxy_uri);
+
+        let path = ws_path_for(&config.public_key, &config.psk);
+        assert!(path.starts_with("/ws/"));
+        assert_eq!(path.len(), 4 + 32);
+        assert_eq!(path, ws_path_for(&config.public_key, &config.psk));
+        let mut other = config.public_key;
+        other[0] ^= 1;
+        assert_ne!(path, ws_path_for(&other, &config.psk));
+
+        let frames = vec![&b"one"[..], &b"two"[..], &b"three"[..]];
+        let batch = encode_ws_frame_batch(&frames).unwrap().unwrap();
+        let decoded = decode_ws_frame_batch(&batch).unwrap().unwrap();
+        assert_eq!(decoded.len(), 3);
+        assert_eq!(decoded[0], b"one");
+        assert_eq!(decoded[2], b"three");
+        assert!(decode_ws_frame_batch(b"plain").unwrap().is_none());
+    }
+}

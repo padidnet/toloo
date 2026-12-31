@@ -3509,6 +3509,7 @@ mod proxy_and_multirole {
 
     use toloo::server::proxy::{serve_proxy_native_tcp_at, serve_proxy_websocket_at};
     use toloo::server::{ProxyPolicy, RelayTomlConfig, ServerRole};
+    use toloo::transport::CipherMode;
     use toloo::transport::proxy_dial::{
         PROXY_TARGET_STEALTH_TCP, PROXY_TARGET_WEBSOCKET, ProxyDialHeader, ProxyReplayGuard,
         build_native_first_flight, build_websocket_first_flight,
@@ -3595,6 +3596,9 @@ max_rate_kbps = 256
             allow_private_targets: true,
             max_rate_kbps: 0,
             connect_timeout_ms: 3000,
+            max_streams_per_conn: 128,
+            cipher: CipherMode::ChaChaPoly,
+            udp_anti_amplification: true,
         };
 
         // --- Native Stealth TCP target + proxy ---
@@ -3754,7 +3758,12 @@ max_rate_kbps = 256
         });
 
         let ws_tcp = TcpStream::connect(ws_proxy_addr).unwrap();
-        let mut client_ws = WebSocket::connect(ws_tcp, "proxy.local", "/").unwrap();
+        let mut client_ws = WebSocket::connect(
+            ws_tcp,
+            "proxy.local",
+            &toloo::transport::ws_path_for(&proxy_cfg.public_key, &proxy_cfg.psk),
+        )
+        .unwrap();
         let mut ws_client_ik = build_initiator(
             &client_private,
             &ws_target_cfg.public_key,
@@ -3772,7 +3781,9 @@ max_rate_kbps = 256
         let first_flight =
             build_websocket_first_flight(&proxy_cfg.public_key, &proxy_cfg.psk, &ws_header, &inner)
                 .unwrap();
-        client_ws.send_binary(&first_flight).unwrap();
+        let mut prefixed = vec![0x02u8];
+        prefixed.extend_from_slice(&first_flight);
+        client_ws.send_binary(&prefixed).unwrap();
         let response = client_ws.recv_binary().unwrap().unwrap();
         let timestamp = read_ws_handshake_response(&mut ws_client_ik, &response).unwrap();
         assert!(timestamp.abs_diff(now_ms() / 1000) <= 2);
@@ -3800,4 +3811,436 @@ max_rate_kbps = 256
     }
 
     const API_STREAM_ID_TEST: u16 = 7;
+}
+
+mod hardening_guards {
+    use std::fs::OpenOptions;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use ed25519_dalek::SigningKey;
+    use toloo::api::sync::RoomHistoryRequest;
+    use toloo::api::{ApiMessage, encode_message, parse_idempotent_flight1_payload};
+    use toloo::protocol::envelope::{EventHeader, build_depth1_envelope};
+    use toloo::protocol::types::TYPE_MESSAGE;
+    use toloo::server::proxy::serve_proxy_websocket_at;
+    use toloo::server::{PoolError, ProxyPolicy, ProxyUdpRouter, StoragePool, TieredConfig};
+    use toloo::transport::proxy_dial::{
+        PROXY_TARGET_STEALTH_TCP, PROXY_TARGET_STEALTH_UDP, ProxyDialHeader, ProxyReplayGuard,
+        build_native_first_flight, resolve_target_spec,
+    };
+    use toloo::transport::tunnel::{ProxyDialOpen, ProxyTunnelClient, race_proxy_probes};
+    use toloo::transport::{CipherMode, RelayConfig};
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "toloo-hardening-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+
+    fn make_envelope(room: [u8; 32], timestamp_ms: u64, text: &str) -> Vec<u8> {
+        let author = SigningKey::from_bytes(&[21u8; 32]);
+        let mut header = EventHeader {
+            event_type: TYPE_MESSAGE,
+            timestamp_ms,
+            room_or_tag: room,
+            ..Default::default()
+        };
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        payload.extend_from_slice(text.as_bytes());
+        payload.push(0);
+        payload.push(0);
+        build_depth1_envelope(&mut header, &payload, &author, 0).unwrap()
+    }
+
+    #[test]
+    fn pool_rejects_torn_tail_checksum_and_respects_disk_quota() {
+        let dir = temp_dir("pool-tail");
+        let pool_path = dir.join("pool.dat");
+        let snapshot_path = pool_path.with_extension("snap");
+        let room = [0x51; 32];
+        let base = 1_800_000_000_000u64;
+        let config = TieredConfig::disabled();
+        let mut pool =
+            StoragePool::open_tiered(&pool_path, 64 * 1024, None, config.clone()).unwrap();
+        let envelopes: Vec<Vec<u8>> = (0..3)
+            .map(|index| make_envelope(room, base + index * 1000, &format!("message {index}")))
+            .collect();
+        for envelope in &envelopes {
+            pool.append_envelope(envelope).unwrap();
+        }
+        pool.flush().unwrap();
+        let data_end = pool.stats().data_end;
+        pool.checkpoint().unwrap();
+        drop(pool);
+
+        // Simulate a torn record write after data_end and a stale snapshot.
+        {
+            let mut file = OpenOptions::new().write(true).open(&pool_path).unwrap();
+            file.seek(SeekFrom::Start(data_end)).unwrap();
+            file.write_all(&[0x40, 0, 0, 0, 1, 2, 3, 4, 5]).unwrap();
+            file.sync_all().unwrap();
+        }
+        let mut snapshot = std::fs::read(&snapshot_path).unwrap();
+        let last = snapshot.len() - 1;
+        snapshot[last] ^= 0xff;
+        std::fs::write(&snapshot_path, snapshot).unwrap();
+
+        let mut pool = StoragePool::open_tiered(&pool_path, 64 * 1024, None, config).unwrap();
+        assert_eq!(pool.stats().data_end, data_end);
+        let bytes = std::fs::read(&pool_path).unwrap();
+        assert!(
+            bytes[data_end as usize..data_end as usize + 9]
+                .iter()
+                .all(|byte| *byte == 0),
+            "torn tail must be truncated/zeroed"
+        );
+        let extra = make_envelope(room, base + 5000, "after recovery");
+        pool.append_envelope(&extra).unwrap();
+        assert_eq!(pool.stats().envelope_count, 4);
+
+        // Configurable logical max disk size rejects further growth.
+        pool.set_max_pool_bytes(pool.stats().data_end + 16);
+        let huge = make_envelope(room, base + 6000, &"x".repeat(2000));
+        assert!(matches!(pool.append_envelope(&huge), Err(PoolError::Full)));
+        assert_eq!(
+            pool.max_pool_bytes(),
+            data_end + 16 + (pool.stats().data_end - (data_end + 16)) + 16
+        );
+        drop(pool);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flight1_payload_whitelist_is_strictly_idempotent() {
+        let request = ApiMessage::RoomHistoryRequest {
+            request: RoomHistoryRequest {
+                request_id: 1,
+                room_or_tag: [0x51; 32],
+                before_timestamp_ms: None,
+                limit: 10,
+            },
+        };
+        let encoded = encode_message(&request).unwrap();
+        assert!(parse_idempotent_flight1_payload(&encoded).is_some());
+        let mut write = request.clone();
+        if let ApiMessage::RoomHistoryRequest { request } = &mut write {
+            request.request_id = 2;
+        }
+        // Mutation writes are not whitelisted.
+        let push = ApiMessage::PushAckCursor {
+            ack: toloo::api::PushAckCursor {
+                subject_pubkey: [0x22; 32],
+                server_pubkey: [0x33; 32],
+                device_token: "device-token".to_owned(),
+                acked_offset: 1,
+            },
+        };
+        let push_bytes = encode_message(&push).unwrap();
+        assert!(parse_idempotent_flight1_payload(&push_bytes).is_none());
+        assert!(parse_idempotent_flight1_payload(b"not-json").is_none());
+        let mut replay = ProxyReplayGuard::new();
+        let ephemeral = [9u8; 32];
+        assert!(replay.check_ephemeral_key(&ephemeral, 1_800_000_000_000));
+        assert!(!replay.check_ephemeral_key(&ephemeral, 1_800_000_000_000));
+    }
+
+    struct ProbeTarget {
+        addr: SocketAddr,
+        open: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    fn spawn_probe_target() -> ProbeTarget {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let open = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let open_thread = open.clone();
+        let stop_thread = stop.clone();
+        let handle = thread::spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let open_conn = open_thread.clone();
+                        thread::spawn(move || {
+                            open_conn.fetch_add(1, Ordering::Relaxed);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                            let mut first = [0u8; 16];
+                            let mut got = 0usize;
+                            while got < first.len() {
+                                match stream.read(&mut first[got..]) {
+                                    Ok(0) => break,
+                                    Ok(n) => got += n,
+                                    Err(error)
+                                        if matches!(
+                                            error.kind(),
+                                            std::io::ErrorKind::WouldBlock
+                                                | std::io::ErrorKind::TimedOut
+                                        ) =>
+                                    {
+                                        break;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if got == first.len() {
+                                let mut response = [0u8; 32];
+                                response[..16].copy_from_slice(&first);
+                                let _ = stream.write_all(&response);
+                                let _ = stream.flush();
+                                let _ = stream.set_read_timeout(None);
+                                let mut buf = [0u8; 512];
+                                loop {
+                                    match stream.read(&mut buf) {
+                                        Ok(0) => break,
+                                        Ok(n) => {
+                                            if stream.write_all(&buf[..n]).is_err() {
+                                                break;
+                                            }
+                                            let _ = stream.flush();
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                            open_conn.fetch_sub(1, Ordering::Relaxed);
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        ProbeTarget {
+            addr,
+            open,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    impl Drop for ProbeTarget {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn policy(max_streams: usize) -> ProxyPolicy {
+        ProxyPolicy {
+            allow_private_targets: true,
+            max_rate_kbps: 0,
+            connect_timeout_ms: 2000,
+            max_streams_per_conn: max_streams,
+            cipher: CipherMode::None,
+            udp_anti_amplification: true,
+        }
+    }
+
+    #[test]
+    fn mode1_mux_races_20_probes_closes_losers_and_enforces_stream_limit() {
+        let target = spawn_probe_target();
+        let proxy_cfg = RelayConfig::generate("127.0.0.1", 9443).unwrap();
+        for max_streams in [128usize, 4usize] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let proxy_addr = listener.local_addr().unwrap();
+            let proxy_cfg_thread = proxy_cfg.clone();
+            let policy_thread = policy(max_streams);
+            let proxy_thread = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut replay = ProxyReplayGuard::new();
+                let _ = serve_proxy_websocket_at(
+                    stream,
+                    &proxy_cfg_thread,
+                    &policy_thread,
+                    &mut replay,
+                    now_ms(),
+                );
+            });
+            let stream = TcpStream::connect(proxy_addr).unwrap();
+            let mut client = ProxyTunnelClient::connect_websocket(
+                stream,
+                "proxy.local",
+                &proxy_cfg.public_key,
+                &proxy_cfg.psk,
+                CipherMode::None,
+                &[0x31; 32],
+                0x99,
+                &[],
+            )
+            .unwrap();
+            if max_streams == 128 {
+                let opens: Vec<(u16, ProxyDialOpen)> = (1..=20u16)
+                    .map(|stream_id| {
+                        (
+                            stream_id,
+                            ProxyDialOpen::new(
+                                PROXY_TARGET_STEALTH_TCP,
+                                [0x55; 32],
+                                target.addr.port(),
+                                "127.0.0.1",
+                                b"probe-flight-one".to_vec(),
+                            ),
+                        )
+                    })
+                    .collect();
+                let winners = race_proxy_probes(&mut client, opens, 2, 5000).unwrap();
+                assert_eq!(winners.len(), 2);
+                for winner in &winners {
+                    assert_eq!(winner.first_flight2.len(), 32);
+                    assert_eq!(&winner.first_flight2[..16], b"probe-flight-one");
+                }
+                // Loser upstream sockets must be closed promptly.
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                while target.open.load(Ordering::Relaxed) > 2
+                    && std::time::Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                assert!(
+                    target.open.load(Ordering::Relaxed) <= 2,
+                    "losers not closed: {} open",
+                    target.open.load(Ordering::Relaxed)
+                );
+                // Winning stream remains usable bidirectionally.
+                let winner_id = winners[0].stream_id;
+                client
+                    .send_stream_data(winner_id, b"echo-me".to_vec())
+                    .unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut echoed = false;
+                for _ in 0..8 {
+                    if let Some(frame) = client.recv_frame().unwrap() {
+                        if frame.frame_type == toloo::transport::tunnel::TUNNEL_FRAME_STREAM_DATA
+                            && frame.payload == b"echo-me"
+                        {
+                            echoed = true;
+                            break;
+                        }
+                    }
+                }
+                assert!(echoed, "winner stream did not echo data");
+            } else {
+                for stream_id in 1..=6u16 {
+                    client
+                        .open_stream(
+                            stream_id,
+                            &ProxyDialOpen::new(
+                                PROXY_TARGET_STEALTH_TCP,
+                                [0x55; 32],
+                                target.addr.port(),
+                                "127.0.0.1",
+                                b"probe-flight-one".to_vec(),
+                            ),
+                        )
+                        .unwrap();
+                }
+                client
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut closes = 0usize;
+                for _ in 0..16 {
+                    match client.recv_frame() {
+                        Ok(Some(frame)) => {
+                            if frame.frame_type
+                                == toloo::transport::tunnel::TUNNEL_FRAME_STREAM_CLOSE
+                            {
+                                closes += 1;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                assert!(closes >= 2, "max_streams_per_conn did not close extras");
+            }
+            drop(client);
+            let _ = proxy_thread.join();
+        }
+        let _ = target;
+        assert!(matches!(
+            resolve_target_spec(3, "localhost", 80, false),
+            Err(toloo::transport::ProxyDialError::PrivateTarget)
+        ));
+    }
+
+    #[test]
+    fn udp_proxy_only_forwards_one_initial_packet_before_reply() {
+        let target = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let sink = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let (read, _) = target.recv_from(&mut buf).unwrap();
+            assert!(read > 0);
+            target
+                .set_read_timeout(Some(Duration::from_millis(120)))
+                .unwrap();
+            let mut extra = [0u8; 2048];
+            assert!(target.recv_from(&mut extra).is_err());
+        });
+        let proxy_cfg = RelayConfig::generate("127.0.0.1", 9443).unwrap();
+        let header = ProxyDialHeader::new(
+            PROXY_TARGET_STEALTH_UDP,
+            [0x66; 32],
+            target_addr.port(),
+            "127.0.0.1",
+            now_ms(),
+        );
+        let flight = build_native_first_flight(
+            &proxy_cfg.stealth,
+            &proxy_cfg.public_key,
+            &proxy_cfg.psk,
+            &header,
+            b"inner-flight-1234",
+        )
+        .unwrap();
+        let proxy_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client_socket
+            .send_to(&flight, proxy_socket.local_addr().unwrap())
+            .unwrap();
+        let mut buf = [0u8; 65535];
+        let (len, client_addr) = proxy_socket.recv_from(&mut buf).unwrap();
+        let mut router = ProxyUdpRouter::new();
+        let mut replay = ProxyReplayGuard::new();
+        let mut udp_policy = policy(128);
+        udp_policy.connect_timeout_ms = 80;
+        let result = router.handle_packet(
+            &proxy_socket,
+            client_addr,
+            buf[..len].to_vec(),
+            &proxy_cfg,
+            &udp_policy,
+            &mut replay,
+        );
+        assert!(result.is_err(), "no target reply must not create a flow");
+        sink.join().unwrap();
+    }
 }
