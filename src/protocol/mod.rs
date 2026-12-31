@@ -54,7 +54,7 @@ pub use envelope::{
     build_statement_envelope, compute_eid, depth1_digest, depth2_digest, depth3_digest, mine_pow,
     open_report_body, parse_envelope, parse_event_envelope, parse_event_envelope_any,
     parse_report_envelope, parse_statement_envelope, pow_leading_zero_bits, seal_report_body,
-    sign_depth1, sign_depth2, sign_depth3, verify_depth1_batch,
+    sign_depth1, sign_depth2, sign_depth3, statement_stream_id, verify_depth1_batch,
 };
 pub use identity::{
     AffiliationRecord, IDENTITY_HEADER_BYTES, IDENTITY_MAX_TERM_MS, IDENTITY_MIN_TERM_MS,

@@ -16,7 +16,8 @@ use toloo::api::sync::{
     RawChunkRangePlan, encode_raw_chunk_frame_into,
 };
 use toloo::api::{
-    API_STREAM_ID, ApiMessage, decode_message, encode_message, parse_idempotent_flight1_payload,
+    API_STREAM_ID, ApiMessage, decode_message, encode_hex, encode_message,
+    parse_idempotent_flight1_payload,
 };
 use toloo::server::{
     CostTimer, DashboardStats, Metrics, PrivateRelayPolicy, ProxyPolicy, ProxyUdpRouter,
@@ -750,6 +751,41 @@ enum ApiOutput {
     RawChunkRange(RawChunkRangePlan),
 }
 
+fn accept_wire_envelopes(shared: &Shared, endpoint: &str, payload: Vec<u8>) {
+    match shared.broker.accept_batch(vec![payload], now_ms()) {
+        Ok(results) => {
+            for result in results {
+                match result {
+                    Ok(toloo::server::EnvelopeDisposition::Authoritative { id }) => {
+                        eprintln!(
+                            "toloo-server: {endpoint} accepted envelope {}",
+                            encode_hex(&id)
+                        );
+                    }
+                    Ok(toloo::server::EnvelopeDisposition::Quarantined { id }) => {
+                        eprintln!(
+                            "toloo-server: {endpoint} quarantined envelope {}",
+                            encode_hex(&id)
+                        );
+                    }
+                    Ok(toloo::server::EnvelopeDisposition::Ephemeral { id }) => {
+                        eprintln!(
+                            "toloo-server: {endpoint} accepted ephemeral envelope {}",
+                            encode_hex(&id)
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!("toloo-server: {endpoint} rejected envelope: {error}");
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            eprintln!("toloo-server: {endpoint} broker accept failed: {error}");
+        }
+    }
+}
+
 fn record_network(shared: &Shared, rx_bytes: u64, tx_bytes: u64, frames: u64) {
     if let Some(metrics) = &shared.metrics {
         metrics.add_network(rx_bytes, tx_bytes, frames);
@@ -1109,7 +1145,7 @@ fn run_udp_loop(shared: Arc<Shared>, socket: UdpSocket) {
                     }
                 }
             } else if shared.policy.admits(&payload) {
-                let _ = shared.broker.accept_batch(vec![payload], now_ms());
+                accept_wire_envelopes(&shared, "udp", payload);
                 publish_stats(&shared);
             } else {
                 increment_dropped(&shared);
@@ -1263,7 +1299,7 @@ fn handle_tcp_connection(shared: Arc<Shared>, mut stream: TcpStream) {
                         }
                     }
                 } else if shared.policy.admits(&payload) {
-                    let _ = shared.broker.accept_batch(vec![payload], now_ms());
+                    accept_wire_envelopes(&shared, "tcp", payload);
                     publish_stats(&shared);
                 } else {
                     increment_dropped(&shared);
@@ -1624,7 +1660,7 @@ fn handle_ws_connection(shared: Arc<Shared>, stream: TcpStream) {
                     responses,
                 );
             } else if shared.policy.admits(&payload) {
-                let _ = shared.broker.accept_batch(vec![payload], now_ms());
+                accept_wire_envelopes(&shared, "ws", payload);
                 publish_stats(&shared);
             } else {
                 increment_dropped(&shared);

@@ -1,6 +1,6 @@
 [package]
 name = "toloo"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Toloo — a blazing-fast, text-first chat client"
@@ -69,7 +69,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 # Mobile GPUI platform (Android Vulkan/GLES via NDK, iOS Metal via UIKit).
 # Pinned to a tested gpui-mobile revision that shares official gpui 0.3.0 with gpui-kit.
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
-gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "247d46235e3f5b09db8ef69c216d5ce3b354ce4e", default-features = false, features = ["clipboard"] }
+gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", rev = "247d46235e3f5b09db8ef69c216d5ce3b354ce4e", default-features = false, features = ["clipboard", "path_provider"] }
 log = "0.4"
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -150,3 +150,8 @@ required-features = ["client"]
 name = "storage_bench"
 path = "tests/storage_bench.rs"
 required-features = ["server"]
+
+[[test]]
+name = "bootstrap_wire"
+path = "tests/bootstrap_wire.rs"
+required-features = ["client", "server"]

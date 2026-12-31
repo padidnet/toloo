@@ -1263,13 +1263,7 @@ fn event_record_meta(bytes: &[u8]) -> Option<(u64, [u8; 32], [u8; 32])> {
     Some((header.timestamp_ms, header.room_or_tag, eid))
 }
 
-fn statement_stream_id(signer_pk: [u8; 32], type_id: u16) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"toloo-statement-stream-v1:");
-    hasher.update(&type_id.to_le_bytes());
-    hasher.update(&signer_pk);
-    *hasher.finalize().as_bytes()
-}
+use crate::protocol::envelope::statement_stream_id;
 
 fn record_meta(
     bytes: &[u8],

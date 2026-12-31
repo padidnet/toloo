@@ -32,7 +32,16 @@ fn open_chat(cx: &mut App) {
         },
         cx,
         |window, cx| {
-            cx.new(|cx| ChatView::new_with_options(window, cx, ClientOptions { mock: true }))
+            cx.new(|cx| {
+                ChatView::new_with_options(
+                    window,
+                    cx,
+                    ClientOptions {
+                        mock: false,
+                        bootstrap: true,
+                    },
+                )
+            })
         },
     );
     open.detach_and_log_err(cx);

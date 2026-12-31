@@ -8,6 +8,8 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::sync::mpsc::{Sender, TryRecvError};
+use std::time::Duration;
 
 use gpui_kit::base::{SelectableText, TextSelection, TextSelectionLayer};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -21,8 +23,14 @@ use gpui_kit::{
 };
 
 use crate::api::sparks::{EARNED_HOLD_MS, SparksError, SparksWalletDelta, SparksWalletSnapshot};
+use crate::bootstrap::{
+    BOOTSTRAP_CHANNELS, BOOTSTRAP_RELAY_HOST, BOOTSTRAP_RELAY_PORT, category_count,
+};
 use crate::client::badges::{AFFILIATE_MINI_BADGE_SVG, badge_color, badge_svg};
-use crate::client::data::MessageMedia;
+use crate::client::bidi::{first_strong_direction, is_single_emoji};
+use crate::client::bootstrap_wire::WireMessage;
+use crate::client::bootstrap_worker::{BootstrapCommand, BootstrapEvent, spawn_bootstrap_worker};
+use crate::client::data::{Message, MessageMedia, initial_of};
 use crate::client::media::ThumbhashCache;
 use crate::client::sparks::ClientSparks;
 use crate::client::store::ChatStore;
@@ -45,6 +53,8 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 pub struct ClientOptions {
     /// Launch with the deterministic offline mock corpus instead of an empty store.
     pub mock: bool,
+    /// Launch the hard-coded DE bootstrap catalog and network worker.
+    pub bootstrap: bool,
 }
 
 pub struct ChatView {
@@ -60,6 +70,12 @@ pub struct ChatView {
     authorities: AuthoritySet,
     authority_warning: Option<String>,
     show_mock_status: bool,
+    bootstrap_mode: bool,
+    bootstrap_commands: Option<Sender<BootstrapCommand>>,
+    relay_status: SharedString,
+    relay_detail: SharedString,
+    identity_label: SharedString,
+    local_public_key: Option<[u8; 32]>,
     compact_layout: bool,
     mobile_sidebar_open: bool,
     thumbhash_cache: RefCell<ThumbhashCache>,
@@ -70,7 +86,14 @@ impl ChatView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Existing GPUI tests call `new`; the app entry point chooses `--mock`
         // explicitly through `new_with_options`.
-        Self::new_with_options(window, cx, ClientOptions { mock: true })
+        Self::new_with_options(
+            window,
+            cx,
+            ClientOptions {
+                mock: true,
+                bootstrap: false,
+            },
+        )
     }
 
     pub fn new_with_options(
@@ -78,10 +101,19 @@ impl ChatView {
         cx: &mut Context<Self>,
         options: ClientOptions,
     ) -> Self {
-        let store = if options.mock {
+        let bootstrap_mode = options.bootstrap && !options.mock;
+        let store = if bootstrap_mode {
+            ChatStore::bootstrap_catalog()
+        } else if options.mock {
             ChatStore::seeded()
         } else {
             ChatStore::empty()
+        };
+        let (bootstrap_commands, bootstrap_events) = if bootstrap_mode {
+            let (commands, events) = spawn_bootstrap_worker();
+            (Some(commands), Some(events))
+        } else {
+            (None, None)
         };
         let chat_mode = ChatMode::PublicRoom;
         let budget = measure_message_budget("", chat_mode);
@@ -130,11 +162,20 @@ impl ChatView {
         );
 
         input.update(cx, |input, cx| input.focus(window, cx));
-        let sidebar_summary = SharedString::from(format!(
-            "{} rooms · {} languages",
-            store.room_count(),
-            crate::client::data::LANGUAGE_COUNT
-        ));
+        let sidebar_summary = if bootstrap_mode {
+            SharedString::from(format!(
+                "{} channels · {} categories · {} subcategories",
+                store.room_count(),
+                category_count(),
+                crate::bootstrap::subcategory_count()
+            ))
+        } else {
+            SharedString::from(format!(
+                "{} rooms · {} languages",
+                store.room_count(),
+                crate::client::data::LANGUAGE_COUNT
+            ))
+        };
 
         let weak = cx.weak_entity();
         let key_interceptor = cx.intercept_keystrokes(move |event, _window, cx| {
@@ -150,7 +191,7 @@ impl ChatView {
             }
         });
 
-        Self {
+        let view = Self {
             store,
             input,
             message_list,
@@ -163,10 +204,163 @@ impl ChatView {
             authorities,
             authority_warning,
             show_mock_status: options.mock,
+            bootstrap_mode,
+            bootstrap_commands,
+            relay_status: SharedString::from(if bootstrap_mode { "Connecting" } else { "" }),
+            relay_detail: SharedString::from(if bootstrap_mode {
+                format!(
+                    "DE relay {}:{} · Noise_IKpsk2 TCP",
+                    BOOTSTRAP_RELAY_HOST, BOOTSTRAP_RELAY_PORT
+                )
+            } else {
+                String::new()
+            }),
+            identity_label: SharedString::from(if bootstrap_mode {
+                "Registering identity…"
+            } else {
+                ""
+            }),
+            local_public_key: None,
             compact_layout: false,
             mobile_sidebar_open: false,
             thumbhash_cache: RefCell::new(ThumbhashCache::new()),
             _subscriptions: vec![subscription, key_interceptor],
+        };
+        if let Some(events) = bootstrap_events {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let mut disconnected = false;
+                    loop {
+                        match events.try_recv() {
+                            Ok(event) => {
+                                if this
+                                    .update(cx, |view, cx| {
+                                        view.handle_bootstrap_event(event, cx);
+                                    })
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                    if disconnected {
+                        return;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(80))
+                        .await;
+                }
+            })
+            .detach();
+        }
+        view
+    }
+
+    fn handle_bootstrap_event(&mut self, event: BootstrapEvent, cx: &mut Context<Self>) {
+        match event {
+            BootstrapEvent::Status { label, detail } => {
+                self.relay_status = SharedString::from(label);
+                self.relay_detail = SharedString::from(detail);
+            }
+            BootstrapEvent::Identity {
+                accepted,
+                eid,
+                handle,
+                public_key_hex,
+            } => {
+                if let Ok(bytes) = crate::api::decode_hex(&public_key_hex, "public_key")
+                    && let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice())
+                {
+                    self.local_public_key = Some(key);
+                }
+                let short = crate::api::encode_hex(&eid);
+                let short = &short[..12];
+                self.identity_label = SharedString::from(if accepted {
+                    format!("{handle} · registered {short}…")
+                } else {
+                    format!("{handle} · registration unconfirmed ({short}…)")
+                });
+            }
+            BootstrapEvent::History {
+                index,
+                room_id: _,
+                messages,
+            } => {
+                self.apply_wire_messages(index, messages);
+            }
+            BootstrapEvent::Sent {
+                index,
+                room_id: _,
+                eid,
+                accepted,
+                messages,
+            } => {
+                self.apply_wire_messages(index, messages);
+                let short = crate::api::encode_hex(&eid);
+                let short = &short[..12];
+                self.relay_status =
+                    SharedString::from(if accepted { "Online" } else { "Unconfirmed" });
+                self.relay_detail = SharedString::from(if accepted {
+                    format!("Relay returned message {short}… via RoomHistory")
+                } else {
+                    format!("Relay history did not contain message {short}…")
+                });
+            }
+            BootstrapEvent::Error(message) => {
+                self.relay_status = SharedString::from("Error");
+                self.relay_detail = SharedString::from(message);
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_wire_messages(&mut self, index: usize, messages: Vec<WireMessage>) {
+        let local_pk = self.local_public_key;
+        let ui_messages: Vec<Message> = messages
+            .into_iter()
+            .map(|message| {
+                let own = local_pk == Some(message.sender_pk);
+                let author = if own {
+                    "You".to_owned()
+                } else {
+                    let raw = crate::api::encode_hex(&message.sender_pk);
+                    format!("peer-{}", &raw[..6])
+                };
+                let sender_initial = initial_of(&author);
+                let id = u64::from_le_bytes(message.eid[..8].try_into().unwrap());
+                let direction = first_strong_direction(&message.text);
+                let single_emoji = is_single_emoji(&message.text);
+                Message {
+                    id,
+                    author: SharedString::from(author),
+                    sender_initial,
+                    text: SharedString::from(message.text),
+                    time: SharedString::from(format_wire_time(message.timestamp_ms)),
+                    own,
+                    direction,
+                    single_emoji,
+                    sender_kind: IdentityKind::Standard,
+                    affiliate: false,
+                    media: None,
+                }
+            })
+            .collect();
+        if self.store.set_wire_messages(index, ui_messages) {
+            self.selected_messages.clear();
+            self.selection_anchor = None;
+            if index == self.store.active_index() {
+                let count = self.store.active_room().messages.len();
+                self.message_list
+                    .reset_with_uniform_height(count, px(MESSAGE_HEIGHT_HINT));
+                self.message_list.set_follow_mode(FollowMode::Tail);
+                self.message_list.scroll_to_end();
+            }
         }
     }
 
@@ -336,6 +530,20 @@ impl ChatView {
             .reset_with_uniform_height(count, px(MESSAGE_HEIGHT_HINT));
         self.message_list.set_follow_mode(FollowMode::Tail);
         self.message_list.scroll_to_end();
+        if self.bootstrap_mode
+            && let Some(channel) = BOOTSTRAP_CHANNELS.get(index)
+        {
+            if let Some(commands) = &self.bootstrap_commands {
+                let _ = commands.send(BootstrapCommand::FetchRoom {
+                    index,
+                    room_id: channel.room_id,
+                });
+            }
+            self.relay_detail = SharedString::from(format!(
+                "Fetching {} / {} / {} from DE relay…",
+                channel.category_name, channel.subcategory_name, channel.name
+            ));
+        }
         self.input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
@@ -442,6 +650,41 @@ impl ChatView {
     }
 
     fn send_message(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bootstrap_mode {
+            let Some(text) = crate::client::bootstrap_wire::normalize_text(raw) else {
+                return;
+            };
+            let index = self.store.active_index();
+            let Some(channel) = BOOTSTRAP_CHANNELS.get(index) else {
+                return;
+            };
+            if let Some(commands) = &self.bootstrap_commands {
+                if commands
+                    .send(BootstrapCommand::SendMessage {
+                        index,
+                        room_id: channel.room_id,
+                        text,
+                    })
+                    .is_err()
+                {
+                    self.relay_status = SharedString::from("Error");
+                    self.relay_detail = SharedString::from("Bootstrap network worker stopped");
+                } else {
+                    self.relay_status = SharedString::from("Sending");
+                    self.relay_detail = SharedString::from(format!(
+                        "Signing and sending to {} / {} / {}…",
+                        channel.category_name, channel.subcategory_name, channel.name
+                    ));
+                }
+            }
+            self.input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                input.focus(window, cx);
+            });
+            self.update_budget("");
+            cx.notify();
+            return;
+        }
         let Some(_message) = self.store.send_to_active(raw) else {
             return;
         };
@@ -545,13 +788,89 @@ impl ChatView {
                             .items_center()
                             .gap(px(8.))
                             .when(compact, |row| row.child(close_button))
-                            .child(badge("Mock", theme::accent_soft(), theme::accent())),
+                            .child(badge(
+                                if self.bootstrap_mode {
+                                    "DE Test"
+                                } else {
+                                    "Mock"
+                                },
+                                theme::accent_soft(),
+                                theme::accent(),
+                            )),
                     ),
             )
             .child(div().flex_1().min_h_0().w_full().child(room_list))
+            .when(self.bootstrap_mode, |sidebar| {
+                sidebar.child(self.render_bootstrap_status())
+            })
             .when(self.show_mock_status, |sidebar| {
                 sidebar.child(self.render_mock_status())
             })
+    }
+
+    fn render_bootstrap_status(&self) -> Div {
+        let status_label = self.relay_status.to_string();
+        let status_color = if status_label == "Online" {
+            theme::accent()
+        } else if status_label == "Error" {
+            theme::danger()
+        } else {
+            theme::warm()
+        };
+        div()
+            .w_full()
+            .px(px(14.))
+            .py(px(10.))
+            .border_t_1()
+            .border_color(theme::border())
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_soft())
+                            .child("DE bootstrap relay"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(status_color)
+                            .child(self.relay_status.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(format!(
+                        "{}:{} · Noise_IKpsk2 TCP",
+                        BOOTSTRAP_RELAY_HOST, BOOTSTRAP_RELAY_PORT
+                    )),
+            )
+            .child(
+                div()
+                    .id("bootstrap-identity")
+                    .test_support()
+                    .text_xs()
+                    .text_color(theme::accent())
+                    .child(self.identity_label.clone()),
+            )
+            .child(
+                div()
+                    .id("bootstrap-relay-detail")
+                    .test_support()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(self.relay_detail.clone()),
+            )
     }
 
     fn render_sidebar_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1671,6 +1990,11 @@ fn badge(label: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> Div {
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .child(label)
+}
+
+fn format_wire_time(timestamp_ms: u64) -> String {
+    let minutes = (timestamp_ms / 1000 / 60) % (24 * 60);
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
 fn seed_mock_sparks_and_authorities() -> (ClientSparks, AuthoritySet, Option<String>) {

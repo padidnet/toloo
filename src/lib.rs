@@ -12,6 +12,7 @@
 //! bare-metal relay lives behind `server`.
 
 pub mod api;
+pub mod bootstrap;
 pub mod config;
 pub mod protocol;
 pub mod transport;

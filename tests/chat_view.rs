@@ -681,8 +681,16 @@ fn non_mock_client_starts_with_an_empty_store(cx: &mut TestAppContext) {
 
     let mut content = None;
     let handle = cx.open_window(size(px(1180.), px(760.)), |window, cx| {
-        let view =
-            cx.new(|cx| ChatView::new_with_options(window, cx, ClientOptions { mock: false }));
+        let view = cx.new(|cx| {
+            ChatView::new_with_options(
+                window,
+                cx,
+                ClientOptions {
+                    mock: false,
+                    bootstrap: false,
+                },
+            )
+        });
         content = Some(view.clone());
         Root::new(view, window, cx)
     });

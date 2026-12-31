@@ -12,8 +12,9 @@ use std::path::Path;
 use gpui_kit::SharedString;
 use redb::{Database, ReadableTable, TableDefinition};
 
+use crate::bootstrap::BOOTSTRAP_CHANNELS;
 use crate::client::bidi::{first_strong_direction, is_single_emoji};
-use crate::client::data::{Message, Room, generate_corpus, initial_of};
+use crate::client::data::{Message, Room, RoomKind, generate_corpus, initial_of};
 use crate::protocol::directory::can_display_sponsored;
 use crate::protocol::identity::IdentityKind;
 use crate::transport::path::{PathKey, PathScoreEntry, PathScoreTable};
@@ -54,6 +55,71 @@ impl ChatStore {
             next_message_id,
             identity_kind: IdentityKind::Standard,
         }
+    }
+
+    /// Build the hard-coded category/subcategory bootstrap channel catalog.
+    pub fn bootstrap_catalog() -> Self {
+        let rooms = BOOTSTRAP_CHANNELS
+            .iter()
+            .enumerate()
+            .map(|(index, channel)| {
+                let identity = channel.identity_hex();
+                let short = &identity[..8];
+                let title = channel.name;
+                let avatar = initial_of(title);
+                let header_meta = format!(
+                    "{} / {} · identity {}",
+                    channel.category_name, channel.subcategory_name, short
+                );
+                let row_meta = format!(
+                    "{} · {} · id {}",
+                    channel.category_name, channel.subcategory_name, short
+                );
+                Room {
+                    id: index,
+                    language_code: channel.category_id,
+                    language_name: SharedString::from(channel.category_name),
+                    language_badge: SharedString::from(short.to_uppercase()),
+                    title: SharedString::from(title),
+                    kind: RoomKind::Mixed,
+                    direction: crate::client::bidi::Direction::Ltr,
+                    members: 0,
+                    avatar_tone: index % 6,
+                    avatar: avatar.clone(),
+                    you_label: SharedString::from("You"),
+                    header_meta: SharedString::from(header_meta),
+                    row_meta: SharedString::from(row_meta),
+                    messages: Vec::new(),
+                    preview: SharedString::from(channel.description),
+                    time: SharedString::from("--"),
+                    unread: 0,
+                    sponsored: false,
+                }
+            })
+            .collect();
+        Self {
+            rooms,
+            active: 0,
+            next_message_id: 1,
+            identity_kind: IdentityKind::Standard,
+        }
+    }
+
+    /// Replace one room's messages with the authoritative wire history.
+    pub fn set_wire_messages(&mut self, room_index: usize, messages: Vec<Message>) -> bool {
+        let Some(room) = self.rooms.get_mut(room_index) else {
+            return false;
+        };
+        room.messages = messages;
+        if let Some(last) = room.messages.last() {
+            room.preview = last.text.clone();
+            room.time = last.time.clone();
+        } else {
+            room.preview = SharedString::from("No messages yet");
+            room.time = SharedString::from("--");
+        }
+        room.unread = 0;
+        true
     }
 
     /// All rooms in display order.

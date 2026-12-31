@@ -156,7 +156,16 @@ mod cli {
                     },
                     cx,
                     move |window, cx| {
-                        cx.new(|cx| ChatView::new_with_options(window, cx, ClientOptions { mock }))
+                        cx.new(|cx| {
+                            ChatView::new_with_options(
+                                window,
+                                cx,
+                                ClientOptions {
+                                    mock,
+                                    bootstrap: !mock,
+                                },
+                            )
+                        })
                     },
                 )
                 .detach_and_log_err(cx);

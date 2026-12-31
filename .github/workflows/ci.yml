@@ -60,6 +60,9 @@ jobs:
       - name: Test server storage and router
         run: cargo test --locked --features server --test server
 
+      - name: Test bootstrap wire identity and message roundtrip
+        run: cargo test --locked --features server --test bootstrap_wire -- --nocapture
+
       - name: Upload Cargo.lock
         uses: actions/upload-artifact@v4
         with:

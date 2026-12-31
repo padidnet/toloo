@@ -873,6 +873,17 @@ pub fn verify_depth1_batch(envelopes: &[EventEnvelope<'_>]) -> Result<(), Envelo
     Ok(())
 }
 
+/// Deterministic room/stream identifier for a non-EVENT signed statement
+/// (including unified `Identity` records). Shared by server indexing and
+/// client bootstrap verification.
+pub fn statement_stream_id(signer_pk: [u8; 32], type_id: u16) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"toloo-statement-stream-v1:");
+    hasher.update(&type_id.to_le_bytes());
+    hasher.update(&signer_pk);
+    *hasher.finalize().as_bytes()
+}
+
 /// Build a signed Depth 1 EVENT envelope draft.
 pub fn build_depth1_envelope(
     header: &mut EventHeader,

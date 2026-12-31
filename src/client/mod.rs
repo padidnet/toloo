@@ -6,12 +6,16 @@
 
 pub mod badges;
 pub mod bidi;
+pub mod bootstrap_state;
+pub mod bootstrap_wire;
+pub mod bootstrap_worker;
 pub mod bridge;
 pub mod chunk;
 pub mod cli;
 pub mod data;
 pub mod identity;
 pub mod media;
+pub mod node;
 pub mod paths;
 pub mod quarantine;
 pub mod server_pool;
