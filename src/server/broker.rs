@@ -446,6 +446,13 @@ fn broker_loop(mut engine: RelayEngine, rx: Receiver<StorageCommand>) {
                 let result = engine.compact_storage(now_ms).map_err(BrokerError::from);
                 let _ = reply.send(result);
             }
+            StorageCommand::Network {
+                rx_bytes,
+                tx_bytes,
+                frames,
+            } => {
+                engine.record_network(rx_bytes, tx_bytes, frames);
+            }
             StorageCommand::Shutdown { reply } => {
                 let _ = engine.pool_mut().flush();
                 let _ = engine.quarantine_mut().flush();
