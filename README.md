@@ -119,21 +119,36 @@ simulator builds remain available locally.
 
 ## Hard-coded DE test relay bootstrap
 
-The release clients include a hard-coded bootstrap relay and channel catalog:
+The release clients include a hard-coded bootstrap relay, room/thread catalog,
+and private-chat support:
 
 - Relay: `138.199.236.120:55501` over native Stealth TCP (`Noise_IKpsk2`).
 - The relay URI with public key/PSK/stealth parameters lives in
   `src/bootstrap.rs` as `BOOTSTRAP_RELAY_URI`.
-- `BOOTSTRAP_CHANNELS` defines 4 categories, 8 subcategories, and 24 channels.
-  Every channel has a deterministic 32-byte channel/room identity
+- `BOOTSTRAP_ROOMS` defines 4 rooms (`Community`, `Technology`, `Languages`,
+  `Creative`). Each room owns 6 threads from `BOOTSTRAP_CHANNELS` (24 total,
+  grouped under the 8 subcategory labels), and every thread has a deterministic
+  32-byte stream identity
   (`SHA-256("toloo-bootstrap-channel-v1:<category>/<subcategory>/<channel>")`).
+- The sidebar is split into **Rooms** and **Privates**. Clicking a room expands
+  its threads and opens the last thread selected for that room; the active
+  thread per room is persisted in `bootstrap_prefs.txt`.
 - On launch without `--mock`, the Linux/Android/iOS client connects to the DE
   relay, sends a canonical API `Hello`, registers a signed Standard `Identity`
-  envelope, loads the active channel's `RoomHistory`, and sends signed Depth-1
-  text `Message` envelopes. Each send is verified by fetching it back from the
-  relay before the UI marks it accepted.
+  envelope, and polls the active thread every ~500 ms for live messages while
+  rotating through all room threads and subscribed private chats so sidebar
+  previews, timestamps, and unread badges update when new messages arrive.
+- Signed Depth-1 text `Message` envelopes are sent to the active thread or
+  private stream and verified by fetching them back from the relay before the
+  UI marks them accepted. New messages animate into the timeline, and users
+  discovered in room histories appear under **Privates** with deterministic
+  peer-to-peer private stream IDs.
+- Clicking a room/private header, sidebar info button, or message author opens
+  a profile panel with room details or the signed Identity envelope's handle,
+  display name, kind, public key, and metadata.
 - Persistent identity seed/device ID/issued timestamp are stored under the
-  platform data/support directory in `bootstrap_identity.txt` (override with
+  platform data/support directory in `bootstrap_identity.txt`; thread
+  preferences live in `bootstrap_prefs.txt` (override with
   `TOLOO_BOOTSTRAP_STATE_DIR` for tests).
 
 The DE relay was provisioned with `/opt/toloo-test/toloo-server` as a systemd
@@ -313,18 +328,18 @@ Release gates in `tests/performance.rs` fail if average scroll frames exceed 4 m
 Pushing a `v*` tag runs `.github/workflows/release.yml`. The workflow builds and packages release binaries for Linux x86_64, Android arm64 (test-signed APK), iOS arm64 (unsigned IPA), macOS x86_64 (runs on Apple Silicon via Rosetta 2), and Windows x86_64. As soon as the Linux build finishes, `publish-linux` creates (or updates) the GitHub release with the Linux archive and generated release notes, and the `sync-arch-package` job immediately updates the Arch package. Android publishes its unsigned APK to the same release; iOS, macOS, and Windows run in parallel as best-effort extras. If an extra fails or gets cancelled due to runner pressure, the Linux release and Arch package still complete:
 
 ```bash
-git tag v0.5.0
-git push origin v0.5.0
+git tag v0.5.1
+git push origin v0.5.1
 ```
 
-Expected assets for `v0.5.0`: `toloo-v0.5.0-linux-x86_64.tar.gz`, `toloo-v0.5.0-android-arm64.apk`, `toloo-v0.5.0-ios-arm64-unsigned.ipa`, `toloo-v0.5.0-macos-x86_64.tar.gz`, `toloo-v0.5.0-windows-x86_64.zip`, and the static `toloo-server-v0.5.0-linux-x86_64-musl.tar.gz`.
+Expected assets for `v0.5.1`: `toloo-v0.5.1-linux-x86_64.tar.gz`, `toloo-v0.5.1-android-arm64.apk`, `toloo-v0.5.1-ios-arm64-unsigned.ipa`, `toloo-v0.5.1-macos-x86_64.tar.gz`, `toloo-v0.5.1-windows-x86_64.zip`, and the static `toloo-server-v0.5.1-linux-x86_64-musl.tar.gz`.
 
 Manual releases can be started from the Actions tab (`Release` → `Run workflow`) or with `gh`. The `tag` input is created automatically by GitHub if it does not exist, and individual targets can be enabled or disabled:
 
 ```bash
-# Linux + Android test release: creates v0.5.0, publishes both artifacts and updates Arch package
+# Linux + Android test release: creates v0.5.1, publishes both artifacts and updates Arch package
 gh workflow run release.yml \
-  -f tag=v0.5.0 -f linux=true -f android=true -f ios=true \
+  -f tag=v0.5.1 -f linux=true -f android=true -f ios=true \
   -f macos=false -f windows=false -f server=true
 ```
 

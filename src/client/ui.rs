@@ -1415,7 +1415,7 @@ impl ChatView {
             .id(("bootstrap-thread-row", thread_index))
             .test_support()
             .ml(px(16.))
-            .w(relative(1.0))
+            .mr(px(2.))
             .px(px(10.))
             .py(px(7.))
             .flex()
