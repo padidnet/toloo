@@ -164,7 +164,7 @@ fn identity_drafts_and_issuer_cosigns_verify_and_encode() {
     let envelope = parse_envelope(&bytes).unwrap();
     assert_eq!(envelope.type_id(), TYPE_IDENTITY);
     assert_eq!(envelope.class().name(), "USER");
-    assert_eq!(envelope.id(), personal.identity_id());
+    assert_eq!(envelope.id(), personal.content_id());
     assert!(matches!(envelope, Envelope::Identity(_)));
     envelope.validate(issued + 1_000).unwrap();
     parse_validated_envelope(&bytes, None).unwrap();

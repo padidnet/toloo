@@ -555,7 +555,7 @@ impl<'a> Envelope<'a> {
     pub fn id(&self) -> [u8; 32] {
         match self {
             Self::Event(envelope) => envelope.eid(),
-            Self::Identity(identity) => identity.identity_id(),
+            Self::Identity(identity) => identity.content_id(),
             Self::Statement(envelope) => envelope.content_id(),
             Self::Report(envelope) => envelope.id(),
         }

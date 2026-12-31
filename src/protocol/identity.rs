@@ -7,7 +7,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use crate::protocol::asset::{ASSET_FORMAT_GENERIC, AssetSource};
 use crate::protocol::envelope::{
-    ENVELOPE_SHELL_BYTES, STATEMENT_PREFIX_BYTES, StatementHeader, statement_signature_digest,
+    ENVELOPE_SHELL_BYTES, STATEMENT_PREFIX_BYTES, statement_signature_digest,
 };
 use crate::protocol::primitives::{EntityProfile, PrimitiveError, VerificationBadge};
 use crate::protocol::types::{EnvelopeClass, TYPE_IDENTITY, TypeId};
@@ -25,7 +25,6 @@ pub const IDENTITY_MAX_TERM_MS: u64 = 5 * IDENTITY_YEAR_MS;
 /// Maximum metadata entries.
 pub const MAX_IDENTITY_META_ENTRIES: usize = 255;
 
-const DOMAIN_USER: &[u8] = b"toloo-identity-user-v1";
 const DOMAIN_ISSUER: &[u8] = b"toloo-identity-issuer-v1";
 const DOMAIN_ID: &[u8] = b"toloo-identity-id-v1";
 const DOMAIN_AFFILIATE: &[u8] = b"toloo-identity-affiliate-v1";
@@ -426,10 +425,7 @@ impl IdentityRecord {
     pub fn user_sig_digest(&self) -> [u8; 32] {
         let payload = self.payload_for_user_signature().unwrap_or_default();
         let content = self.content_id_with_payload(&payload);
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(DOMAIN_USER);
-        hasher.update(&statement_signature_digest(&content));
-        *hasher.finalize().as_bytes()
+        statement_signature_digest(&content)
     }
 
     pub fn content_id(&self) -> [u8; 32] {
@@ -588,13 +584,6 @@ impl IdentityRecord {
         out.extend_from_slice(&self.issued_at_ms.to_le_bytes());
         out.extend_from_slice(&self.user_sig);
         out.extend_from_slice(&payload);
-        let header = StatementHeader {
-            signer_pk: self.subject_pk,
-            revision: self.sequence,
-            timestamp_ms: self.issued_at_ms,
-            signature: self.user_sig,
-        };
-        let _ = header;
         Ok(out)
     }
 
