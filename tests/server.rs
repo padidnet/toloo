@@ -113,7 +113,7 @@ mod pool {
         let key = SigningKey::from_bytes(&[11u8; 32]);
         let envelope = make_envelope(&key, &[b'x'; 3796]);
         assert!(pool.append_envelope(&envelope).is_ok());
-        let other = make_envelope(&key, b"");
+        let other = make_envelope(&key, b"second");
         assert!(matches!(pool.append_envelope(&other), Err(PoolError::Full)));
         drop(pool);
         let _ = std::fs::remove_file(&path);
