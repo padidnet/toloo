@@ -3487,7 +3487,7 @@ mod tiered_storage {
         let mut header = range_header.clone();
         header.descriptor.descriptor.chunk_offset += 1;
         assert!(header.validate().is_err());
-        let mut manifest = relay
+        let manifest = relay
             .pool()
             .room_chunk_manifest(&base_header.stream_id, base_header.bucket_day)
             .unwrap();

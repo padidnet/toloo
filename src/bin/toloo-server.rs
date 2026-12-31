@@ -25,8 +25,8 @@ use toloo::server::{
 };
 use toloo::transport::{
     CipherMode, DataPacketBuffer, FRAME_TYPE_ARCHIVE_CHUNK, FRAME_TYPE_DATA, FrameHeader,
-    ProxyList, ProxyReplayGuard, RelayConfig, ResumeBody, WebSocket, build_responder,
-    build_responder_with_cipher, handshake_ephemeral_key, has_known_magic, read_data_packet,
+    ProxyList, ProxyReplayGuard, RelayConfig, ResumeBody, WebSocket, build_responder_with_cipher,
+    decode_ws_frame_batch, encode_ws_frame_batch, handshake_ephemeral_key, has_known_magic,
     read_data_packet_with_cipher, read_init_packet_with_payload, read_tcp_packet,
     read_ws_data_frame_with_cipher, read_ws_handshake_init_with_payload, tcp_length_mask,
     write_data_packet_buffered_with_cipher, write_response_packet, write_tcp_packet,
