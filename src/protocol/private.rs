@@ -12,11 +12,10 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 
 use crate::protocol::envelope::{
     FLAG_EPHEMERAL_NO_STORE, INNER_FLAG_BURN_AFTER_READ, MAX_FUTURE_SKEW_MS, MAX_PAYLOAD_BYTES,
-    validate_flags,
 };
 use crate::protocol::types::{
     FlagError, TYPE_CALL_SIGNAL, TYPE_MESSAGE, TYPE_POLL_VOTE, TYPE_PRIVATE, TYPE_REACTION,
-    TYPE_TOMBSTONE, TypeId,
+    TYPE_TOMBSTONE, TypeId, validate_flags,
 };
 
 /// Random per-message salt length.
