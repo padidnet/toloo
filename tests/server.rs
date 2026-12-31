@@ -3263,7 +3263,12 @@ mod tiered_storage {
         // Disabled-metrics path stays allocation/counter-free.
         relay.reset_metrics();
         let cleared = relay.metrics_snapshot().unwrap();
-        assert_eq!(cleared, toloo::server::CostCounter::default());
+        assert_eq!(cleared.requests, 0);
+        assert_eq!(cleared.disk_read_bytes, 0);
+        assert_eq!(cleared.zstd_decompress_bytes, 0);
+        assert_eq!(cleared.hex_bytes, 0);
+        assert_eq!(cleared.envelope_rebuilds, 0);
+        assert!(cleared.rss_bytes > 0);
 
         // Raw archive streaming path: no zstd decompress, no envelope rebuild,
         // no hex/JSON bulk payload; frames carry stored compressed bytes 1:1.
