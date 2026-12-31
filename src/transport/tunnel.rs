@@ -516,7 +516,7 @@ impl ProxyTunnelClient {
         ws.send_binary(&first)?;
         let response = ws
             .recv_binary()?
-            .ok_or_else(|| TunnelError::InvalidFrame("missing tunnel flight2"))?;
+            .ok_or(TunnelError::InvalidFrame("missing tunnel flight2"))?;
         let _ = read_ws_handshake_response(&mut handshake, &response)?;
         let cipher = Arc::new(TunnelCipher::from_handshake(handshake, cipher_mode)?);
         let writer_stream = ws.try_clone_stream()?;
@@ -554,7 +554,7 @@ impl ProxyTunnelClient {
         let mask = tcp_length_mask(&proxy.stealth);
         write_tcp_packet(&mut stream, &init, mask)?;
         let response = read_native_packet(&mut stream, mask)?
-            .ok_or_else(|| TunnelError::InvalidFrame("missing tunnel flight2"))?;
+            .ok_or(TunnelError::InvalidFrame("missing tunnel flight2"))?;
         let _ = crate::transport::noise::read_response_packet(
             &proxy.stealth,
             &mut handshake,
@@ -685,8 +685,6 @@ pub fn proxy_dial_header_from_open(
         timestamp_ms,
     );
     header.addr_type = open.addr_type;
-    header
-        .validate()
-        .map_err(|error| TunnelError::Proxy(error))?;
+    header.validate().map_err(TunnelError::Proxy)?;
     Ok(header)
 }

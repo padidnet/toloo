@@ -76,16 +76,11 @@ impl MimicTemplate {
 /// `ChaChaPoly` is the default full Noise transport encryption. `None` is
 /// auth-only: handshake Flights 1/2 are still full Noise_IKpsk2 (bound by the
 /// prologue cipher byte) but steady-state frames are raw binary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CipherMode {
     None,
+    #[default]
     ChaChaPoly,
-}
-
-impl Default for CipherMode {
-    fn default() -> Self {
-        Self::ChaChaPoly
-    }
 }
 
 impl CipherMode {
