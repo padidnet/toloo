@@ -19,11 +19,11 @@ use crate::protocol::Envelope;
 use crate::protocol::chunk::{AuthenticatedChunkDescriptor, RoomChunkManifest};
 use crate::protocol::envelope::{
     EVENT_HEADER_BYTES, EventHeader, MAX_ENVELOPE_BYTES, MAX_REPORT_ENVELOPE_BYTES,
-    REPORT_PREFIX_BYTES, STATEMENT_PREFIX_BYTES, compute_eid,
+    REPORT_PREFIX_BYTES, STATEMENT_PREFIX_BYTES, compute_eid, statement_stream_id,
 };
 use crate::protocol::payload::parse_user_status_expires;
 use crate::protocol::registry::VerifiedRegistry;
-use crate::protocol::types::{EnvelopeClass, TYPE_PRIVATE, TYPE_USER_STATUS};
+use crate::protocol::types::{EnvelopeClass, TYPE_IDENTITY, TYPE_PRIVATE, TYPE_USER_STATUS};
 use crate::protocol::validation::parse_validated_envelope;
 use crate::server::archive::{
     ArchiveError, ArchiveManifest, ArchiveManifestEntry, ArchiveRawChunk, ArchiveRecord,
@@ -844,7 +844,7 @@ impl StoragePool {
                 return Err(PoolError::InvalidEnvelope);
             }
             let bytes = &self.mmap[data_start as usize..end as usize];
-            if let Some((timestamp_ms, stream_id, eid)) = event_record_meta(bytes)
+            if let Ok((timestamp_ms, stream_id, eid)) = record_meta(bytes, self.registry.as_ref())
                 && stream_id == *room_or_tag
             {
                 let cursor_allows = before
@@ -1263,8 +1263,6 @@ fn event_record_meta(bytes: &[u8]) -> Option<(u64, [u8; 32], [u8; 32])> {
     Some((header.timestamp_ms, header.room_or_tag, eid))
 }
 
-use crate::protocol::envelope::statement_stream_id;
-
 fn record_meta(
     bytes: &[u8],
     registry: Option<&VerifiedRegistry>,
@@ -1281,7 +1279,11 @@ fn record_meta(
             statement_stream_id(statement.header.signer_pk, statement.type_id),
             eid,
         )),
-        Envelope::Identity(record) => Ok((record.issued_at_ms, record.subject_pk, eid)),
+        Envelope::Identity(record) => Ok((
+            record.issued_at_ms,
+            statement_stream_id(record.subject_pk, TYPE_IDENTITY),
+            eid,
+        )),
         Envelope::Report(report) => Ok((report.created_at_ms, report.issuer_pk, eid)),
         Envelope::Event(event) => Ok((event.header.timestamp_ms, event.header.room_or_tag, eid)),
     }
