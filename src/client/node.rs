@@ -49,7 +49,7 @@ enum NodeTransport {
     },
     WebSocket {
         ws: WebSocket,
-        session: WsNoiseClient,
+        session: Box<WsNoiseClient>,
     },
 }
 
@@ -176,7 +176,10 @@ impl NodeClient {
         ws.set_read_timeout(Some(IO_TIMEOUT))
             .map_err(|error| format!("websocket timeout: {error}"))?;
         Ok(Self {
-            transport: NodeTransport::WebSocket { ws, session },
+            transport: NodeTransport::WebSocket {
+                ws,
+                session: Box::new(session),
+            },
             pending_frames: VecDeque::new(),
             next_request_id: 1,
         })
