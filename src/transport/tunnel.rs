@@ -15,9 +15,8 @@ use std::time::{Duration, Instant};
 use snow::{HandshakeState, StatelessTransportState};
 
 use crate::transport::noise::{
-    TransportError, build_initiator_with_cipher, build_responder_with_cipher, read_tcp_packet,
-    read_ws_handshake_response, write_init_packet_with_payload, write_response_packet,
-    write_ws_handshake_init_with_payload, write_ws_handshake_response,
+    TransportError, build_initiator_with_cipher, read_ws_handshake_response,
+    write_init_packet_with_payload, write_ws_handshake_init_with_payload,
 };
 use crate::transport::proxy_dial::{
     PROXY_ADDR_DOMAIN, PROXY_ADDR_IPV4, PROXY_ADDR_IPV6, PROXY_TARGET_WEBSOCKET, ProxyDialError,
@@ -266,7 +265,7 @@ impl ProxyDialOpen {
         let target_port = u16::from_le_bytes(bytes[33..35].try_into().unwrap());
         let addr_type = bytes[35];
         let addr_len = u16::from_le_bytes(bytes[36..38].try_into().unwrap()) as usize;
-        let addr_end = 38
+        let addr_end = 38usize
             .checked_add(addr_len)
             .filter(|end| end.checked_add(4).is_some_and(|end2| end2 <= bytes.len()))
             .ok_or(TunnelError::InvalidFrame("ProxyDialOpen addr"))?;
