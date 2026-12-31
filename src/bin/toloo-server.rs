@@ -1493,6 +1493,7 @@ fn handle_ws_connection(shared: Arc<Shared>, stream: TcpStream) {
             return;
         }
     };
+    ws.start_keepalive(Duration::from_secs(toloo::transport::WS_PING_INTERVAL_SECS));
     let first = match ws.recv_binary() {
         Ok(Some(message)) => message,
         _ => {

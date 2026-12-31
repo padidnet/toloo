@@ -144,6 +144,7 @@ fn serve_proxy_websocket_core(
             _ => "websocket accept failed",
         })
     })?;
+    ws.start_keepalive(Duration::from_secs(crate::transport::WS_PING_INTERVAL_SECS));
     let first = ws
         .recv_binary()
         .map_err(|error| ProxyDialError::Io(error.to_string()))?
