@@ -30,12 +30,12 @@ pub fn identicon(public_key: &[u8; 32]) -> Identicon {
 
     let mut grid = [[false; 5]; 5];
     let mut bit_index = 0usize;
-    for row in 0..5 {
+    for row in &mut grid {
         for col in 0..3 {
             let byte = hash[1 + (bit_index / 8)];
             let bit = (byte >> (bit_index % 8)) & 1 == 1;
-            grid[row][col] = bit;
-            grid[row][4 - col] = bit;
+            row[col] = bit;
+            row[4 - col] = bit;
             bit_index += 1;
         }
     }
