@@ -21,8 +21,8 @@ use crate::client::node::NodeClient;
 use crate::protocol::envelope::statement_stream_id;
 use crate::protocol::types::TYPE_IDENTITY;
 
-const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(500);
-const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(110);
+const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(120);
 const RECONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(1500);
 const PROFILE_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const COMMAND_WAIT: Duration = Duration::from_millis(80);

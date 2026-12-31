@@ -4,6 +4,7 @@
 //! behind this module so a server-only build never pulls in GPUI or native
 //! windowing dependencies.
 
+pub mod avatar;
 pub mod badges;
 pub mod bidi;
 pub mod bootstrap_state;

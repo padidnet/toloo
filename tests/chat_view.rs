@@ -32,16 +32,8 @@ fn click_room(cx: &mut TestAppContext, handle: WindowHandle<Root>, row: usize) {
     cx.run_until_parked();
 }
 
-fn composer_value(cx: &mut TestAppContext, handle: WindowHandle<Root>) -> String {
-    cx.update_window(handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        window
-            .find("composer")
-            .value()
-            .unwrap_or_default()
-            .to_string()
-    })
-    .unwrap()
+fn composer_value(cx: &mut TestAppContext, view: &Entity<ChatView>) -> String {
+    cx.update(|cx| view.read(cx).input().read(cx).value().to_string())
 }
 
 #[gpui_kit::test]
@@ -77,7 +69,7 @@ fn typing_and_pressing_enter_sends_and_clears_the_composer(cx: &mut TestAppConte
         window.input("Hello from GPUI", cx);
     })
     .unwrap();
-    assert_eq!(composer_value(cx, handle), "Hello from GPUI");
+    assert_eq!(composer_value(cx, &view), "Hello from GPUI");
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.press("enter", cx);
@@ -96,7 +88,7 @@ fn typing_and_pressing_enter_sends_and_clears_the_composer(cx: &mut TestAppConte
         assert_eq!(room.preview, "Hello from GPUI");
         assert_eq!(room.time, "now");
     });
-    assert_eq!(composer_value(cx, handle), "");
+    assert_eq!(composer_value(cx, &view), "");
 }
 
 #[gpui_kit::test]
@@ -117,7 +109,7 @@ fn clicking_send_button_sends_the_message(cx: &mut TestAppContext) {
         assert_eq!(room.messages.len(), before_len + 1);
         assert_eq!(room.messages.last().unwrap().text, "Sent with the button");
     });
-    assert_eq!(composer_value(cx, handle), "");
+    assert_eq!(composer_value(cx, &view), "");
 }
 
 #[gpui_kit::test]
@@ -150,7 +142,7 @@ fn shift_enter_and_empty_messages_do_not_send(cx: &mut TestAppContext) {
             before_len
         );
     });
-    assert_eq!(composer_value(cx, handle), "Still drafting");
+    assert_eq!(composer_value(cx, &view), "Still drafting\n");
 }
 
 #[gpui_kit::test]
@@ -178,7 +170,7 @@ fn sending_rtl_text_updates_direction_and_survives_room_switch_isolation(cx: &mu
         assert_eq!(last.author, room.you_label);
         assert_eq!(store.rooms()[0].messages.len(), other_len);
     });
-    assert_eq!(composer_value(cx, handle), "");
+    assert_eq!(composer_value(cx, &view), "");
 }
 
 fn observed_rows(window: &Window, key: &str) -> usize {
@@ -333,7 +325,7 @@ fn ime_composition_does_not_send_before_commit_and_enter(cx: &mut TestAppContext
             before_len
         );
     });
-    assert_eq!(composer_value(cx, handle), "日本語");
+    assert_eq!(composer_value(cx, &view), "日本語");
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.press("enter", cx);
@@ -350,7 +342,7 @@ fn ime_composition_does_not_send_before_commit_and_enter(cx: &mut TestAppContext
         assert!(!last.single_emoji);
         assert!(last.own);
     });
-    assert_eq!(composer_value(cx, handle), "");
+    assert_eq!(composer_value(cx, &view), "");
 }
 
 #[gpui_kit::test]

@@ -468,6 +468,23 @@ pub fn private_stream_id(local_pk: &[u8; 32], peer_pk: &[u8; 32]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+/// Server-configurable pinned thread order using `category/subcategory/channel`
+/// path IDs. Pinned threads stay at the top in this order while the remaining
+/// threads sort by latest message activity.
+pub const BOOTSTRAP_PINNED_THREADS: &[&str] = &[];
+
+/// Return the server pin rank for a catalog thread, if pinned.
+pub fn thread_pin_rank(thread_index: usize) -> Option<usize> {
+    let channel = BOOTSTRAP_CHANNELS.get(thread_index)?;
+    let path = format!(
+        "{}/{}/{}",
+        channel.category_id, channel.subcategory_id, channel.id
+    );
+    BOOTSTRAP_PINNED_THREADS
+        .iter()
+        .position(|pinned| *pinned == path)
+}
+
 /// First catalog channel (Community / General / Lobby).
 pub fn default_channel() -> &'static BootstrapChannel {
     &BOOTSTRAP_CHANNELS[0]

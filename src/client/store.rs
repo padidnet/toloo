@@ -26,6 +26,9 @@ pub struct WireHistoryUpdate {
     pub old_len: usize,
     pub new_ids: Vec<u64>,
     pub incoming_new: usize,
+    /// True when the previous messages remain an unchanged prefix and only
+    /// new messages were appended at the end.
+    pub appended_only: bool,
 }
 
 /// The complete client state for the mock milestone.
@@ -151,6 +154,11 @@ impl ChatStore {
                     || old.author != new.author
                     || old.time != new.time
             });
+        let appended_only =
+            old_len <= messages.len()
+                && room.messages.iter().zip(&messages).all(|(old, new)| {
+                    old.id == new.id && old.text == new.text && old.time == new.time
+                });
         if !changed {
             if active {
                 room.unread = 0;
@@ -160,6 +168,7 @@ impl ChatStore {
                 old_len,
                 new_ids: Vec::new(),
                 incoming_new: 0,
+                appended_only: false,
             };
         }
         room.messages = messages;
@@ -180,6 +189,7 @@ impl ChatStore {
             old_len,
             new_ids,
             incoming_new,
+            appended_only,
         }
     }
 
@@ -344,6 +354,7 @@ impl ChatStore {
             affiliate: false,
             media: None,
             sender_pk: None,
+            timestamp_ms: None,
         };
 
         room.preview = text;
@@ -949,5 +960,12 @@ impl Default for ChatStore {
 }
 
 fn normalize(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+    let unified = raw.replace("\r\n", "\n").replace('\r', "\n");
+    unified
+        .split('\n')
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_matches('\n')
+        .to_owned()
 }

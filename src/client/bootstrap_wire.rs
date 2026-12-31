@@ -90,10 +90,17 @@ fn profile_from_record(record: &IdentityRecord) -> WireProfile {
     }
 }
 
-/// Collapse whitespace like the mock composer and reject empty messages.
+/// Normalize whitespace while preserving intentional line breaks; reject empty
+/// or whitespace-only messages.
 pub fn normalize_text(raw: &str) -> Option<String> {
-    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.is_empty() {
+    let unified = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = unified
+        .split('\n')
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let normalized = normalized.trim_matches('\n').to_owned();
+    if normalized.trim().is_empty() {
         None
     } else {
         Some(normalized)

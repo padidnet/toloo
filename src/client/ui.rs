@@ -11,10 +11,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{Sender, TryRecvError};
 use std::time::Duration;
 
-use gpui_kit::base::{SelectableText, TextSelection, TextSelectionLayer};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::base::{
+    SelectableText, TextSelection, TextSelectionLayer, h_resizable, resizable_panel,
+};
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::progress::ProgressCircle;
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Animation, AnimationExt, AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Entity,
@@ -26,8 +29,9 @@ use gpui_kit::{
 use crate::api::sparks::{EARNED_HOLD_MS, SparksError, SparksWalletDelta, SparksWalletSnapshot};
 use crate::bootstrap::{
     BOOTSTRAP_CHANNELS, BOOTSTRAP_RELAY_HOST, BOOTSTRAP_RELAY_PORT, BOOTSTRAP_ROOMS,
-    private_stream_id, room_for_thread, thread_range_for_room,
+    private_stream_id, room_for_thread, thread_pin_rank, thread_range_for_room,
 };
+use crate::client::avatar::{Identicon, identicon};
 use crate::client::badges::{AFFILIATE_MINI_BADGE_SVG, badge_color, badge_svg};
 use crate::client::bidi::{first_strong_direction, is_single_emoji};
 use crate::client::bootstrap_state::BootstrapPrefs;
@@ -44,8 +48,14 @@ use crate::protocol::primitives::{EntityProfile, VerificationBadge};
 use crate::protocol::{BudgetStatus, ChatMode, measure_message_budget};
 
 const SIDEBAR_WIDTH: f32 = 312.0;
+const PROFILE_PANEL_WIDTH: f32 = 324.0;
 const ROOM_ROW_HEIGHT: f32 = 78.0;
 const MESSAGE_HEIGHT_HINT: f32 = 54.0;
+const MESSAGE_GROUP_WINDOW_MS: u64 = 5 * 60 * 1000;
+const COMPOSER_MAX_ROWS_DESKTOP: usize = 12;
+const COMPOSER_MAX_ROWS_MOBILE: usize = 6;
+const SEND_ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 12 3.269 3.125A59.769 59.769 0 0 1 21.485 12 59.768 59.768 0 0 1 3.27 20.875L5.999 12Zm0 0h7.5"/></svg>"#;
+const BACK_ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.8" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5"/></svg>"#;
 const MOCK_SPARKS_SUBJECT: [u8; 32] = [0x24; 32];
 const MOCK_SERVER_TIME_MS: u64 = 1_800_000_000_000;
 const MOCK_CUSTOM_AUTHORITY_KEY: [u8; 32] = [0x5A; 32];
@@ -66,9 +76,31 @@ enum ProfileTarget {
     User { public_key: [u8; 32] },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BootstrapListPage {
+    Root,
+    RoomThreads(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BootstrapRootEntry {
+    Room(usize),
+    Private([u8; 32]),
+}
+
+#[derive(Clone, Debug)]
+struct BootstrapRoomSummary {
+    thread_name: String,
+    sender: String,
+    preview: String,
+    time: String,
+    unread: usize,
+    activity_ms: u64,
+}
+
 pub struct ChatView {
     store: ChatStore,
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     message_list: ListState,
     sidebar_summary: SharedString,
     selected_messages: BTreeSet<u64>,
@@ -88,7 +120,10 @@ pub struct ChatView {
     bootstrap_private_peers: BTreeMap<[u8; 32], usize>,
     bootstrap_profiles: BTreeMap<[u8; 32], WireProfile>,
     bootstrap_activity_ms: BTreeMap<usize, u64>,
+    bootstrap_loaded_streams: BTreeSet<[u8; 32]>,
+    bootstrap_list_page: BootstrapListPage,
     fresh_message_ids: BTreeSet<u64>,
+    identicon_cache: RefCell<BTreeMap<[u8; 32], Identicon>>,
     profile_panel: Option<ProfileTarget>,
     relay_status: SharedString,
     relay_detail: SharedString,
@@ -149,12 +184,20 @@ impl ChatView {
         } else {
             (None, None)
         };
+        let initial_mobile_listing =
+            bootstrap_mode && (gpui_kit::is_mobile() || window.viewport_size().width < px(768.));
         let chat_mode = ChatMode::PublicRoom;
         let budget = measure_message_budget("", chat_mode);
+        let composer_max_rows = if gpui_kit::is_mobile() {
+            COMPOSER_MAX_ROWS_MOBILE
+        } else {
+            COMPOSER_MAX_ROWS_DESKTOP
+        };
         let input = cx.new(|cx| {
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
                 .placeholder("Write a message…")
                 .submit_on_enter(true)
+                .auto_grow(1, composer_max_rows)
         });
 
         let (wallet, authorities, authority_warning) = if options.mock {
@@ -242,7 +285,10 @@ impl ChatView {
             bootstrap_private_peers: BTreeMap::new(),
             bootstrap_profiles: BTreeMap::new(),
             bootstrap_activity_ms: BTreeMap::new(),
+            bootstrap_loaded_streams: BTreeSet::new(),
+            bootstrap_list_page: BootstrapListPage::Root,
             fresh_message_ids: BTreeSet::new(),
+            identicon_cache: RefCell::new(BTreeMap::new()),
             profile_panel: None,
             relay_status: SharedString::from(if bootstrap_mode { "Connecting" } else { "" }),
             relay_detail: SharedString::from(if bootstrap_mode {
@@ -260,7 +306,7 @@ impl ChatView {
             }),
             local_public_key: None,
             compact_layout: false,
-            mobile_sidebar_open: false,
+            mobile_sidebar_open: initial_mobile_listing,
             thumbhash_cache: RefCell::new(ThumbhashCache::new()),
             _subscriptions: vec![subscription, key_interceptor],
         };
@@ -416,6 +462,17 @@ impl ChatView {
         cx.notify();
     }
 
+    fn identicon_for(&self, public_key: &[u8; 32]) -> Identicon {
+        if let Some(found) = self.identicon_cache.borrow().get(public_key) {
+            return found.clone();
+        }
+        let art = identicon(public_key);
+        self.identicon_cache
+            .borrow_mut()
+            .insert(*public_key, art.clone());
+        art
+    }
+
     fn apply_wire_history(
         &mut self,
         stream_id: [u8; 32],
@@ -425,6 +482,7 @@ impl ChatView {
         let Some(index) = self.bootstrap_streams.get(&stream_id).copied() else {
             return;
         };
+        self.bootstrap_loaded_streams.insert(stream_id);
         let active = self.store.active_index() == index;
         let ui_messages = wire_messages
             .iter()
@@ -442,8 +500,16 @@ impl ChatView {
             self.selected_messages.clear();
             self.selection_anchor = None;
             let count = self.store.active_room().messages.len();
-            self.message_list
-                .reset_with_uniform_height(count, px(MESSAGE_HEIGHT_HINT));
+            if update.appended_only && update.old_len > 0 && count >= update.old_len {
+                let added = count - update.old_len;
+                if added > 0 {
+                    self.message_list
+                        .splice(update.old_len..update.old_len, added);
+                }
+            } else if !update.appended_only || update.old_len == 0 {
+                self.message_list
+                    .reset_with_uniform_height(count, px(MESSAGE_HEIGHT_HINT));
+            }
             self.message_list.set_follow_mode(FollowMode::Tail);
             self.message_list.scroll_to_end();
             if update.old_len > 0 && !update.new_ids.is_empty() {
@@ -453,7 +519,7 @@ impl ChatView {
                 let ids = update.new_ids;
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()
-                        .timer(Duration::from_millis(540))
+                        .timer(Duration::from_millis(200))
                         .await;
                     let _ = this.update(cx, |view, cx| {
                         let mut removed = false;
@@ -473,10 +539,10 @@ impl ChatView {
     fn wire_to_ui_message(&self, message: &WireMessage) -> Message {
         let own = self.local_public_key == Some(message.sender_pk);
         let profile = self.bootstrap_profiles.get(&message.sender_pk);
-        let author = if own {
-            "You".to_owned()
-        } else if let Some(profile) = profile {
+        let author = if let Some(profile) = profile {
             profile.label()
+        } else if own {
+            "You".to_owned()
         } else {
             let raw = crate::api::encode_hex(&message.sender_pk);
             format!("peer-{}", &raw[..6])
@@ -500,6 +566,7 @@ impl ChatView {
             affiliate: profile.is_some_and(|profile| profile.has_org),
             media: None,
             sender_pk: Some(message.sender_pk),
+            timestamp_ms: Some(message.timestamp_ms),
         }
     }
 
@@ -536,11 +603,16 @@ impl ChatView {
             return;
         };
         self.bootstrap_active_room = room_index;
+        if room.thread_count > 1 {
+            self.bootstrap_list_page = BootstrapListPage::RoomThreads(room_index);
+            cx.notify();
+            return;
+        }
         let thread_index = self
             .bootstrap_prefs
             .last_thread(room_index)
             .unwrap_or(room.first_thread);
-        self.select_bootstrap_thread(thread_index, false, window, cx);
+        self.select_bootstrap_thread(thread_index, true, window, cx);
     }
 
     fn select_bootstrap_thread(
@@ -557,6 +629,11 @@ impl ChatView {
             return;
         };
         self.bootstrap_active_room = room_index;
+        self.bootstrap_list_page = if BOOTSTRAP_ROOMS[room_index].thread_count > 1 {
+            BootstrapListPage::RoomThreads(room_index)
+        } else {
+            BootstrapListPage::Root
+        };
         self.bootstrap_prefs
             .set_last_thread(room_index, thread_index);
         let stream_id = channel.room_id;
@@ -582,6 +659,7 @@ impl ChatView {
         let Some(local_pk) = self.local_public_key else {
             return;
         };
+        self.bootstrap_list_page = BootstrapListPage::Root;
         let stream_id = private_stream_id(&local_pk, &peer_pk);
         self.select_store_stream(index, stream_id, true, window, cx);
         self.relay_detail = SharedString::from(format!("Live {}", self.active_bootstrap_label()));
@@ -632,8 +710,28 @@ impl ChatView {
         };
         let stream_id = private_stream_id(&local_pk, &profile.public_key);
         self.profile_panel = None;
+        self.bootstrap_list_page = BootstrapListPage::Root;
         self.select_store_stream(index, stream_id, true, window, cx);
         self.relay_detail = SharedString::from(format!("Live {}", self.active_bootstrap_label()));
+    }
+
+    fn bootstrap_back(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.profile_panel.is_some() {
+            self.profile_panel = None;
+            cx.notify();
+            return true;
+        }
+        if self.compact_layout && !self.mobile_sidebar_open {
+            self.mobile_sidebar_open = true;
+            cx.notify();
+            return true;
+        }
+        if let BootstrapListPage::RoomThreads(_) = self.bootstrap_list_page {
+            self.bootstrap_list_page = BootstrapListPage::Root;
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     /// The current in-memory state. Exposed for tests and future protocol
@@ -736,8 +834,8 @@ impl ChatView {
         Ok(())
     }
 
-    /// The composer input state, exposed for IME and focus tests.
-    pub fn input(&self) -> &Entity<InputState> {
+    /// The composer textarea state, exposed for IME and focus tests.
+    pub fn input(&self) -> &Entity<TextareaState> {
         &self.input
     }
 
@@ -890,6 +988,10 @@ impl ChatView {
         modifiers: &Modifiers,
         cx: &mut Context<Self>,
     ) -> bool {
+        let back = key == "escape" || (key == "left" && modifiers.alt);
+        if back && self.bootstrap_back(cx) {
+            return true;
+        }
         if self.selected_messages.is_empty() {
             return false;
         }
@@ -1061,61 +1163,159 @@ impl ChatView {
             })
     }
 
-    fn bootstrap_room_summary(&self, room_index: usize) -> (String, String, usize, String) {
-        let room = &BOOTSTRAP_ROOMS[room_index];
-        let Some(range) = thread_range_for_room(room_index) else {
-            return (
-                room.description.to_owned(),
-                "--".to_owned(),
-                0,
-                "--".to_owned(),
-            );
+    fn latest_thread_for_room(&self, room_index: usize) -> usize {
+        let Some(room) = BOOTSTRAP_ROOMS.get(room_index) else {
+            return 0;
         };
-        let selected_thread = self
+        let Some(range) = thread_range_for_room(room_index) else {
+            return room.first_thread;
+        };
+        let mut best_thread = self
             .bootstrap_prefs
             .last_thread(room_index)
             .unwrap_or(room.first_thread);
-        let mut unread = 0usize;
-        let mut latest: Option<(u64, usize)> = None;
+        let mut best_activity = 0u64;
         for thread_index in range {
-            let Some(thread) = self.store.rooms().get(thread_index) else {
-                continue;
-            };
-            unread = unread.saturating_add(thread.unread);
             let activity = self
                 .bootstrap_activity_ms
                 .get(&thread_index)
                 .copied()
                 .unwrap_or(0);
-            if latest.is_none_or(|(best_ms, _)| activity > best_ms) {
-                latest = Some((activity, thread_index));
+            if activity > best_activity {
+                best_activity = activity;
+                best_thread = thread_index;
             }
         }
-        let latest_thread = latest
-            .filter(|(activity, _)| *activity > 0)
-            .map(|(_, index)| index)
-            .unwrap_or(selected_thread);
-        let (preview, time) = self
-            .store
-            .rooms()
+        best_thread
+    }
+
+    fn bootstrap_room_summary(&self, room_index: usize) -> BootstrapRoomSummary {
+        let room = &BOOTSTRAP_ROOMS[room_index];
+        let latest_thread = self.latest_thread_for_room(room_index);
+        let mut unread = 0usize;
+        let mut activity_ms = 0u64;
+        if let Some(range) = thread_range_for_room(room_index) {
+            for thread_index in range {
+                if let Some(thread) = self.store.rooms().get(thread_index) {
+                    unread = unread.saturating_add(thread.unread);
+                    activity_ms = activity_ms.max(
+                        self.bootstrap_activity_ms
+                            .get(&thread_index)
+                            .copied()
+                            .unwrap_or(0),
+                    );
+                }
+            }
+        }
+        let (sender, preview, time) = if let Some(thread) = self.store.rooms().get(latest_thread)
+            && let Some(last) = thread.messages.last()
+        {
+            let sender = last
+                .sender_pk
+                .and_then(|pk| self.bootstrap_profiles.get(&pk))
+                .map(|profile| profile.label())
+                .unwrap_or_else(|| last.author.to_string());
+            (
+                sender,
+                last.text.replace('\n', " "),
+                thread.time.to_string(),
+            )
+        } else {
+            (String::new(), "No messages yet".to_owned(), "--".to_owned())
+        };
+        let thread_name = BOOTSTRAP_CHANNELS
             .get(latest_thread)
-            .filter(|thread| !thread.messages.is_empty())
-            .map(|thread| (thread.preview.to_string(), thread.time.to_string()))
-            .unwrap_or_else(|| (room.description.to_owned(), "--".to_owned()));
-        let meta = format!(
-            "{} threads · default #{}",
-            room.thread_count, BOOTSTRAP_CHANNELS[selected_thread].name
-        );
-        (preview, time, unread, meta)
+            .map(|channel| channel.name.to_owned())
+            .unwrap_or_else(|| room.name.to_owned());
+        BootstrapRoomSummary {
+            thread_name,
+            sender,
+            preview,
+            time,
+            unread,
+            activity_ms,
+        }
+    }
+
+    fn sorted_root_entries(&self) -> Vec<BootstrapRootEntry> {
+        let mut entries: Vec<(u64, u8, u32, [u8; 32], BootstrapRootEntry)> = Vec::new();
+        for room_index in 0..BOOTSTRAP_ROOMS.len() {
+            let summary = self.bootstrap_room_summary(room_index);
+            entries.push((
+                summary.activity_ms,
+                0,
+                room_index as u32,
+                [0u8; 32],
+                BootstrapRootEntry::Room(room_index),
+            ));
+        }
+        for (peer_pk, &index) in &self.bootstrap_private_peers {
+            entries.push((
+                self.bootstrap_activity_ms.get(&index).copied().unwrap_or(0),
+                1,
+                u32::MAX,
+                *peer_pk,
+                BootstrapRootEntry::Private(*peer_pk),
+            ));
+        }
+        entries.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        entries.into_iter().map(|entry| entry.4).collect()
+    }
+
+    fn sorted_threads_for_room(&self, room_index: usize) -> Vec<usize> {
+        let Some(range) = thread_range_for_room(room_index) else {
+            return Vec::new();
+        };
+        let mut threads = range.collect::<Vec<_>>();
+        threads.sort_by(|&a, &b| {
+            let pin_order = match (thread_pin_rank(a), thread_pin_rank(b)) {
+                (Some(left), Some(right)) => left.cmp(&right),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            };
+            let activity_a = self.bootstrap_activity_ms.get(&a).copied().unwrap_or(0);
+            let activity_b = self.bootstrap_activity_ms.get(&b).copied().unwrap_or(0);
+            pin_order
+                .then_with(|| activity_b.cmp(&activity_a))
+                .then_with(|| a.cmp(&b))
+        });
+        threads
+    }
+
+    fn thread_preview(&self, thread_index: usize) -> (String, String, String) {
+        let Some(thread) = self.store.rooms().get(thread_index) else {
+            return (String::new(), String::new(), "--".to_owned());
+        };
+        let Some(last) = thread.messages.last() else {
+            return (
+                String::new(),
+                BOOTSTRAP_CHANNELS
+                    .get(thread_index)
+                    .map(|channel| channel.description.to_owned())
+                    .unwrap_or_else(|| "No messages yet".to_owned()),
+                "--".to_owned(),
+            );
+        };
+        let sender = last
+            .sender_pk
+            .and_then(|pk| self.bootstrap_profiles.get(&pk))
+            .map(|profile| profile.label())
+            .unwrap_or_else(|| last.author.to_string());
+        (
+            sender,
+            last.text.replace('\n', " "),
+            thread.time.to_string(),
+        )
     }
 
     fn render_bootstrap_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let compact = self.compact_layout;
-        let summary = SharedString::from(format!(
-            "Rooms + Privates · {} rooms · {} threads",
-            BOOTSTRAP_ROOMS.len(),
-            BOOTSTRAP_CHANNELS.len()
-        ));
         let close_button = div()
             .id("sidebar-close")
             .test_support()
@@ -1138,103 +1338,127 @@ impl ChatView {
             )
             .child("Close");
 
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .px(px(8.))
-            .py(px(8.))
-            .child(sidebar_section_label("ROOMS"));
-        for room_index in 0..BOOTSTRAP_ROOMS.len() {
-            list = list.child(self.render_bootstrap_room_row(room_index, cx));
-            if self.bootstrap_active_room == room_index
-                && let Some(range) = thread_range_for_room(room_index)
-            {
-                let mut last_subcategory = "";
-                for thread_index in range {
-                    let channel = &BOOTSTRAP_CHANNELS[thread_index];
-                    if channel.subcategory_id != last_subcategory {
-                        last_subcategory = channel.subcategory_id;
-                        list = list.child(sidebar_group_label(channel.subcategory_name));
+        let header = match self.bootstrap_list_page {
+            BootstrapListPage::RoomThreads(room_index) => {
+                let room = &BOOTSTRAP_ROOMS[room_index];
+                div()
+                    .px(px(14.))
+                    .pt(px(14.))
+                    .pb(px(12.))
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        back_icon_button("bootstrap-list-back").on_click(cx.listener(
+                            |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                                this.bootstrap_list_page = BootstrapListPage::Root;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .truncate()
+                                    .child(room.name),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .truncate()
+                                    .child(room.description),
+                            ),
+                    )
+            }
+            BootstrapListPage::Root => {
+                let summary = SharedString::from(format!(
+                    "Rooms + Privates · {} chats",
+                    BOOTSTRAP_ROOMS.len() + self.bootstrap_private_peers.len()
+                ));
+                div()
+                    .px(px(16.))
+                    .pt(px(16.))
+                    .pb(px(12.))
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .child("Toloo"),
+                            )
+                            .child(
+                                div()
+                                    .id("bootstrap-sidebar-summary")
+                                    .test_support()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .child(summary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .when(compact, |row| row.child(close_button))
+                            .child(badge("DE Test", theme::accent_soft(), theme::accent())),
+                    )
+            }
+        };
+
+        let mut list = div().flex().flex_col().gap(px(2.)).px(px(8.)).py(px(8.));
+        match self.bootstrap_list_page {
+            BootstrapListPage::Root => {
+                for entry in self.sorted_root_entries() {
+                    match entry {
+                        BootstrapRootEntry::Room(room_index) => {
+                            list = list.child(self.render_bootstrap_room_row(room_index, cx));
+                        }
+                        BootstrapRootEntry::Private(peer_pk) => {
+                            if let Some(&index) = self.bootstrap_private_peers.get(&peer_pk) {
+                                list = list
+                                    .child(self.render_bootstrap_private_row(peer_pk, index, cx));
+                            }
+                        }
                     }
+                }
+            }
+            BootstrapListPage::RoomThreads(room_index) => {
+                for thread_index in self.sorted_threads_for_room(room_index) {
                     list = list.child(self.render_bootstrap_thread_row(thread_index, cx));
                 }
             }
         }
-        list = list.child(sidebar_section_label("PRIVATES"));
-        if self.bootstrap_private_peers.is_empty() {
-            list = list.child(
-                div()
-                    .id("bootstrap-privates-empty")
-                    .test_support()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child("No private chats yet — message someone in a room to start one."),
-            );
-        } else {
-            let peers = self
-                .bootstrap_private_peers
-                .iter()
-                .map(|(peer_pk, index)| (*peer_pk, *index))
-                .collect::<Vec<_>>();
-            for (peer_pk, index) in peers {
-                list = list.child(self.render_bootstrap_private_row(peer_pk, index, cx));
-            }
-        }
-
-        let header = div()
-            .px(px(16.))
-            .pt(px(16.))
-            .pb(px(12.))
-            .border_b_1()
-            .border_color(theme::border())
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text_primary())
-                            .child("Toloo"),
-                    )
-                    .child(
-                        div()
-                            .id("bootstrap-sidebar-summary")
-                            .test_support()
-                            .text_xs()
-                            .text_color(theme::text_muted())
-                            .child(summary),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .when(compact, |row| row.child(close_button))
-                    .child(badge("DE Test", theme::accent_soft(), theme::accent())),
-            );
 
         div()
             .when(compact, |sidebar| sidebar.w_full().min_w(px(0.)))
-            .when(!compact, |sidebar| {
-                sidebar.w(px(SIDEBAR_WIDTH)).min_w(px(SIDEBAR_WIDTH))
-            })
+            .when(!compact, |sidebar| sidebar.w_full().h_full())
             .h_full()
             .flex()
             .flex_col()
             .bg(theme::sidebar())
-            .when(!compact, |sidebar| {
-                sidebar.border_r_1().border_color(theme::border())
-            })
             .child(header)
             .child(
                 div()
@@ -1251,18 +1475,51 @@ impl ChatView {
 
     fn render_bootstrap_room_row(&self, room_index: usize, cx: &mut Context<Self>) -> AnyElement {
         let room = &BOOTSTRAP_ROOMS[room_index];
-        let active = self.bootstrap_active_room == room_index;
-        let (preview, time, unread, meta) = self.bootstrap_room_summary(room_index);
+        let summary = self.bootstrap_room_summary(room_index);
+        let active = room_for_thread(self.store.active_index()) == Some(room_index);
         let title = room.name.to_owned();
         let avatar = initial_of(&title);
-        let unread_badge = unread_badge(unread);
+        let preview_line = if summary.sender.is_empty() {
+            summary.preview.clone()
+        } else {
+            format!("{}: {}", summary.sender, summary.preview)
+        };
+        let unread = summary.unread;
+        let unread_badge_el = unread_badge(unread);
         let unread_anim_id =
             SharedString::from(format!("bootstrap-room-unread-{room_index}-{unread}"));
-        let row_id = ("bootstrap-room-row", room_index);
+        let bubble = div()
+            .w_full()
+            .rounded(px(9.))
+            .bg(theme::pill_bg())
+            .px(px(8.))
+            .py(px(5.))
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .min_w_0()
+            .child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if active {
+                        theme::accent()
+                    } else {
+                        theme::text_soft()
+                    })
+                    .child(format!("# {}", summary.thread_name)),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(preview_line),
+            );
         div()
-            .id(row_id)
+            .id(("bootstrap-room-row", room_index))
             .test_support()
-            .min_h(px(68.))
             .w_full()
             .px(px(10.))
             .py(px(8.))
@@ -1305,7 +1562,7 @@ impl ChatView {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(px(5.))
                     .child(
                         div()
                             .flex()
@@ -1330,8 +1587,18 @@ impl ChatView {
                                     .flex_shrink_0()
                                     .text_xs()
                                     .text_color(theme::text_dim())
-                                    .child(time),
+                                    .child(summary.time),
                             )
+                            .when(unread > 0, |row| {
+                                row.child(
+                                    unread_badge_el.with_animation(
+                                        unread_anim_id,
+                                        Animation::new(Duration::from_millis(180))
+                                            .with_easing(ease_out_quint()),
+                                        |el, delta| el.opacity(delta).top(px((1.0 - delta) * 4.0)),
+                                    ),
+                                )
+                            })
                             .child(
                                 div()
                                     .id(("bootstrap-room-info", room_index))
@@ -1357,38 +1624,7 @@ impl ChatView {
                                     .child("i"),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .child(preview),
-                            )
-                            .when(unread > 0, |row| {
-                                row.child(
-                                    unread_badge.with_animation(
-                                        unread_anim_id,
-                                        Animation::new(Duration::from_millis(320))
-                                            .with_easing(ease_out_quint()),
-                                        |el, delta| el.opacity(delta).top(px((1.0 - delta) * 4.0)),
-                                    ),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme::text_dim())
-                            .child(meta),
-                    ),
+                    .child(bubble),
             )
             .into_any_element()
     }
@@ -1398,30 +1634,32 @@ impl ChatView {
         thread_index: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let channel = &BOOTSTRAP_CHANNELS[thread_index];
+        let Some(channel) = BOOTSTRAP_CHANNELS.get(thread_index) else {
+            return div().into_any_element();
+        };
         let Some(thread) = self.store.rooms().get(thread_index) else {
             return div().into_any_element();
         };
         let active = self.store.active_index() == thread_index;
         let title = channel.name.to_owned();
-        let preview = if thread.messages.is_empty() {
-            channel.description.to_owned()
+        let (sender, preview, time) = self.thread_preview(thread_index);
+        let preview_line = if sender.is_empty() {
+            preview
         } else {
-            thread.preview.to_string()
+            format!("{sender}: {preview}")
         };
         let unread = thread.unread;
-        let unread_badge = unread_badge(unread);
+        let unread_badge_el = unread_badge(unread);
         div()
             .id(("bootstrap-thread-row", thread_index))
             .test_support()
-            .ml(px(16.))
-            .mr(px(2.))
+            .w_full()
             .px(px(10.))
-            .py(px(7.))
+            .py(px(8.))
             .flex()
             .items_center()
-            .gap(px(8.))
-            .rounded(px(8.))
+            .gap(px(10.))
+            .rounded(px(10.))
             .cursor_pointer()
             .when(active, |row| row.bg(theme::sidebar_active()))
             .when(!active, |row| row.bg(theme::sidebar()))
@@ -1439,32 +1677,66 @@ impl ChatView {
             )
             .child(
                 div()
+                    .w(px(32.))
+                    .h(px(32.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(10.))
+                    .bg(theme::pill_bg())
+                    .text_color(if active {
+                        theme::accent()
+                    } else {
+                        theme::text_muted()
+                    })
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("#"),
+            )
+            .child(
+                div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(1.))
+                    .gap(px(2.))
                     .child(
                         div()
-                            .truncate()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if active {
-                                theme::accent()
-                            } else {
-                                theme::text_soft()
-                            })
-                            .child(format!("# {}", title)),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if active {
+                                        theme::accent()
+                                    } else {
+                                        theme::text_soft()
+                                    })
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(theme::text_dim())
+                                    .child(time),
+                            )
+                            .when(unread > 0, |row| row.child(unread_badge_el)),
                     )
                     .child(
                         div()
                             .truncate()
                             .text_xs()
                             .text_color(theme::text_muted())
-                            .child(preview),
+                            .child(preview_line),
                     ),
             )
-            .when(unread > 0, |row| row.child(unread_badge))
             .into_any_element()
     }
 
@@ -1479,20 +1751,30 @@ impl ChatView {
         };
         let active = self.store.active_index() == index;
         let title = room.title.to_string();
-        let meta = room.row_meta.to_string();
         let preview = room.preview.to_string();
         let time = room.time.to_string();
         let unread = room.unread;
-        let avatar = room.avatar.clone();
-        let tone = room.avatar_tone;
-        let unread_badge = unread_badge(unread);
+        let ident = self.identicon_for(&peer_pk);
+        let unread_badge_el = unread_badge(unread);
+        let preview_line = if let Some(last) = room.messages.last() {
+            let sender = if last.own {
+                "You".to_owned()
+            } else {
+                self.bootstrap_profiles
+                    .get(&peer_pk)
+                    .map(|profile| profile.label())
+                    .unwrap_or_else(|| last.author.to_string())
+            };
+            format!("{sender}: {}", last.text.replace('\n', " "))
+        } else {
+            preview
+        };
         div()
             .id(("bootstrap-private-row", index))
             .test_support()
-            .min_h(px(62.))
             .w_full()
             .px(px(10.))
-            .py(px(7.))
+            .py(px(8.))
             .flex()
             .items_center()
             .gap(px(9.))
@@ -1514,18 +1796,20 @@ impl ChatView {
             )
             .child(
                 div()
-                    .w(px(34.))
-                    .h(px(34.))
+                    .w(px(38.))
+                    .h(px(38.))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(17.))
-                    .bg(theme::avatar(tone))
-                    .text_color(theme::avatar_text())
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(avatar),
+                    .rounded(px(19.))
+                    .bg(ident.background)
+                    .child(
+                        gpui_kit::svg()
+                            .data(ident.svg.as_bytes())
+                            .size(px(26.))
+                            .text_color(theme::avatar_text()),
+                    ),
             )
             .child(
                 div()
@@ -1533,7 +1817,7 @@ impl ChatView {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(px(3.))
                     .child(
                         div()
                             .flex()
@@ -1560,6 +1844,7 @@ impl ChatView {
                                     .text_color(theme::text_dim())
                                     .child(time),
                             )
+                            .when(unread > 0, |row| row.child(unread_badge_el))
                             .child(
                                 div()
                                     .id(("bootstrap-private-info", index))
@@ -1587,26 +1872,10 @@ impl ChatView {
                     )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .child(preview),
-                            )
-                            .when(unread > 0, |row| row.child(unread_badge)),
-                    )
-                    .child(
-                        div()
                             .truncate()
                             .text_xs()
-                            .text_color(theme::text_dim())
-                            .child(meta),
+                            .text_color(theme::text_muted())
+                            .child(preview_line),
                     ),
             )
             .into_any_element()
@@ -1855,7 +2124,7 @@ impl ChatView {
         };
         let active_index = self.store.active_index();
         let private_peer = self.bootstrap_private_peer_for_index(active_index);
-        let (title, meta, avatar, avatar_tone, thread_badge, profile_target) =
+        let (title, meta, avatar, avatar_tone, thread_badge, profile_target, identicon) =
             if let Some(peer_pk) = private_peer {
                 let profile = self.bootstrap_profiles.get(&peer_pk);
                 let title = profile
@@ -1880,6 +2149,7 @@ impl ChatView {
                     ProfileTarget::User {
                         public_key: peer_pk,
                     },
+                    Some(self.identicon_for(&peer_pk)),
                 )
             } else {
                 let thread_index = active_index.min(BOOTSTRAP_CHANNELS.len() - 1);
@@ -1902,6 +2172,7 @@ impl ChatView {
                     room_index,
                     format!("# {}", channel.name),
                     ProfileTarget::Room { room_index },
+                    None,
                 )
             };
         let direction_label = room.direction.label();
@@ -1914,6 +2185,37 @@ impl ChatView {
             theme::warm()
         } else {
             theme::accent()
+        };
+        let avatar_size = if compact { 36.0 } else { 42.0 };
+        let avatar_el = if let Some(art) = identicon {
+            div()
+                .w(px(avatar_size))
+                .h(px(avatar_size))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(avatar_size / 2.0))
+                .bg(art.background)
+                .child(
+                    gpui_kit::svg()
+                        .data(art.svg.as_bytes())
+                        .size(px(avatar_size * 0.68))
+                        .text_color(theme::avatar_text()),
+                )
+        } else {
+            div()
+                .w(px(avatar_size))
+                .h(px(avatar_size))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(avatar_size / 2.0))
+                .bg(theme::avatar(avatar_tone))
+                .text_color(theme::avatar_text())
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(avatar)
         };
         let profile_target_left = profile_target;
         let profile_target_button = profile_target;
@@ -1938,7 +2240,17 @@ impl ChatView {
                     .gap(if compact { px(9.) } else { px(12.) })
                     .min_w_0()
                     .cursor_pointer()
-                    .when(compact, |left| left.child(self.render_sidebar_toggle(cx)))
+                    .when(compact, |left| {
+                        left.child(
+                            back_icon_button("bootstrap-chat-back").on_click(cx.listener(
+                                |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                                    cx.stop_propagation();
+                                    this.mobile_sidebar_open = true;
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    })
                     .on_click(cx.listener(
                         move |this: &mut ChatView, _: &ClickEvent, _window, cx| {
                             match profile_target_left {
@@ -1951,20 +2263,7 @@ impl ChatView {
                             }
                         },
                     ))
-                    .child(
-                        div()
-                            .w(if compact { px(36.) } else { px(42.) })
-                            .h(if compact { px(36.) } else { px(42.) })
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(if compact { px(18.) } else { px(21.) })
-                            .bg(theme::avatar(avatar_tone))
-                            .text_color(theme::avatar_text())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(avatar),
-                    )
+                    .child(avatar_el)
                     .child(
                         div()
                             .flex()
@@ -2230,6 +2529,34 @@ impl ChatView {
     }
 
     fn render_messages(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.bootstrap_mode
+            && !self
+                .bootstrap_loaded_streams
+                .contains(&self.bootstrap_active_stream)
+        {
+            return div()
+                .id("message-list")
+                .test_support()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .bg(theme::canvas())
+                .child(Spinner::new().color(theme::accent()))
+                .child(
+                    div()
+                        .id("bootstrap-loading")
+                        .test_support()
+                        .text_sm()
+                        .text_color(theme::text_muted())
+                        .child("Loading messages…"),
+                )
+                .into_any_element();
+        }
         if self.store.is_empty() {
             return div()
                 .id("message-list")
@@ -2247,6 +2574,30 @@ impl ChatView {
                         .text_sm()
                         .text_color(theme::text_muted())
                         .child("No rooms yet. Launch with --mock for the offline demo corpus."),
+                )
+                .into_any_element();
+        }
+        if self
+            .store
+            .active_room_opt()
+            .is_some_and(|room| room.messages.is_empty())
+        {
+            return div()
+                .id("message-list")
+                .test_support()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .bg(theme::canvas())
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme::text_muted())
+                        .child("No messages yet — say hello."),
                 )
                 .into_any_element();
         }
@@ -2277,68 +2628,67 @@ impl ChatView {
 
     fn render_composer(&self, cx: &mut Context<Self>) -> Div {
         let compact = self.compact_layout;
+        let has_text = !self.input.read(cx).value().trim().is_empty();
         div()
             .w_full()
             .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(if compact { px(8.) } else { px(10.) })
-            .px(if compact { px(10.) } else { px(20.) })
-            .py(if compact { px(10.) } else { px(14.) })
+            .px(if compact { px(8.) } else { px(16.) })
+            .py(if compact { px(8.) } else { px(10.) })
             .bg(theme::header())
             .border_t_1()
             .border_color(theme::border())
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .px(px(6.))
-                    .py(px(2.))
-                    .rounded(px(12.))
-                    .bg(theme::input_bg())
-                    .border_1()
-                    .border_color(theme::border_strong())
-                    .child(
-                        Input::new(&self.input)
-                            .id("composer")
-                            .w_full()
-                            .appearance(false)
-                            .bordered(false)
-                            .focus_bordered(false)
-                            .text_color(theme::text_primary()),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
+                    .w_full()
                     .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(self.render_budget_indicator())
+                    .items_end()
+                    .gap(px(4.))
+                    .px(if compact { px(8.) } else { px(10.) })
+                    .py(if compact { px(6.) } else { px(8.) })
+                    .rounded(px(14.))
+                    .bg(theme::input_bg())
                     .child(
                         div()
-                            .id("send-button")
+                            .id("composer")
                             .test_support()
-                            .h(if compact { px(38.) } else { px(40.) })
-                            .px(if compact { px(13.) } else { px(18.) })
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .rounded(px(12.))
-                            .bg(theme::accent())
-                            .text_color(theme::accent_ink())
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .cursor_pointer()
-                            .hover(|style| style.bg(theme::accent_hover()))
-                            .on_click(cx.listener(|this: &mut Self, _: &ClickEvent, window, cx| {
-                                let value = this.input.read(cx).value();
-                                this.send_message(&value, window, cx);
-                            }))
-                            .child("Send"),
-                    ),
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                Textarea::new(&self.input)
+                                    .w_full()
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .text_color(theme::text_primary()),
+                            ),
+                    )
+                    .when(has_text, |row| {
+                        row.child(self.render_budget_indicator())
+                            .child(self.render_send_button(cx))
+                    }),
+            )
+    }
+
+    fn render_send_button(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .id("send-button")
+            .test_support()
+            .w(px(32.))
+            .h(px(32.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|style| style.opacity(0.72))
+            .on_click(cx.listener(|this: &mut Self, _: &ClickEvent, window, cx| {
+                let value = this.input.read(cx).value();
+                this.send_message(&value, window, cx);
+            }))
+            .child(
+                gpui_kit::svg()
+                    .data(SEND_ICON_SVG.as_bytes())
+                    .size(px(22.))
+                    .text_color(theme::accent()),
             )
     }
 
@@ -2414,8 +2764,8 @@ impl ChatView {
         div()
             .id("profile-panel")
             .test_support()
-            .when(compact, |panel| panel.w_full().min_w(px(0.)))
-            .when(!compact, |panel| panel.w(px(324.)).min_w(px(324.)))
+            .w_full()
+            .min_w(px(0.))
             .h_full()
             .flex()
             .flex_col()
@@ -2425,8 +2775,8 @@ impl ChatView {
             })
             .child(
                 div()
-                    .px(px(16.))
-                    .py(px(14.))
+                    .px(px(14.))
+                    .py(px(12.))
                     .border_b_1()
                     .border_color(theme::border())
                     .flex()
@@ -2435,35 +2785,53 @@ impl ChatView {
                     .gap(px(8.))
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text_primary())
-                            .child(heading),
-                    )
-                    .child(
-                        div()
-                            .id("profile-close")
-                            .test_support()
-                            .h(px(30.))
-                            .px(px(10.))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .rounded(px(8.))
-                            .bg(theme::pill_bg())
-                            .text_color(theme::text_soft())
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .cursor_pointer()
-                            .hover(|style| style.bg(theme::sidebar_hover()))
-                            .on_click(cx.listener(
-                                |this: &mut ChatView, _: &ClickEvent, _window, cx| {
-                                    this.profile_panel = None;
-                                    cx.notify();
-                                },
-                            ))
-                            .child("Close"),
-                    ),
+                            .gap(px(8.))
+                            .min_w_0()
+                            .when(compact, |row| {
+                                row.child(back_icon_button("profile-back").on_click(cx.listener(
+                                    |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                                        this.profile_panel = None;
+                                        cx.notify();
+                                    },
+                                )))
+                            })
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .truncate()
+                                    .child(heading),
+                            ),
+                    )
+                    .when(!compact, |row| {
+                        row.child(
+                            div()
+                                .id("profile-close")
+                                .test_support()
+                                .h(px(30.))
+                                .px(px(10.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(8.))
+                                .bg(theme::pill_bg())
+                                .text_color(theme::text_soft())
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme::sidebar_hover()))
+                                .on_click(cx.listener(
+                                    |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                                        this.profile_panel = None;
+                                        cx.notify();
+                                    },
+                                ))
+                                .child("Close"),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -2625,7 +2993,7 @@ impl ChatView {
         let about = profile
             .map(|profile| profile.about.trim().to_owned())
             .filter(|about| !about.is_empty());
-        let avatar = initial_of(&title);
+        let ident = self.identicon_for(&public_key);
         let mut panel = div().flex().flex_col().gap(px(12.)).child(
             div()
                 .flex()
@@ -2640,11 +3008,13 @@ impl ChatView {
                         .items_center()
                         .justify_center()
                         .rounded(px(27.))
-                        .bg(theme::avatar(public_key[0] as usize))
-                        .text_color(theme::avatar_text())
-                        .text_lg()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(avatar),
+                        .bg(ident.background)
+                        .child(
+                            gpui_kit::svg()
+                                .data(ident.svg.as_bytes())
+                                .size(px(36.))
+                                .text_color(theme::avatar_text()),
+                        ),
                 )
                 .child(
                     div()
@@ -2782,17 +3152,53 @@ impl Render for ChatView {
             } else {
                 root.child(self.render_main(cx))
             }
+        } else if self.bootstrap_mode {
+            let sidebar_panel = resizable_panel()
+                .size(px(SIDEBAR_WIDTH))
+                .size_range(px(240.)..px(480.))
+                .flex_none()
+                .fixed()
+                .child(self.render_sidebar(cx));
+            let main_panel = resizable_panel().child(self.render_main(cx));
+            let profile_panel = resizable_panel()
+                .visible(self.profile_panel.is_some())
+                .size(px(PROFILE_PANEL_WIDTH))
+                .size_range(px(260.)..px(480.))
+                .flex_none()
+                .fixed()
+                .child(self.render_profile_panel(cx));
+            let group = h_resizable("desktop-layout")
+                .child(sidebar_panel)
+                .child(main_panel)
+                .child(profile_panel);
+            root.child(div().flex_1().min_w_0().h_full().child(group))
         } else {
-            let root = root
-                .child(self.render_sidebar(cx))
-                .child(self.render_main(cx));
-            if self.profile_panel.is_some() {
-                root.child(self.render_profile_panel(cx))
-            } else {
-                root
-            }
+            root.child(self.render_sidebar(cx))
+                .child(self.render_main(cx))
         }
     }
+}
+
+fn back_icon_button(id: &'static str) -> Div {
+    div()
+        .id(id)
+        .test_support()
+        .w(px(34.))
+        .h(px(34.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(10.))
+        .bg(theme::pill_bg())
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::sidebar_hover()))
+        .child(
+            gpui_kit::svg()
+                .data(BACK_ICON_SVG.as_bytes())
+                .size(px(18.))
+                .text_color(theme::text_soft()),
+        )
 }
 
 fn profile_fact(label: &'static str, value: String) -> Div {
@@ -2821,18 +3227,6 @@ fn sidebar_section_label(label: &'static str) -> Div {
         .pb(px(4.))
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme::text_dim())
-        .child(label)
-}
-
-fn sidebar_group_label(label: &'static str) -> Div {
-    div()
-        .ml(px(18.))
-        .px(px(8.))
-        .pt(px(5.))
-        .pb(px(1.))
-        .text_xs()
-        .font_weight(FontWeight::MEDIUM)
         .text_color(theme::text_dim())
         .child(label)
 }
@@ -3092,22 +3486,33 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
     let is_own = message.own;
     let is_rtl = message.direction.is_rtl();
     let is_single_emoji = message.single_emoji;
+    let sending_messages = &this.store.active_room().messages;
+    let grouped_with_prev = if ix > 0 {
+        let previous = &sending_messages[ix - 1];
+        let same_sender = match (previous.sender_pk, message.sender_pk) {
+            (Some(left), Some(right)) => left == right,
+            (None, None) => previous.own == message.own && previous.author == message.author,
+            _ => false,
+        };
+        same_sender
+            && match (previous.timestamp_ms, message.timestamp_ms) {
+                (Some(left), Some(right)) => {
+                    right >= left && right.saturating_sub(left) <= MESSAGE_GROUP_WINDOW_MS
+                }
+                _ => true,
+            }
+    } else {
+        false
+    };
     let sender_pk = message.sender_pk;
     let sender_profile = sender_pk.and_then(|pk| this.bootstrap_profiles.get(&pk));
-    let author = if message.own {
-        message.author.clone()
-    } else if let Some(profile) = sender_profile {
-        SharedString::from(profile.label())
-    } else {
-        message.author.clone()
-    };
-    let sender_initial = if !message.own {
-        sender_profile
-            .map(|profile| initial_of(&profile.label()))
-            .unwrap_or_else(|| message.sender_initial.clone())
-    } else {
-        message.sender_initial.clone()
-    };
+    let author = sender_profile
+        .map(|profile| SharedString::from(profile.label()))
+        .unwrap_or_else(|| message.author.clone());
+    let sender_initial = sender_profile
+        .map(|profile| initial_of(&profile.label()))
+        .unwrap_or_else(|| message.sender_initial.clone());
+    let sender_identicon = sender_pk.map(|pk| this.identicon_for(&pk));
     let text = message.text.clone();
     let time = message.time.clone();
     let sender_kind = sender_profile
@@ -3171,7 +3576,13 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
         .flex_col()
         .gap(px(4.))
         .px(if compact { px(11.) } else { px(14.) })
-        .py(if compact { px(9.) } else { px(10.) })
+        .py(if grouped_with_prev {
+            px(6.)
+        } else if compact {
+            px(9.)
+        } else {
+            px(10.)
+        })
         .rounded(px(14.))
         .border_1()
         .when(is_own, |bubble| {
@@ -3185,61 +3596,63 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
                 .border_color(theme::bubble_other_border())
         })
         .when(selected, |bubble| bubble.border_color(theme::accent()))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(author_el)
-                .when(sender_kind != IdentityKind::Standard, |row| {
-                    let badge_data = badge_svg(sender_kind).unwrap_or_default();
-                    let badge_tint = badge_color(sender_kind)
-                        .map(|hex| gpui_kit::rgb(hex).into())
-                        .unwrap_or_else(theme::accent);
-                    row.child(
+        .when(!grouped_with_prev, |bubble| {
+            bubble.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(author_el)
+                    .when(sender_kind != IdentityKind::Standard, |row| {
+                        let badge_data = badge_svg(sender_kind).unwrap_or_default();
+                        let badge_tint = badge_color(sender_kind)
+                            .map(|hex| gpui_kit::rgb(hex).into())
+                            .unwrap_or_else(theme::accent);
+                        row.child(
+                            div()
+                                .id(("identity-badge", ix))
+                                .test_support()
+                                .flex()
+                                .items_center()
+                                .w(px(14.))
+                                .h(px(14.))
+                                .child(
+                                    gpui_kit::svg()
+                                        .data(badge_data.as_bytes())
+                                        .size(px(14.))
+                                        .text_color(badge_tint),
+                                ),
+                        )
+                    })
+                    .when(affiliate, |row| {
+                        row.child(
+                            div()
+                                .id(("affiliate-badge", ix))
+                                .test_support()
+                                .flex()
+                                .items_center()
+                                .w(px(12.))
+                                .h(px(12.))
+                                .child(
+                                    gpui_kit::svg()
+                                        .data(AFFILIATE_MINI_BADGE_SVG.as_bytes())
+                                        .size(px(12.))
+                                        .text_color(theme::warm()),
+                                ),
+                        )
+                    })
+                    .child(
                         div()
-                            .id(("identity-badge", ix))
-                            .test_support()
-                            .flex()
-                            .items_center()
-                            .w(px(14.))
-                            .h(px(14.))
-                            .child(
-                                gpui_kit::svg()
-                                    .data(badge_data.as_bytes())
-                                    .size(px(14.))
-                                    .text_color(badge_tint),
-                            ),
-                    )
-                })
-                .when(affiliate, |row| {
-                    row.child(
-                        div()
-                            .id(("affiliate-badge", ix))
-                            .test_support()
-                            .flex()
-                            .items_center()
-                            .w(px(12.))
-                            .h(px(12.))
-                            .child(
-                                gpui_kit::svg()
-                                    .data(AFFILIATE_MINI_BADGE_SVG.as_bytes())
-                                    .size(px(12.))
-                                    .text_color(theme::warm()),
-                            ),
-                    )
-                })
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(if is_own {
-                            theme::bubble_own_meta()
-                        } else {
-                            theme::text_dim()
-                        })
-                        .child(time),
-                ),
-        )
+                            .text_xs()
+                            .text_color(if is_own {
+                                theme::bubble_own_meta()
+                            } else {
+                                theme::text_dim()
+                            })
+                            .child(time),
+                    ),
+            )
+        })
         .when(has_text, |bubble| {
             bubble.child(
                 div()
@@ -3288,8 +3701,8 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
         bubble
             .with_animation(
                 ("message-enter", id),
-                Animation::new(Duration::from_millis(420)).with_easing(ease_out_quint()),
-                |el, delta| el.opacity(delta).top(px((1.0 - delta) * 12.0)),
+                Animation::new(Duration::from_millis(170)).with_easing(ease_out_quint()),
+                |el, delta| el.opacity(delta).top(px((1.0 - delta) * 6.0)),
             )
             .into_any_element()
     } else {
@@ -3419,7 +3832,7 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
         .items_start()
         .gap(px(if compact { 7. } else { 10. }))
         .px(if compact { px(10.) } else { px(24.) })
-        .py(px(5.))
+        .py(if grouped_with_prev { px(1.) } else { px(5.) })
         .when(selected, |row| row.bg(theme::message_selected()))
         .hover(move |style| {
             style.bg(if selected {
@@ -3433,32 +3846,62 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
     let row = if is_own {
         row.justify_end().child(checkbox).child(bubble)
     } else {
-        let mut avatar_el = div()
-            .id(("message-avatar", ix))
-            .test_support()
-            .w(if compact { px(24.) } else { px(28.) })
-            .h(if compact { px(24.) } else { px(28.) })
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(if compact { px(12.) } else { px(14.) })
-            .bg(theme::avatar(ix))
-            .text_color(theme::avatar_text())
-            .text_xs()
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(sender_initial);
-        if let Some(public_key) = sender_pk {
-            let weak_avatar = weak.clone();
-            avatar_el = avatar_el.cursor_pointer().on_click(
-                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                    let _ = weak_avatar.update(cx, |this, cx| {
-                        this.open_user_profile(public_key, cx);
-                    });
-                    cx.stop_propagation();
-                },
-            );
-        }
+        let avatar_size = if compact { 24.0 } else { 28.0 };
+        let avatar_el: AnyElement = if grouped_with_prev {
+            div()
+                .w(px(avatar_size))
+                .h(px(avatar_size))
+                .flex_shrink_0()
+                .into_any_element()
+        } else {
+            let mut avatar_el = if let Some(ident) = sender_identicon {
+                div()
+                    .id(("message-avatar", ix))
+                    .test_support()
+                    .w(px(avatar_size))
+                    .h(px(avatar_size))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(avatar_size / 2.0))
+                    .bg(ident.background)
+                    .child(
+                        gpui_kit::svg()
+                            .data(ident.svg.as_bytes())
+                            .size(px(avatar_size * 0.68))
+                            .text_color(theme::avatar_text()),
+                    )
+            } else {
+                div()
+                    .id(("message-avatar", ix))
+                    .test_support()
+                    .w(px(avatar_size))
+                    .h(px(avatar_size))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(avatar_size / 2.0))
+                    .bg(theme::avatar(ix))
+                    .text_color(theme::avatar_text())
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(sender_initial)
+            };
+            if let Some(public_key) = sender_pk {
+                let weak_avatar = weak.clone();
+                avatar_el = avatar_el.cursor_pointer().on_click(
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        let _ = weak_avatar.update(cx, |this, cx| {
+                            this.open_user_profile(public_key, cx);
+                        });
+                        cx.stop_propagation();
+                    },
+                );
+            }
+            avatar_el.into_any_element()
+        };
         row.justify_start()
             .child(checkbox)
             .child(avatar_el)

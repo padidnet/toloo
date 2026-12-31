@@ -88,6 +88,7 @@ fn bootstrap_store_tracks_unread_previews_and_private_rooms() {
             affiliate: false,
             media: None,
             sender_pk: (!own).then_some([0x33; 32]),
+            timestamp_ms: Some(1_000 + id),
         }
     };
 
