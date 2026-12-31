@@ -354,7 +354,7 @@ mod store {
             .send_to_active("  Hello   world\n\tagain  ")
             .expect("non-empty message should send");
 
-        assert_eq!(sent.text, "Hello world again");
+        assert_eq!(sent.text, "Hello world\nagain");
         assert!(sent.own);
         assert_eq!(sent.author, you);
         assert_eq!(sent.sender_initial, toloo::client::data::initial_of(&you));
@@ -366,8 +366,8 @@ mod store {
         let room = store.active_room();
         assert_eq!(room.messages.len(), old_len + 1);
         assert_eq!(room.messages.last().unwrap().id, sent.id);
-        assert_eq!(room.messages.last().unwrap().text, "Hello world again");
-        assert_eq!(room.preview, "Hello world again");
+        assert_eq!(room.messages.last().unwrap().text, "Hello world\nagain");
+        assert_eq!(room.preview, "Hello world\nagain");
         assert_eq!(room.time, "now");
         assert_eq!(room.unread, 0);
     }
