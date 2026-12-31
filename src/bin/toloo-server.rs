@@ -1392,11 +1392,7 @@ fn handle_ws_connection(shared: Arc<Shared>, stream: TcpStream) {
         router.register_device(sender_pk, device_id, session_id, None, now_ms());
     }
     publish_stats(&shared);
-    loop {
-        let message = match ws.recv_binary() {
-            Ok(Some(message)) => message,
-            _ => break,
-        };
+    while let Ok(Some(message)) = ws.recv_binary() {
         record_network(&shared, message.len() as u64, 0, 1);
         let (header, payload) = match read_ws_data_frame(&mut transport, &message) {
             Ok(frame) => frame,
