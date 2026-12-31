@@ -45,8 +45,8 @@ android {
         applicationId = "dev.toloo.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 10
-        versionName = "0.5.5"
+        versionCode = 11
+        versionName = "0.5.6"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

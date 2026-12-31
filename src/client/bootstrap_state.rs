@@ -29,21 +29,28 @@ impl BootstrapState {
         encode_hex(&self.identity().public_key)
     }
 
+    /// Load the persisted bootstrap identity, if present and valid.
+    pub fn load() -> Option<Self> {
+        let path = state_path().ok()?;
+        let text = fs::read_to_string(path).ok()?;
+        parse_state(&text)
+    }
+
+    /// Persist a bootstrap state using a caller-supplied Ed25519 seed so the
+    /// desktop CLI identity and bootstrap chat identity stay unified.
+    pub fn create_with_seed(seed: [u8; 32]) -> Result<Self, String> {
+        let state = fresh_state_with_seed(seed)?;
+        write_state(&state)?;
+        Ok(state)
+    }
+
     /// Load the persisted bootstrap identity or create a fresh one.
     pub fn load_or_create() -> Result<Self, String> {
-        let path = state_path()?;
-        if let Ok(text) = fs::read_to_string(&path)
-            && let Some(state) = parse_state(&text)
-        {
+        if let Some(state) = Self::load() {
             return Ok(state);
         }
-        let state = fresh_state()?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("cannot create bootstrap state dir: {error}"))?;
-        }
-        fs::write(&path, encode_state(&state))
-            .map_err(|error| format!("cannot write bootstrap state {}: {error}", path.display()))?;
+        let state = fresh_state_with_seed(random_seed()?)?;
+        write_state(&state)?;
         Ok(state)
     }
 }
@@ -165,10 +172,14 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn fresh_state() -> Result<BootstrapState, String> {
+fn random_seed() -> Result<[u8; 32], String> {
     let mut seed = [0u8; 32];
-    let mut device_bytes = [0u8; 8];
     getrandom::getrandom(&mut seed).map_err(|error| format!("random seed failed: {error}"))?;
+    Ok(seed)
+}
+
+fn fresh_state_with_seed(seed: [u8; 32]) -> Result<BootstrapState, String> {
+    let mut device_bytes = [0u8; 8];
     getrandom::getrandom(&mut device_bytes)
         .map_err(|error| format!("random device id failed: {error}"))?;
     let mut device_id = u64::from_le_bytes(device_bytes);
@@ -185,6 +196,16 @@ fn fresh_state() -> Result<BootstrapState, String> {
         issued_at_ms,
         handle,
     })
+}
+
+fn write_state(state: &BootstrapState) -> Result<(), String> {
+    let path = state_path()?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("cannot create bootstrap state dir: {error}"))?;
+    }
+    fs::write(&path, encode_state(state))
+        .map_err(|error| format!("cannot write bootstrap state {}: {error}", path.display()))
 }
 
 fn encode_state(state: &BootstrapState) -> String {

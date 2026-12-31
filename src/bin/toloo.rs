@@ -5,6 +5,7 @@ mod cli {
     use gpui_kit::component::{Theme, ThemeMode};
     use gpui_kit::prelude::*;
     use gpui_kit::*;
+    use toloo::client::bootstrap_state::BootstrapState;
     use toloo::client::cli::{ClientCli, ClientCommand, HELP_TEXT};
     use toloo::client::identity::{IdentityError, create_identity, ensure_identity, load_identity};
     use toloo::client::paths::ClientPaths;
@@ -132,11 +133,32 @@ mod cli {
             let store = LocalStore::open(&database)
                 .map_err(|error| format!("cannot open {}: {error}", database.display()))?;
             let (identity, created) = ensure_identity(&store).map_err(|error| error.to_string())?;
+            // Keep the bootstrap chat identity unified with the local client
+            // identity: preserve an existing bootstrap identity (and update the
+            // local store to match), otherwise seed bootstrap from the CLI key.
+            let bootstrap_state = match BootstrapState::load() {
+                Some(state) => {
+                    if state.seed != identity.seed {
+                        store
+                            .put_identity(
+                                toloo::client::identity::IDENTITY_KIND_ED25519,
+                                &state.seed,
+                            )
+                            .map_err(|error| error.to_string())?;
+                    }
+                    state
+                }
+                None => BootstrapState::create_with_seed(identity.seed)?,
+            };
             if cli.verbose > 0 {
                 eprintln!(
                     "toloo: identity {} public_key={}",
                     if created { "created" } else { "loaded" },
-                    identity.public_key_hex()
+                    bootstrap_state.public_key_hex()
+                );
+                eprintln!(
+                    "toloo: bootstrap handle={} device_id={}",
+                    bootstrap_state.handle, bootstrap_state.device_id
                 );
             }
         }
