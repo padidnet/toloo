@@ -1249,7 +1249,7 @@ impl ChatView {
             .child(self.render_bootstrap_status())
     }
 
-    fn render_bootstrap_room_row(&self, room_index: usize, cx: &mut Context<Self>) -> Div {
+    fn render_bootstrap_room_row(&self, room_index: usize, cx: &mut Context<Self>) -> AnyElement {
         let room = &BOOTSTRAP_ROOMS[room_index];
         let active = self.bootstrap_active_room == room_index;
         let (preview, time, unread, meta) = self.bootstrap_room_summary(room_index);
@@ -1390,12 +1390,17 @@ impl ChatView {
                             .child(meta),
                     ),
             )
+            .into_any_element()
     }
 
-    fn render_bootstrap_thread_row(&self, thread_index: usize, cx: &mut Context<Self>) -> Div {
+    fn render_bootstrap_thread_row(
+        &self,
+        thread_index: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let channel = &BOOTSTRAP_CHANNELS[thread_index];
         let Some(thread) = self.store.rooms().get(thread_index) else {
-            return div();
+            return div().into_any_element();
         };
         let active = self.store.active_index() == thread_index;
         let title = channel.name.to_owned();
@@ -1460,6 +1465,7 @@ impl ChatView {
                     ),
             )
             .when(unread > 0, |row| row.child(unread_badge))
+            .into_any_element()
     }
 
     fn render_bootstrap_private_row(
@@ -1467,9 +1473,9 @@ impl ChatView {
         peer_pk: [u8; 32],
         index: usize,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> AnyElement {
         let Some(room) = self.store.rooms().get(index) else {
-            return div();
+            return div().into_any_element();
         };
         let active = self.store.active_index() == index;
         let title = room.title.to_string();
@@ -1603,6 +1609,7 @@ impl ChatView {
                             .child(meta),
                     ),
             )
+            .into_any_element()
     }
 
     fn render_bootstrap_status(&self) -> Div {
@@ -2387,10 +2394,10 @@ impl ChatView {
             .into_any_element()
     }
 
-    fn render_profile_panel(&self, cx: &mut Context<Self>) -> Div {
+    fn render_profile_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let compact = self.compact_layout;
         let Some(target) = self.profile_panel else {
-            return div();
+            return div().into_any_element();
         };
         let heading = match target {
             ProfileTarget::Room { .. } => "Room profile",
@@ -2467,6 +2474,7 @@ impl ChatView {
                     .p(px(16.))
                     .child(body),
             )
+            .into_any_element()
     }
 
     fn render_room_profile_body(&self, room_index: usize, cx: &mut Context<Self>) -> Div {
