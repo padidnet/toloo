@@ -286,6 +286,8 @@ jobs:
           cp "$apk" "toloo-${TAG}-android-arm64.apk"
 
       - name: Verify stable test signing certificate
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
         run: ./scripts/verify-android-signing.sh "toloo-${TAG}-android-arm64.apk"
 
       - name: Upload Android release asset
