@@ -171,6 +171,21 @@ jobs:
           set -o pipefail
           cargo test --release --locked --test performance -- --nocapture | tee perf-report.txt
 
+      - name: Run storage optimization benchmark
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --release --locked --features server --test storage_bench -- --nocapture | tee storage-bench-report.txt
+
+      - name: Upload storage benchmark report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: storage-bench-report
+          path: storage-bench-report.txt
+          if-no-files-found: ignore
+          retention-days: 30
+
       - name: Upload performance report
         if: always()
         uses: actions/upload-artifact@v4

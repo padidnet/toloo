@@ -121,3 +121,8 @@ required-features = ["client"]
 name = "performance"
 path = "tests/performance.rs"
 required-features = ["client"]
+
+[[test]]
+name = "storage_bench"
+path = "tests/storage_bench.rs"
+required-features = ["server"]
