@@ -127,10 +127,16 @@ pub fn validate_webp(data: &[u8], limits: &MediaLimits) -> Result<WebpInfo, Medi
                 }
                 let flags = payload[0];
                 animated |= flags & 0x02 != 0;
-                width = 1 + u16::from_le_bytes([payload[4], payload[5]]) as u16;
-                height = 1 + u16::from_le_bytes([payload[7], payload[8]]) as u16;
-                width = width.min(u16::MAX);
-                height = height.min(u16::MAX);
+                let raw_width = 1
+                    + u32::from(payload[4])
+                    + (u32::from(payload[5]) << 8)
+                    + (u32::from(payload[6]) << 16);
+                let raw_height = 1
+                    + u32::from(payload[7])
+                    + (u32::from(payload[8]) << 8)
+                    + (u32::from(payload[9]) << 16);
+                width = raw_width.min(u32::from(u16::MAX)) as u16;
+                height = raw_height.min(u32::from(u16::MAX)) as u16;
             }
             b"VP8 " => {
                 saw_image = true;

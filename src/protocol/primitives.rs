@@ -4,8 +4,7 @@
 use core::fmt;
 
 use crate::protocol::asset::{
-    ASSET_FORMAT_GENERIC, ASSET_FORMAT_JSON, ASSET_FORMAT_TGS, ASSET_FORMAT_WEBP, AssetSource,
-    ParsedText,
+    ASSET_FORMAT_JSON, ASSET_FORMAT_TGS, ASSET_FORMAT_WEBP, AssetSource, ParsedText,
 };
 
 /// Maximum UTF-8 bytes in a display name / title / profile name.
@@ -91,9 +90,6 @@ impl<'a> Cursor<'a> {
     fn u16(&mut self) -> Result<u16, PrimitiveError> {
         Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
     }
-    fn u32(&mut self) -> Result<u32, PrimitiveError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
     fn i32(&mut self) -> Result<i32, PrimitiveError> {
         Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
@@ -131,21 +127,11 @@ impl<'a> Cursor<'a> {
 }
 
 /// Shared profile/icon block (Section 6.4).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EntityProfile {
     pub name: String,
     pub about: String,
     pub avatar: Option<AssetSource>,
-}
-
-impl Default for EntityProfile {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            about: String::new(),
-            avatar: None,
-        }
-    }
 }
 
 impl EntityProfile {
@@ -319,22 +305,46 @@ impl VerificationBadge {
 
     pub fn parse_prefix(bytes: &[u8]) -> Result<(Self, usize), PrimitiveError> {
         let mut cursor = Cursor::new(bytes);
-        let mut badge = Self::default();
-        badge.has_issuer_sig = cursor.bool()?;
-        if badge.has_issuer_sig {
-            badge.issued_at_ms = cursor.u64()?;
-            badge.expires_at_ms = cursor.u64()?;
-            badge.max_affiliates = cursor.u16()?;
-            badge.issuer_pk = cursor.take(32)?.try_into().unwrap();
-            badge.issuer_sig = cursor.take(64)?.try_into().unwrap();
-        }
-        badge.has_org_sig = cursor.bool()?;
-        if badge.has_org_sig {
-            badge.org_pk = cursor.take(32)?.try_into().unwrap();
-            badge.affiliate_slot = cursor.u16()?;
-            badge.affiliate_expires_at_ms = cursor.u64()?;
-            badge.org_sig = cursor.take(64)?.try_into().unwrap();
-        }
+        let has_issuer_sig = cursor.bool()?;
+        let issued_at_ms = if has_issuer_sig { cursor.u64()? } else { 0 };
+        let expires_at_ms = if has_issuer_sig { cursor.u64()? } else { 0 };
+        let max_affiliates = if has_issuer_sig { cursor.u16()? } else { 0 };
+        let issuer_pk: [u8; 32] = if has_issuer_sig {
+            cursor.take(32)?.try_into().unwrap()
+        } else {
+            [0; 32]
+        };
+        let issuer_sig: [u8; 64] = if has_issuer_sig {
+            cursor.take(64)?.try_into().unwrap()
+        } else {
+            [0; 64]
+        };
+        let has_org_sig = cursor.bool()?;
+        let org_pk: [u8; 32] = if has_org_sig {
+            cursor.take(32)?.try_into().unwrap()
+        } else {
+            [0; 32]
+        };
+        let affiliate_slot = if has_org_sig { cursor.u16()? } else { 0 };
+        let affiliate_expires_at_ms = if has_org_sig { cursor.u64()? } else { 0 };
+        let org_sig: [u8; 64] = if has_org_sig {
+            cursor.take(64)?.try_into().unwrap()
+        } else {
+            [0; 64]
+        };
+        let badge = Self {
+            has_issuer_sig,
+            issued_at_ms,
+            expires_at_ms,
+            max_affiliates,
+            issuer_pk,
+            issuer_sig,
+            has_org_sig,
+            org_pk,
+            affiliate_slot,
+            affiliate_expires_at_ms,
+            org_sig,
+        };
         badge.validate()?;
         Ok((badge, cursor.pos))
     }
@@ -389,10 +399,10 @@ impl MediaAttachment {
         if self.source.asset_format == ASSET_FORMAT_JSON {
             return Err(PrimitiveError::Invalid("media JSON source"));
         }
-        if matches!(self.media_kind, 1 | 2 | 5) {
-            if self.width == 0 || self.height == 0 || self.width > 512 || self.height > 512 {
-                return Err(PrimitiveError::Invalid("media dimensions"));
-            }
+        if matches!(self.media_kind, 1 | 2 | 5)
+            && (self.width == 0 || self.height == 0 || self.width > 512 || self.height > 512)
+        {
+            return Err(PrimitiveError::Invalid("media dimensions"));
         }
         match self.source.asset_format {
             ASSET_FORMAT_WEBP => {
@@ -405,7 +415,7 @@ impl MediaAttachment {
                     return Err(PrimitiveError::Invalid("tgs media limits"));
                 }
             }
-            ASSET_FORMAT_GENERIC | crate::protocol::asset::ASSET_FORMAT_MEDIA_STREAM | _ => {}
+            _ => {}
         }
         Ok(())
     }

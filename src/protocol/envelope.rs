@@ -525,6 +525,7 @@ impl<'a> ReportEnvelope<'a> {
 
 /// Parsed envelope of any Protocol 1.0 class.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Envelope<'a> {
     Event(EventEnvelope<'a>),
     Identity(IdentityRecord),

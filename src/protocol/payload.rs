@@ -119,10 +119,6 @@ impl<'a> Reader<'a> {
         self.pos += used;
         Ok(media)
     }
-    fn reply_header(&mut self) -> Result<(), PayloadError> {
-        self.take(36)?;
-        Ok(())
-    }
     fn finish(&self) -> Result<(), PayloadError> {
         if self.remaining() == 0 {
             Ok(())
