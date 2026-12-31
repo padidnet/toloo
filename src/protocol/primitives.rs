@@ -405,15 +405,15 @@ impl MediaAttachment {
             return Err(PrimitiveError::Invalid("media dimensions"));
         }
         match self.source.asset_format {
-            ASSET_FORMAT_WEBP => {
-                if self.byte_size > 512 * 1024 || self.width > 512 || self.height > 512 {
-                    return Err(PrimitiveError::Invalid("webp media limits"));
-                }
+            ASSET_FORMAT_WEBP
+                if self.byte_size > 512 * 1024 || self.width > 512 || self.height > 512 =>
+            {
+                return Err(PrimitiveError::Invalid("webp media limits"));
             }
-            ASSET_FORMAT_TGS => {
-                if self.byte_size > 64 * 1024 || self.width != 512 || self.height != 512 {
-                    return Err(PrimitiveError::Invalid("tgs media limits"));
-                }
+            ASSET_FORMAT_TGS
+                if self.byte_size > 64 * 1024 || self.width != 512 || self.height != 512 =>
+            {
+                return Err(PrimitiveError::Invalid("tgs media limits"));
             }
             _ => {}
         }
