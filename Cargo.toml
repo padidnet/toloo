@@ -1,6 +1,6 @@
 [package]
 name = "toloo"
-version = "0.5.6"
+version = "0.5.7"
 edition = "2024"
 rust-version = "1.85"
 description = "Toloo — a blazing-fast, text-first chat client"
@@ -65,6 +65,8 @@ libc = { version = "0.2", optional = true }
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))'.dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 
 # Mobile GPUI platform (Android Vulkan/GLES via NDK, iOS Metal via UIKit).
 # Pinned to a tested gpui-mobile revision that shares official gpui 0.3.0 with gpui-kit.

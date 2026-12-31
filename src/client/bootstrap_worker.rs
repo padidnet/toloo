@@ -140,6 +140,8 @@ struct Worker {
     last_active_poll: Instant,
     last_background_poll: Instant,
     last_connect_attempt: Instant,
+    connect_cursor: usize,
+    advance_connect_cursor: bool,
 }
 
 impl Worker {
@@ -248,6 +250,28 @@ impl Worker {
         Ok(peer)
     }
 
+    fn connect_attempts(&self) -> Vec<ConnectAttempt> {
+        let mut attempts = Vec::new();
+        for endpoint in configured_proxies() {
+            attempts.push(ConnectAttempt::Proxy { endpoint });
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let wss_base = std::env::var("TOLOO_BOOTSTRAP_WSS_URL")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| crate::bootstrap::BOOTSTRAP_RELAY_WSS_URL.to_owned());
+            attempts.push(ConnectAttempt::WebSocket { base: wss_base });
+        }
+        let ws_base = std::env::var("TOLOO_BOOTSTRAP_WS_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| BOOTSTRAP_RELAY_WS_URL.to_owned());
+        attempts.push(ConnectAttempt::WebSocket { base: ws_base });
+        attempts.push(ConnectAttempt::Native);
+        attempts
+    }
+
     fn ensure_connected(&mut self) -> Result<(), String> {
         if self.client.is_some() {
             return Ok(());
@@ -256,22 +280,23 @@ impl Worker {
             "Connecting",
             format!("DE relay {BOOTSTRAP_RELAY_HOST}:{BOOTSTRAP_RELAY_PORT}"),
         );
-        let ws_base = std::env::var("TOLOO_BOOTSTRAP_WS_URL")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| BOOTSTRAP_RELAY_WS_URL.to_owned());
-        let mut attempts = Vec::new();
-        for endpoint in configured_proxies() {
-            attempts.push(ConnectAttempt::Proxy { endpoint });
+        let attempts = self.connect_attempts();
+        if attempts.is_empty() {
+            return Err("no bootstrap transport attempts configured".to_owned());
         }
-        attempts.push(ConnectAttempt::WebSocket { base: ws_base });
-        attempts.push(ConnectAttempt::Native);
+        if self.advance_connect_cursor {
+            self.connect_cursor = self.connect_cursor.wrapping_add(1);
+            self.advance_connect_cursor = false;
+        }
+        let start = self.connect_cursor % attempts.len();
         let mut errors = Vec::new();
-        for attempt in attempts {
+        for offset in 0..attempts.len() {
+            let index = (start + offset) % attempts.len();
+            let attempt = &attempts[index];
             let label = attempt.label();
             let started = Instant::now();
             self.log(format!("dialing {label}"));
-            let mut client = match self.open_client(&attempt) {
+            let mut client = match self.open_client(attempt) {
                 Ok(client) => client,
                 Err(error) => {
                     self.log(format!(
@@ -295,6 +320,7 @@ impl Worker {
                 }
             };
             self.client = Some(client);
+            self.connect_cursor = index;
             self.seen_streams.clear();
             self.history_signatures.clear();
             let active_stream = self.active_stream;
@@ -332,11 +358,15 @@ impl Worker {
                 }
             }
         }
+        self.connect_cursor = (start + 1) % attempts.len();
         Err(errors.join(" | "))
     }
 
     fn connection_lost(&mut self, message: impl Into<String>) {
-        self.client = None;
+        if self.client.take().is_some() {
+            self.advance_connect_cursor = true;
+        }
+        self.pending_profiles.clear();
         let message = message.into();
         eprintln!("toloo bootstrap: connection lost: {message}");
         self.status("Reconnecting", format!("DE relay: {message}"));
@@ -573,17 +603,26 @@ impl Worker {
                 if let Some(stream_id) = chosen
                     && let Err(error) = self.poll_stream(stream_id, HISTORY_BACKGROUND_LIMIT)
                 {
+                    self.log(format!(
+                        "background stream {} poll failed: {error}",
+                        crate::api::encode_hex(&stream_id)
+                    ));
                     self.connection_lost(error);
+                    return;
                 }
             }
         }
 
-        if let Some(public_key) = self.pending_profiles.pop_front() {
-            if !self.known_or_recent_sender(&public_key)
-                && let Err(error) = self.fetch_profile(public_key)
-            {
-                self.connection_lost(format!("profile lookup failed: {error}"));
-            }
+        if self.client.is_some()
+            && let Some(public_key) = self.pending_profiles.pop_front()
+            && !self.known_or_recent_sender(&public_key)
+            && let Err(error) = self.fetch_profile(public_key)
+        {
+            self.log(format!(
+                "profile lookup {} failed: {error}",
+                crate::api::encode_hex(&public_key)
+            ));
+            self.connection_lost(format!("profile lookup failed: {error}"));
         }
     }
 }
@@ -631,6 +670,8 @@ pub fn spawn_bootstrap_worker(
                 last_active_poll: Instant::now() - ACTIVE_POLL_INTERVAL,
                 last_background_poll: Instant::now() - BACKGROUND_POLL_INTERVAL,
                 last_connect_attempt: Instant::now() - RECONNECT_RETRY_INTERVAL,
+                connect_cursor: 0,
+                advance_connect_cursor: false,
             };
             worker.streams.insert(initial_stream);
             worker.tick();

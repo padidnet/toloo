@@ -28,7 +28,7 @@ use crate::transport::ws_codec::ws_path_for;
 pub const ENVELOPE_STREAM_ID: u16 = 1;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
-const IO_TIMEOUT: Duration = Duration::from_secs(25);
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// One assembled envelope returned by a RoomHistory request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,7 +141,8 @@ impl NodeClient {
         })
     }
 
-    /// Connect over Noise_IKpsk2-on-WebSocket using a plain `ws://` base URL.
+    /// Connect over Noise_IKpsk2-on-WebSocket using a `ws://` or desktop
+    /// `wss://` base URL.
     pub fn connect_websocket(
         relay_uri: &str,
         ws_base_url: &str,
@@ -150,19 +151,39 @@ impl NodeClient {
     ) -> Result<Self, String> {
         let relay = RelayUri::parse(relay_uri).map_err(|error| error.to_string())?;
         let base = ws_base_url.trim().trim_end_matches('/');
-        let Some(authority) = base.strip_prefix("ws://") else {
+        let (secure, authority, default_port) = if let Some(rest) = base.strip_prefix("ws://") {
+            (false, rest, 80u16)
+        } else if let Some(rest) = base.strip_prefix("wss://") {
+            (true, rest, 443u16)
+        } else {
             return Err(format!("unsupported WebSocket base URL `{ws_base_url}`"));
         };
         let authority = authority.split('/').next().unwrap_or(authority);
-        let (host, port) = parse_authority(authority)?;
+        let (host, port) = parse_authority(authority, default_port)?;
+        // The release WSS endpoint is reached by IP with a valid certificate
+        // SNI/Host name so restrictive networks see ordinary HTTPS traffic.
+        let connect_host = if secure && host == "netblocks-radar.com" {
+            relay.host.as_str()
+        } else {
+            host.as_str()
+        };
         let path = ws_path_for(&relay.public_key, &relay.psk);
         let (mut session, first) =
             WsNoiseClient::connect_parsed(&relay, Some(base), local_private_key, device_id, &[])
                 .map_err(|error| format!("ws noise initiator: {error}"))?;
-        let stream = connect_tcp(&host, port)?;
-        let mut ws = WebSocket::connect(stream, authority, &path)
-            .map_err(|error| format!("websocket upgrade: {error}"))?;
+        let stream = connect_tcp(connect_host, port)?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+        let mut ws = if secure {
+            WebSocket::connect_tls(stream, &host, &path)
+        } else {
+            WebSocket::connect(stream, authority, &path)
+        }
+        .map_err(|error| format!("websocket upgrade: {error}"))?;
         ws.set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+            .map_err(|error| format!("websocket timeout: {error}"))?;
+        ws.set_write_timeout(Some(HANDSHAKE_TIMEOUT))
             .map_err(|error| format!("websocket timeout: {error}"))?;
         ws.send_binary(&first)
             .map_err(|error| format!("websocket send handshake: {}", io_message(&error)))?;
@@ -174,6 +195,8 @@ impl NodeClient {
             .accept_handshake_response(&response)
             .map_err(|error| format!("ws noise response: {error}"))?;
         ws.set_read_timeout(Some(IO_TIMEOUT))
+            .map_err(|error| format!("websocket timeout: {error}"))?;
+        ws.set_write_timeout(Some(IO_TIMEOUT))
             .map_err(|error| format!("websocket timeout: {error}"))?;
         Ok(Self {
             transport: NodeTransport::WebSocket {
@@ -403,7 +426,7 @@ impl NodeClient {
     }
 }
 
-fn parse_authority(authority: &str) -> Result<(String, u16), String> {
+fn parse_authority(authority: &str, default_port: u16) -> Result<(String, u16), String> {
     if let Some(rest) = authority.strip_prefix('[') {
         let end = rest
             .find(']')
@@ -412,7 +435,7 @@ fn parse_authority(authority: &str) -> Result<(String, u16), String> {
         let port = rest[end + 1..]
             .strip_prefix(':')
             .and_then(|port| port.parse::<u16>().ok())
-            .unwrap_or(80);
+            .unwrap_or(default_port);
         return Ok((host, port));
     }
     match authority.rsplit_once(':') {
@@ -421,7 +444,7 @@ fn parse_authority(authority: &str) -> Result<(String, u16), String> {
             port.parse::<u16>()
                 .map_err(|_| format!("invalid WebSocket port `{port}`"))?,
         )),
-        _ => Ok((authority.to_owned(), 80)),
+        _ => Ok((authority.to_owned(), default_port)),
     }
 }
 

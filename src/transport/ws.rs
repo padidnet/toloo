@@ -24,10 +24,91 @@ const OPCODE_CLOSE: u8 = 0x8;
 const OPCODE_PING: u8 = 0x9;
 const OPCODE_PONG: u8 = 0xa;
 
-/// One established WebSocket connection over a TCP stream.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+type WsTlsStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
+enum WsReader {
+    Tcp(TcpStream),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    Tls {
+        stream: Arc<Mutex<WsTlsStream>>,
+        timeout: TcpStream,
+    },
+}
+
+impl WsReader {
+    fn read_exact(&mut self, buffer: &mut [u8]) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.read_exact(buffer),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            Self::Tls { stream, .. } => stream
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .read_exact(buffer),
+        }
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.set_read_timeout(timeout),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            Self::Tls {
+                timeout: handle, ..
+            } => handle.set_read_timeout(timeout),
+        }
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream.set_write_timeout(timeout),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            Self::Tls {
+                timeout: handle, ..
+            } => handle.set_write_timeout(timeout),
+        }
+    }
+}
+
+enum WsWriter {
+    Tcp(Arc<Mutex<TcpStream>>),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    Tls(Arc<Mutex<WsTlsStream>>),
+}
+
+impl WsWriter {
+    fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .write_all(bytes),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            Self::Tls(stream) => stream
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .write_all(bytes),
+        }
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        match self {
+            Self::Tcp(stream) => stream
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .flush(),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            Self::Tls(stream) => stream
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .flush(),
+        }
+    }
+}
+
+/// One established WebSocket connection over a TCP or TLS stream.
 pub struct WebSocket {
-    reader: TcpStream,
-    writer: Arc<Mutex<TcpStream>>,
+    reader: WsReader,
+    writer: WsWriter,
     client: bool,
 }
 
@@ -43,7 +124,7 @@ impl WebSocket {
         expected_path: Option<&str>,
     ) -> Result<Self, TransportError> {
         let mut stream = stream;
-        let headers = read_http_headers(&mut stream, false)?;
+        let headers = read_http_headers_tcp(&mut stream)?;
         let text = String::from_utf8_lossy(&headers);
         let mut lines = text.split("\r\n");
         let request_line = lines.next().unwrap_or_default();
@@ -97,23 +178,87 @@ impl WebSocket {
         let _ = stream.set_nodelay(true);
         let writer_stream = stream.try_clone()?;
         Ok(Self {
-            reader: stream,
-            writer: Arc::new(Mutex::new(writer_stream)),
+            reader: WsReader::Tcp(stream),
+            writer: WsWriter::Tcp(Arc::new(Mutex::new(writer_stream))),
             client: false,
         })
     }
 
-    /// Connect a client-side WebSocket upgrade to `stream`.
-    pub fn connect(mut stream: TcpStream, host: &str, path: &str) -> Result<Self, TransportError> {
+    /// Connect a client-side WebSocket upgrade over plain TCP.
+    pub fn connect(stream: TcpStream, host: &str, path: &str) -> Result<Self, TransportError> {
+        let writer_stream = stream.try_clone()?;
+        let _ = stream.set_nodelay(true);
+        let mut ws = Self {
+            reader: WsReader::Tcp(stream),
+            writer: WsWriter::Tcp(Arc::new(Mutex::new(writer_stream))),
+            client: true,
+        };
+        ws.client_upgrade(host, path)?;
+        Ok(ws)
+    }
+
+    /// Connect a client-side WebSocket upgrade over TLS (`wss://`). The TCP
+    /// stream is connected by the caller and `host` is used for both SNI and
+    /// certificate hostname verification.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn connect_tls(stream: TcpStream, host: &str, path: &str) -> Result<Self, TransportError> {
+        let _ = stream.set_nodelay(true);
+        let timeout_handle = stream.try_clone()?;
+        let loaded = rustls_native_certs::load_native_certs();
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in loaded.certs {
+            let _ = roots.add(cert);
+        }
+        if roots.is_empty() {
+            return Err(TransportError::InvalidHandshake(
+                "no trusted TLS roots available",
+            ));
+        }
+        let provider = rustls::crypto::ring::default_provider();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| TransportError::InvalidHandshake("TLS protocol versions unavailable"))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
+            .map_err(|_| TransportError::InvalidHandshake("invalid TLS server name"))?;
+        let connection = rustls::ClientConnection::new(Arc::new(config), server_name)
+            .map_err(|_| TransportError::InvalidHandshake("TLS client setup failed"))?;
+        let tls = Arc::new(Mutex::new(rustls::StreamOwned::new(connection, stream)));
+        let mut ws = Self {
+            reader: WsReader::Tls {
+                stream: tls.clone(),
+                timeout: timeout_handle,
+            },
+            writer: WsWriter::Tls(tls),
+            client: true,
+        };
+        ws.client_upgrade(host, path)?;
+        Ok(ws)
+    }
+
+    /// TLS (`wss://`) is currently enabled on desktop platforms only.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn connect_tls(
+        _stream: TcpStream,
+        _host: &str,
+        _path: &str,
+    ) -> Result<Self, TransportError> {
+        Err(TransportError::InvalidHandshake(
+            "TLS WebSocket unsupported on this platform",
+        ))
+    }
+
+    fn client_upgrade(&mut self, host: &str, path: &str) -> Result<(), TransportError> {
         let key = ws_client_key()?;
         let accept = ws_accept_key(&key);
         let path = if path.is_empty() { "/" } else { path };
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
         );
-        stream.write_all(request.as_bytes())?;
-        stream.flush()?;
-        let headers = read_http_headers(&mut stream, true)?;
+        self.writer.write_all(request.as_bytes())?;
+        self.writer.flush()?;
+        let headers = read_http_headers_ws(&mut self.reader)?;
         let text = String::from_utf8_lossy(&headers);
         let mut lines = text.split("\r\n");
         let status = lines.next().unwrap_or_default();
@@ -135,13 +280,7 @@ impl WebSocket {
                 "websocket accept mismatch",
             ));
         }
-        let _ = stream.set_nodelay(true);
-        let writer_stream = stream.try_clone()?;
-        Ok(Self {
-            reader: stream,
-            writer: Arc::new(Mutex::new(writer_stream)),
-            client: true,
-        })
+        Ok(())
     }
 
     /// Send a WebSocket Ping control frame (used for 20s CDN keepalives).
@@ -151,21 +290,36 @@ impl WebSocket {
 
     /// Clone the underlying TCP handle for lock-protected frame writers.
     pub fn try_clone_stream(&self) -> io::Result<TcpStream> {
-        self.writer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .try_clone()
+        match &self.writer {
+            WsWriter::Tcp(writer) => writer
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .try_clone(),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            WsWriter::Tls(_) => match &self.reader {
+                WsReader::Tls { timeout, .. } => timeout.try_clone(),
+                WsReader::Tcp(stream) => stream.try_clone(),
+            },
+        }
     }
 
     pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
         self.reader.set_read_timeout(timeout)
     }
 
+    pub fn set_write_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        self.reader.set_write_timeout(timeout)
+    }
+
     /// Spawn a lightweight 20s Ping keepalive tied to this connection lifetime.
     /// The thread holds only a weak writer reference so dropping the
     /// WebSocket immediately allows the socket to close.
     pub fn start_keepalive(&self, interval: Duration) {
-        let writer = Arc::downgrade(&self.writer);
+        let writer = match &self.writer {
+            WsWriter::Tcp(writer) => Arc::downgrade(writer),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            WsWriter::Tls(_) => return,
+        };
         let client = self.client;
         let _ = std::thread::Builder::new()
             .name("toloo-ws-keepalive".to_owned())
@@ -196,12 +350,8 @@ impl WebSocket {
 
     fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
         let frame = encode_ws_frame(self.client, opcode, payload)?;
-        let mut stream = self
-            .writer
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        stream.write_all(&frame)?;
-        stream.flush()
+        self.writer.write_all(&frame)?;
+        self.writer.flush()
     }
 
     /// Receive the next complete binary message. Control frames are handled
@@ -304,19 +454,43 @@ impl WebSocket {
     pub fn into_inner(self) -> TcpStream {
         let Self { reader, writer, .. } = self;
         drop(writer);
-        reader
+        match reader {
+            WsReader::Tcp(stream) => stream,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            WsReader::Tls { timeout, .. } => timeout,
+        }
     }
 
     pub fn stream_mut(&mut self) -> &mut TcpStream {
-        &mut self.reader
+        match &mut self.reader {
+            WsReader::Tcp(stream) => stream,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            WsReader::Tls { timeout, .. } => timeout,
+        }
     }
 }
 
-fn read_http_headers(stream: &mut TcpStream, _client: bool) -> io::Result<Vec<u8>> {
+fn read_http_headers_tcp(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     let mut headers = Vec::with_capacity(512);
     let mut byte = [0u8; 1];
     while headers.len() < MAX_WS_HEADER_BYTES {
         stream.read_exact(&mut byte)?;
+        headers.push(byte[0]);
+        if headers.ends_with(b"\r\n\r\n") {
+            return Ok(headers);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        "websocket HTTP headers too large",
+    ))
+}
+
+fn read_http_headers_ws(reader: &mut WsReader) -> io::Result<Vec<u8>> {
+    let mut headers = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    while headers.len() < MAX_WS_HEADER_BYTES {
+        reader.read_exact(&mut byte)?;
         headers.push(byte[0]);
         if headers.ends_with(b"\r\n\r\n") {
             return Ok(headers);
