@@ -16,6 +16,29 @@ const CHUNK_NODE_DOMAIN: &[u8] = b"toloo-chunk-node-v1:";
 const CHUNK_DESCRIPTOR_DOMAIN: &[u8] = b"toloo-chunk-descriptor-v1:";
 const CHUNK_MANIFEST_DOMAIN: &[u8] = b"toloo-room-chunk-manifest-v1:";
 
+mod sig64 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &[u8; 64], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_bytes(value)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; 64], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| D::Error::custom("expected 64-byte signature"))
+    }
+}
+
 /// Chunk descriptor wire version.
 pub const CHUNK_DESCRIPTOR_VERSION: u8 = 1;
 /// Maximum Merkle proof depth accepted from peers.
@@ -171,6 +194,7 @@ pub fn compute_manifest_root(descriptors: &[ChunkDescriptor]) -> [u8; 32] {
 pub struct AuthenticatedChunkDescriptor {
     pub descriptor: ChunkDescriptor,
     pub signer: [u8; 32],
+    #[serde(with = "sig64")]
     pub signature: [u8; 64],
 }
 
@@ -226,6 +250,7 @@ pub struct RoomChunkManifest {
     pub manifest_root: [u8; 32],
     pub descriptors: Vec<ChunkDescriptor>,
     pub signer: [u8; 32],
+    #[serde(with = "sig64")]
     pub signature: [u8; 64],
 }
 
@@ -413,52 +438,5 @@ impl RoomChunkManifest {
             return Err(ChunkAuthError::MerkleProof);
         }
         Ok(())
-    }
-
-    /// Verify a descriptor leaf against an explicit manifest root and proof.
-    pub fn verify_proof(
-        descriptor: &ChunkDescriptor,
-        root: [u8; 32],
-        proof: &ChunkMerkleProof,
-    ) -> Result<(), ChunkAuthError> {
-        if proof.siblings.len() > MAX_CHUNK_MERKLE_PROOF
-            || descriptor.manifest_root != root
-            || proof.leaf_index as usize >= 1usize << proof.siblings.len().min(30)
-        {
-            return Err(ChunkAuthError::MerkleProof);
-        }
-        let mut hash = descriptor.leaf_hash();
-        let mut index = proof.leaf_index as usize;
-        let mut pending: Vec<[u8; 32]> = proof.siblings.clone();
-        let mut level_size = (index + 1).next_power_of_two().max(2);
-        while !pending.is_empty() {
-            let sibling = pending.remove(0);
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(CHUNK_NODE_DOMAIN);
-            if index % 2 == 0 {
-                hasher.update(&hash);
-                if index + 1 < level_size && descriptor.manifest_root == root {
-                    // A right sibling is provided by the proof; for an odd
-                    // trailing leaf the prover supplies the leaf itself.
-                    hasher.update(&[1]);
-                    hasher.update(&sibling);
-                } else {
-                    hasher.update(&[0]);
-                    hasher.update(&hash);
-                }
-            } else {
-                hasher.update(&sibling);
-                hasher.update(&[1]);
-                hasher.update(&hash);
-            }
-            hash = *hasher.finalize().as_bytes();
-            index /= 2;
-            level_size = level_size.div_ceil(2).max(1);
-        }
-        if hash == root {
-            Ok(())
-        } else {
-            Err(ChunkAuthError::MerkleProof)
-        }
     }
 }

@@ -125,7 +125,7 @@ impl<'a> ChunkPartWriter<'a> {
                 record.partial_file_path = path_string;
             }
             let path_to_use = PathBuf::from(&record.partial_file_path);
-            let mut file = OpenOptions::new()
+            let file = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
@@ -150,7 +150,7 @@ impl<'a> ChunkPartWriter<'a> {
                 committed: false,
             });
         } else {
-            let mut file = OpenOptions::new()
+            let file = OpenOptions::new()
                 .create(true)
                 .truncate(true)
                 .write(true)
@@ -246,7 +246,7 @@ impl<'a> ChunkPartWriter<'a> {
 
     /// Truncate any bytes past the last complete authenticated frame.
     pub fn truncate_corrupt_tail(&mut self) -> Result<(), ChunkResumeError> {
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(&self.partial_path)?;
@@ -299,7 +299,7 @@ impl<'a> ChunkPartWriter<'a> {
         if end > self.descriptor.stored_len {
             return Err(ChunkResumeError::InvalidFrame("range overflow"));
         }
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(&self.partial_path)?;
@@ -325,7 +325,7 @@ impl<'a> ChunkPartWriter<'a> {
         if self.record.received_offset != self.descriptor.stored_len {
             return Err(ChunkResumeError::Incomplete);
         }
-        let mut file = File::open(&self.partial_path)?;
+        let file = File::open(&self.partial_path)?;
         let mut hasher = blake3::Hasher::new();
         let mut buffer = [0u8; 16 * 1024];
         let mut total = 0u64;
