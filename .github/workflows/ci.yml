@@ -269,6 +269,17 @@ jobs:
           unzip -l "$APK" | grep -q 'lib/arm64-v8a/libtoloo.so'
           unzip -l "$APK" | grep -q 'classes.dex'
           unzip -l "$APK" | grep -q 'AndroidManifest.xml'
+          for font in \
+            NotoSans-Regular.ttf \
+            NotoSansArabic-Regular.ttf \
+            NotoSansDevanagari-Regular.ttf \
+            NotoSansBengali-Regular.ttf \
+            NotoSansTamil-Regular.ttf \
+            NotoSansHebrew-Regular.ttf \
+            NotoSansThai-Regular.ttf \
+            NotoColorEmoji.ttf; do
+            unzip -l "$APK" | grep -q "assets/fonts/$font"
+          done
           file "$APK"
 
       - name: Upload unsigned Android APK

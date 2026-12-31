@@ -14,6 +14,9 @@ use crate::client::ui::{ChatView, ClientOptions};
 /// Register the Toloo application callback, initialize GPUI Kit, and open the
 /// fullscreen chat window. Called from both the Android and iOS entry points.
 fn open_chat(cx: &mut App) {
+    #[cfg(target_os = "android")]
+    register_android_fonts(cx);
+
     gpui_kit::init(cx);
     gpui_mobile::set_system_chrome(&gpui_mobile::SystemChromeStyle {
         status_bar_color: Some(0x0A0F15),
@@ -34,6 +37,61 @@ fn open_chat(cx: &mut App) {
     );
     open.detach_and_log_err(cx);
     cx.activate(true);
+}
+
+/// Register the bundled Noto script fonts before any layout caches are built.
+///
+/// `gpui-mobile` only probes a fixed set of `/system/fonts` paths, which misses
+/// Persian/Arabic/Urdu (`NotoNaskhArabic`), Devanagari (`NotoSansDevanagari`
+/// `.ttf` vs `.otf`), Bengali, and Tamil on many Android devices. The APK
+/// ships these fonts under `assets/fonts`, and GPUI reads them into Cosmic Text
+/// so fallback shaping works regardless of vendor system font paths.
+#[cfg(target_os = "android")]
+fn register_android_fonts(cx: &mut App) {
+    use std::borrow::Cow;
+    use std::ffi::CString;
+
+    const BUNDLED_FONTS: &[&str] = &[
+        "fonts/NotoSans-Regular.ttf",
+        "fonts/NotoSansArabic-Regular.ttf",
+        "fonts/NotoSansDevanagari-Regular.ttf",
+        "fonts/NotoSansBengali-Regular.ttf",
+        "fonts/NotoSansTamil-Regular.ttf",
+        "fonts/NotoSansHebrew-Regular.ttf",
+        "fonts/NotoSansThai-Regular.ttf",
+    ];
+
+    let Some(app) = gpui_mobile::android::jni::android_app() else {
+        log::warn!("AndroidApp unavailable; bundled script fonts were not registered");
+        return;
+    };
+    let asset_manager = app.asset_manager();
+    let mut fonts: Vec<Cow<'static, [u8]>> = Vec::with_capacity(BUNDLED_FONTS.len());
+
+    for path in BUNDLED_FONTS {
+        let Ok(c_path) = CString::new(*path) else {
+            continue;
+        };
+        let Some(mut asset) = asset_manager.open(&c_path) else {
+            log::warn!("bundled font asset missing: {path}");
+            continue;
+        };
+        match asset.buffer() {
+            Ok(bytes) => {
+                log::info!("loading bundled font {path} ({} bytes)", bytes.len());
+                fonts.push(Cow::Owned(bytes.to_vec()));
+            }
+            Err(error) => {
+                log::warn!("failed to read bundled font {path}: {error}");
+            }
+        }
+    }
+
+    if !fonts.is_empty()
+        && let Err(error) = cx.text_system().add_fonts(fonts)
+    {
+        log::error!("failed to register bundled Android fonts: {error}");
+    }
 }
 
 // ── Android ──────────────────────────────────────────────────────────────────

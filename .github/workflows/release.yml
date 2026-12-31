@@ -272,6 +272,17 @@ jobs:
           test -s "$apk"
           unzip -l "$apk" | grep -q 'lib/arm64-v8a/libtoloo.so'
           unzip -l "$apk" | grep -q 'classes.dex'
+          for font in \
+            NotoSans-Regular.ttf \
+            NotoSansArabic-Regular.ttf \
+            NotoSansDevanagari-Regular.ttf \
+            NotoSansBengali-Regular.ttf \
+            NotoSansTamil-Regular.ttf \
+            NotoSansHebrew-Regular.ttf \
+            NotoSansThai-Regular.ttf \
+            NotoColorEmoji.ttf; do
+            unzip -l "$apk" | grep -q "assets/fonts/$font"
+          done
           cp "$apk" "toloo-${TAG}-android-arm64.apk"
 
       - name: Upload Android release asset
