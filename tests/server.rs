@@ -3389,4 +3389,415 @@ mod tiered_storage {
         drop(relay);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn raw_chunk_range_streams_from_offset_and_rejects_substitution() {
+        let dir = temp_dir("range-resume");
+        let pool_path = dir.join("pool.dat");
+        let registry_dir = dir.join("registry");
+        let quarantine_path = dir.join("quarantine");
+        let room = [0x6c; 32];
+        let author = key(51);
+        let old_ts = 1_862_000_000_000u64;
+        let config = TieredConfig {
+            enabled: true,
+            archive_dir: Some(dir.join("archive")),
+            hot_retention_ms: 0,
+            hot_max_bytes: 1,
+            segment_max_bytes: 1024 * 1024,
+            chunk_target_bytes: 64 * 1024,
+            compress: true,
+            cache_bytes: 0,
+            metrics_enabled: true,
+            ring_mode: false,
+        };
+        let mut relay = RelayEngine::open_with_authorities_and_tiered(
+            &pool_path,
+            4 * 1024 * 1024,
+            &registry_dir,
+            &quarantine_path,
+            crate::TEST_IDENTITY,
+            toloo::config::IDENTITY_ISSUER,
+            AuthoritySet::with_builtin_hq(),
+            config,
+        )
+        .unwrap();
+        let text = "resume range payload ".repeat(80);
+        for index in 0..40u64 {
+            let envelope = make_envelope(&author, room, old_ts + index * 1000, &text);
+            relay.accept_envelope(&envelope, old_ts + 100_000).unwrap();
+        }
+        relay.compact_storage(old_ts + ARCHIVE_DAY_MS).unwrap();
+        let base_request = RoomChunkRequest {
+            request_id: 1,
+            room_or_tag: room,
+            before_timestamp_ms: Some(old_ts + 100_000),
+            max_chunks: 1,
+        };
+        let (base_header, base_frames) = relay.raw_chunk_frames(&base_request).unwrap().unwrap();
+        let mut full = Vec::new();
+        for frame in &base_frames {
+            full.extend_from_slice(decode_raw_chunk_frame(frame).unwrap().1);
+        }
+        assert_eq!(full.len(), base_header.stored_len as usize);
+        assert_eq!(*blake3::hash(&full).as_bytes(), base_header.stored_checksum);
+
+        let byte_offset = 777u32.min(base_header.stored_len / 3);
+        let request = toloo::api::sync::RawChunkRangeRequest {
+            request_id: 5,
+            segment_id: base_header.segment_id,
+            chunk_offset: base_header.chunk_offset,
+            stored_len: base_header.stored_len,
+            expected_checksum: base_header.stored_checksum,
+            byte_offset,
+            max_fragment_len: 700,
+        };
+        let (range_header, range_frames) = relay.raw_chunk_range_frames(&request).unwrap().unwrap();
+        range_header
+            .descriptor
+            .verify(
+                Some(relay.pool().archive_signer_public()),
+                Some(range_header.descriptor.descriptor.manifest_root),
+            )
+            .unwrap();
+        assert_eq!(range_header.byte_offset, byte_offset);
+        let mut resumed = Vec::new();
+        for frame in &range_frames {
+            let (frame_header, payload) = decode_raw_chunk_frame(frame).unwrap();
+            assert_eq!(
+                frame_header.fragment_offset as usize,
+                byte_offset as usize + resumed.len()
+            );
+            assert!(payload.len() <= 700);
+            resumed.extend_from_slice(payload);
+        }
+        assert_eq!(resumed, full[byte_offset as usize..]);
+        let plan = relay.prepare_raw_chunk_range(&request).unwrap().unwrap();
+        assert!(std::path::Path::new(&plan.path).exists());
+
+        // Wrong checksum/length never resolves a chunk.
+        let mut wrong = request.clone();
+        wrong.expected_checksum[0] ^= 1;
+        assert!(relay.raw_chunk_range_frames(&wrong).unwrap().is_none());
+        let mut out_of_bounds = request.clone();
+        out_of_bounds.byte_offset = out_of_bounds.stored_len + 1;
+        assert!(relay.raw_chunk_range_frames(&out_of_bounds).is_err());
+
+        // Descriptor substitution is rejected by signature verification.
+        let mut header = range_header.clone();
+        header.descriptor.descriptor.chunk_offset += 1;
+        assert!(header.validate().is_err());
+        let mut manifest = relay
+            .pool()
+            .room_chunk_manifest(&base_header.stream_id, base_header.bucket_day)
+            .unwrap();
+        manifest.verify(None).unwrap();
+        let mut substitute = range_header.descriptor.descriptor.clone();
+        substitute.stored_checksum = [0x11; 32];
+        assert!(manifest.verify_descriptor(&substitute, None).is_err());
+
+        drop(relay);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+mod proxy_and_multirole {
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use toloo::server::proxy::{serve_proxy_native_tcp_at, serve_proxy_websocket_at};
+    use toloo::server::{ProxyPolicy, RelayTomlConfig, ServerRole};
+    use toloo::transport::proxy_dial::{
+        PROXY_TARGET_STEALTH_TCP, PROXY_TARGET_WEBSOCKET, ProxyDialHeader, ProxyReplayGuard,
+        build_native_first_flight, build_websocket_first_flight,
+    };
+    use toloo::transport::{
+        FRAME_TYPE_DATA, FrameHeader, RelayConfig, WebSocket, build_initiator, build_responder,
+        read_data_packet, read_init_packet, read_response_packet, read_tcp_packet,
+        read_ws_data_frame, read_ws_handshake_init, read_ws_handshake_response, tcp_length_mask,
+        write_data_packet, write_init_packet, write_response_packet, write_tcp_packet,
+        write_ws_data_frame, write_ws_handshake_init, write_ws_handshake_response,
+    };
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+
+    fn tcp_frame(packet: &[u8], mask: u16) -> Vec<u8> {
+        let masked = (packet.len() as u16) ^ mask;
+        let mut out = Vec::with_capacity(2 + packet.len());
+        out.extend_from_slice(&masked.to_le_bytes());
+        out.extend_from_slice(packet);
+        out
+    }
+
+    #[test]
+    fn toml_schema_parses_node_and_proxy_roles() {
+        let config = RelayTomlConfig::parse(
+            r#"
+# multi-role self-host config
+[node]
+enabled = true
+listen_udp = "0.0.0.0:51820"
+listen_tcp = "0.0.0.0:51820"
+listen_ws  = "127.0.0.1:8081"   # Behind Caddy/Nginx/Gcore/Arvan
+workers    = 4
+pool_path  = "/var/lib/toloo/pool.dat"
+[proxy]
+enabled = true
+listen_udp = "0.0.0.0:9443"
+listen_tcp = "0.0.0.0:9443"
+listen_ws  = "127.0.0.1:8082"   # CDN-fronted proxy ingress
+workers    = 4
+max_rate_kbps = 256
+"#,
+        )
+        .unwrap();
+        let node = config.node.as_ref().unwrap();
+        assert!(node.enabled);
+        assert_eq!(node.listen_udp.as_deref(), Some("0.0.0.0:51820"));
+        assert_eq!(node.listen_ws.as_deref(), Some("127.0.0.1:8081"));
+        assert_eq!(node.workers, 4);
+        assert_eq!(
+            node.pool_path.as_deref(),
+            Some(std::path::Path::new("/var/lib/toloo/pool.dat"))
+        );
+        let proxy = config.proxy.as_ref().unwrap();
+        assert!(proxy.enabled);
+        assert_eq!(proxy.listen_udp.as_deref(), Some("0.0.0.0:9443"));
+        assert_eq!(proxy.listen_ws.as_deref(), Some("127.0.0.1:8082"));
+        assert_eq!(proxy.max_rate_kbps, 256);
+        assert_eq!(ServerRole::from_sections(&config), ServerRole::Hybrid);
+        for (name, role) in [
+            ("node", ServerRole::Node),
+            ("edge", ServerRole::Edge),
+            ("proxy", ServerRole::Proxy),
+            ("hybrid", ServerRole::Hybrid),
+        ] {
+            assert_eq!(ServerRole::parse(name), Some(role));
+        }
+        assert!(ServerRole::parse("bogus").is_none());
+        assert!(RelayTomlConfig::parse("[node]\nworkers = nope").is_err());
+        assert!(RelayTomlConfig::parse("workers = 4").is_err());
+    }
+
+    #[test]
+    fn zero_rtt_proxy_splices_native_stealth_and_websocket_with_no_double_framing() {
+        let client_private = [0x31u8; 32];
+        let target_cfg = RelayConfig::generate("127.0.0.1", 443).unwrap();
+        let proxy_cfg = RelayConfig::generate("127.0.0.1", 9443).unwrap();
+        let policy = ProxyPolicy {
+            allow_private_targets: true,
+            max_rate_kbps: 0,
+            connect_timeout_ms: 3000,
+        };
+
+        // --- Native Stealth TCP target + proxy ---
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_for_thread = target_cfg.clone();
+        let target_thread = thread::spawn(move || {
+            let (mut stream, _) = target_listener.accept().unwrap();
+            let mask = tcp_length_mask(&target_for_thread.stealth);
+            let init = read_tcp_packet(&mut stream, mask).unwrap().unwrap();
+            let mut responder =
+                build_responder(&target_for_thread.private_key, &target_for_thread.psk).unwrap();
+            let device_id =
+                read_init_packet(&target_for_thread.stealth, &mut responder, &init).unwrap();
+            assert_eq!(device_id, 0x4242);
+            let response =
+                write_response_packet(&target_for_thread.stealth, &mut responder, now_ms() / 1000)
+                    .unwrap();
+            write_tcp_packet(&mut stream, &response, mask).unwrap();
+            let mut transport = responder.into_transport_mode().unwrap();
+            loop {
+                let Some(packet) = read_tcp_packet(&mut stream, mask).unwrap() else {
+                    break;
+                };
+                let (header, payload) =
+                    read_data_packet(&target_for_thread.stealth, &mut transport, &packet).unwrap();
+                if header.frame_type == FRAME_TYPE_DATA {
+                    assert_eq!(payload, b"native-zero-rtt-splice");
+                    let reply = write_data_packet(
+                        &target_for_thread.stealth,
+                        &mut transport,
+                        &FrameHeader {
+                            frame_type: FRAME_TYPE_DATA,
+                            stream_id: header.stream_id,
+                            payload_len: 5,
+                            flags: 0,
+                            reserved: 0,
+                        },
+                        b"pong!",
+                    )
+                    .unwrap();
+                    write_tcp_packet(&mut stream, &reply, mask).unwrap();
+                    break;
+                }
+            }
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_for_thread = proxy_cfg.clone();
+        let proxy_thread = thread::spawn(move || {
+            let (stream, _) = proxy_listener.accept().unwrap();
+            let mut replay = ProxyReplayGuard::new();
+            serve_proxy_native_tcp_at(stream, &proxy_for_thread, &policy, &mut replay, now_ms())
+                .unwrap();
+        });
+
+        let mut client_ik =
+            build_initiator(&client_private, &target_cfg.public_key, &target_cfg.psk).unwrap();
+        let target_init = write_init_packet(&target_cfg.stealth, &mut client_ik, 0x4242).unwrap();
+        let target_mask = tcp_length_mask(&target_cfg.stealth);
+        let inner_flight_one = tcp_frame(&target_init, target_mask);
+        let header = ProxyDialHeader::new(
+            PROXY_TARGET_STEALTH_TCP,
+            target_cfg.public_key,
+            target_addr.port(),
+            "127.0.0.1",
+            now_ms(),
+        );
+        let first_flight = build_native_first_flight(
+            &proxy_cfg.stealth,
+            &proxy_cfg.public_key,
+            &proxy_cfg.psk,
+            &header,
+            &inner_flight_one,
+        )
+        .unwrap();
+        let mut stream = TcpStream::connect(proxy_addr).unwrap();
+        let proxy_mask = tcp_length_mask(&proxy_cfg.stealth);
+        stream
+            .write_all(&tcp_frame(&first_flight, proxy_mask))
+            .unwrap();
+        stream.flush().unwrap();
+        let response_packet = read_tcp_packet(&mut stream, target_mask).unwrap().unwrap();
+        let timestamp =
+            read_response_packet(&target_cfg.stealth, &mut client_ik, &response_packet).unwrap();
+        assert!(timestamp.abs_diff(now_ms() / 1000) <= 2);
+        let mut client_transport = client_ik.into_transport_mode().unwrap();
+        let data = write_data_packet(
+            &target_cfg.stealth,
+            &mut client_transport,
+            &FrameHeader {
+                frame_type: FRAME_TYPE_DATA,
+                stream_id: API_STREAM_ID_TEST,
+                payload_len: 22,
+                flags: 0,
+                reserved: 0,
+            },
+            b"native-zero-rtt-splice",
+        )
+        .unwrap();
+        write_tcp_packet(&mut stream, &data, target_mask).unwrap();
+        let reply_packet = read_tcp_packet(&mut stream, target_mask).unwrap().unwrap();
+        let (reply_header, reply_payload) =
+            read_data_packet(&target_cfg.stealth, &mut client_transport, &reply_packet).unwrap();
+        assert_eq!(reply_header.frame_type, FRAME_TYPE_DATA);
+        assert_eq!(reply_payload, b"pong!");
+        drop(stream);
+        target_thread.join().unwrap();
+        proxy_thread.join().unwrap();
+
+        // --- Noise_IKpsk2 over WebSocket target + WS proxy ingress ---
+        let ws_target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_target_addr = ws_target_listener.local_addr().unwrap();
+        let ws_target_cfg = RelayConfig::generate("127.0.0.1", 443).unwrap();
+        let ws_target_cfg_thread = ws_target_cfg.clone();
+        let ws_target_thread = thread::spawn(move || {
+            let (stream, _) = ws_target_listener.accept().unwrap();
+            let mut ws = WebSocket::accept(stream).unwrap();
+            let first = ws.recv_binary().unwrap().unwrap();
+            let mut responder =
+                build_responder(&ws_target_cfg_thread.private_key, &ws_target_cfg_thread.psk)
+                    .unwrap();
+            let device_id = read_ws_handshake_init(&mut responder, &first).unwrap();
+            assert_eq!(device_id, 0x5151);
+            let response = write_ws_handshake_response(&mut responder, now_ms() / 1000).unwrap();
+            ws.send_binary(&response).unwrap();
+            let mut transport = responder.into_transport_mode().unwrap();
+            while let Some(message) = ws.recv_binary().unwrap() {
+                let (header, payload) = read_ws_data_frame(&mut transport, &message).unwrap();
+                if header.frame_type == FRAME_TYPE_DATA {
+                    assert_eq!(payload, b"ws-zero-rtt-splice");
+                    let reply = write_ws_data_frame(
+                        &mut transport,
+                        &FrameHeader {
+                            frame_type: FRAME_TYPE_DATA,
+                            stream_id: header.stream_id,
+                            payload_len: 5,
+                            flags: 0,
+                            reserved: 0,
+                        },
+                        b"wsok!",
+                    )
+                    .unwrap();
+                    ws.send_binary(&reply).unwrap();
+                }
+            }
+        });
+        let ws_proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ws_proxy_addr = ws_proxy_listener.local_addr().unwrap();
+        let ws_proxy_cfg = proxy_cfg.clone();
+        let ws_proxy_thread = thread::spawn(move || {
+            let (stream, _) = ws_proxy_listener.accept().unwrap();
+            let mut replay = ProxyReplayGuard::new();
+            serve_proxy_websocket_at(stream, &ws_proxy_cfg, &policy, &mut replay, now_ms())
+                .unwrap();
+        });
+
+        let ws_tcp = TcpStream::connect(ws_proxy_addr).unwrap();
+        let mut client_ws = WebSocket::connect(ws_tcp, "proxy.local", "/").unwrap();
+        let mut ws_client_ik = build_initiator(
+            &client_private,
+            &ws_target_cfg.public_key,
+            &ws_target_cfg.psk,
+        )
+        .unwrap();
+        let inner = write_ws_handshake_init(&mut ws_client_ik, 0x5151).unwrap();
+        let ws_header = ProxyDialHeader::new(
+            PROXY_TARGET_WEBSOCKET,
+            ws_target_cfg.public_key,
+            ws_target_addr.port(),
+            "127.0.0.1",
+            now_ms(),
+        );
+        let first_flight =
+            build_websocket_first_flight(&proxy_cfg.public_key, &proxy_cfg.psk, &ws_header, &inner)
+                .unwrap();
+        client_ws.send_binary(&first_flight).unwrap();
+        let response = client_ws.recv_binary().unwrap().unwrap();
+        let timestamp = read_ws_handshake_response(&mut ws_client_ik, &response).unwrap();
+        assert!(timestamp.abs_diff(now_ms() / 1000) <= 2);
+        let mut ws_transport = ws_client_ik.into_transport_mode().unwrap();
+        let data = write_ws_data_frame(
+            &mut ws_transport,
+            &FrameHeader {
+                frame_type: FRAME_TYPE_DATA,
+                stream_id: API_STREAM_ID_TEST,
+                payload_len: 18,
+                flags: 0,
+                reserved: 0,
+            },
+            b"ws-zero-rtt-splice",
+        )
+        .unwrap();
+        client_ws.send_binary(&data).unwrap();
+        let reply = client_ws.recv_binary().unwrap().unwrap();
+        let (reply_header, reply_payload) = read_ws_data_frame(&mut ws_transport, &reply).unwrap();
+        assert_eq!(reply_header.frame_type, FRAME_TYPE_DATA);
+        assert_eq!(reply_payload, b"wsok!");
+        drop(client_ws);
+        ws_target_thread.join().unwrap();
+        ws_proxy_thread.join().unwrap();
+    }
+
+    const API_STREAM_ID_TEST: u16 = 7;
 }

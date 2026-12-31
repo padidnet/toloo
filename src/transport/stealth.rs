@@ -295,6 +295,19 @@ impl RelayConfig {
         )
     }
 
+    /// Invite URI for the same key material when serving the proxy role.
+    pub fn proxy_invite_uri(&self, transport: UriTransport) -> String {
+        ProxyUri {
+            host: self.host.clone(),
+            port: self.port,
+            public_key: self.public_key,
+            ppsk: self.psk,
+            stealth: self.stealth.clone(),
+            transport,
+        }
+        .invite_uri()
+    }
+
     pub fn to_key_file(&self) -> String {
         format!(
             "version=1\nhost={}\nport={}\nprivate_key={}\npsk={}\n{}\n",
@@ -402,6 +415,136 @@ impl RelayUri {
             encode_b64url(&self.psk),
             self.stealth.uri_component()
         )
+    }
+}
+
+/// Transport scheme selected by a unified `toloo://` URI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UriTransport {
+    StealthUdp,
+    StealthTcp,
+    WebSocket,
+}
+
+impl UriTransport {
+    pub fn parse(value: &str) -> Result<Self, StealthError> {
+        match value.to_ascii_lowercase().as_str() {
+            "udp" | "stealth-udp" | "stealth_udp" => Ok(Self::StealthUdp),
+            "tcp" | "stealth" | "stealth-tcp" | "stealth_tcp" => Ok(Self::StealthTcp),
+            "ws" | "wss" | "websocket" => Ok(Self::WebSocket),
+            _ => Err(StealthError::InvalidUri("unknown transport scheme")),
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::StealthUdp => "udp",
+            Self::StealthTcp => "tcp",
+            Self::WebSocket => "ws",
+        }
+    }
+}
+
+/// Parsed client-side proxy invite URI (`toloo://proxy/...`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProxyUri {
+    pub host: String,
+    pub port: u16,
+    pub public_key: [u8; 32],
+    pub ppsk: [u8; 32],
+    pub stealth: StealthConfig,
+    pub transport: UriTransport,
+}
+
+impl ProxyUri {
+    pub fn parse(uri: &str) -> Result<Self, StealthError> {
+        let rest = uri
+            .strip_prefix("toloo://proxy/")
+            .ok_or(StealthError::InvalidUri(
+                "URI must start with toloo://proxy/",
+            ))?;
+        let (authority, query) = rest
+            .split_once('?')
+            .ok_or(StealthError::InvalidUri("missing URI query"))?;
+        let (host, port) = split_host_port(authority)?;
+        let mut public_key = None;
+        let mut ppsk = None;
+        let mut transport = UriTransport::StealthTcp;
+        let mut has_stealth = false;
+        let mut stealth_query = Vec::new();
+        for pair in query.split('&') {
+            let (key, value) = pair
+                .split_once('=')
+                .ok_or(StealthError::InvalidUri("malformed query parameter"))?;
+            match key {
+                "pk" => public_key = Some(decode_b64url_32(value)?),
+                "ppsk" | "psk" => ppsk = Some(decode_b64url_32(value)?),
+                "t" | "transport" | "proto" => transport = UriTransport::parse(value)?,
+                "h" | "s" | "j" | "i1" => {
+                    has_stealth = true;
+                    stealth_query.push(pair);
+                }
+                _ => {}
+            }
+        }
+        let public_key = public_key.ok_or(StealthError::InvalidUri("missing pk"))?;
+        let ppsk = ppsk.ok_or(StealthError::InvalidUri("missing ppsk"))?;
+        let stealth = if has_stealth {
+            let joined = stealth_query.join("&");
+            StealthConfig::parse_query(&joined)?.0
+        } else if transport == UriTransport::WebSocket {
+            StealthConfig::generate()?
+        } else {
+            return Err(StealthError::InvalidUri("missing stealth parameters"));
+        };
+        Ok(Self {
+            host,
+            port,
+            public_key,
+            ppsk,
+            stealth,
+            transport,
+        })
+    }
+
+    pub fn invite_uri(&self) -> String {
+        format!(
+            "toloo://proxy/{}:{}?pk={}&ppsk={}&t={}&{}",
+            format_host(&self.host),
+            self.port,
+            encode_b64url(&self.public_key),
+            encode_b64url(&self.ppsk),
+            self.transport.name(),
+            self.stealth.uri_component()
+        )
+    }
+}
+
+/// Unified `toloo://relay/...` and `toloo://proxy/...` URI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TolooUri {
+    Relay(RelayUri),
+    Proxy(ProxyUri),
+}
+
+impl TolooUri {
+    pub fn parse(uri: &str) -> Result<Self, StealthError> {
+        if uri.starts_with("toloo://relay/") {
+            Ok(Self::Relay(RelayUri::parse(uri)?))
+        } else if uri.starts_with("toloo://proxy/") {
+            Ok(Self::Proxy(ProxyUri::parse(uri)?))
+        } else {
+            Err(StealthError::InvalidUri(
+                "URI must start with toloo://relay/ or toloo://proxy/",
+            ))
+        }
+    }
+
+    pub fn invite_uri(&self) -> String {
+        match self {
+            Self::Relay(uri) => uri.invite_uri(),
+            Self::Proxy(uri) => uri.invite_uri(),
+        }
     }
 }
 

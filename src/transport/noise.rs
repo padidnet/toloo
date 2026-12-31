@@ -19,6 +19,7 @@ const HANDSHAKE_BUF_LEN: usize = 512;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TransportError {
     Noise(String),
+    Io(String),
     InvalidMagic,
     Truncated,
     InvalidHandshake(&'static str),
@@ -28,6 +29,7 @@ impl fmt::Display for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Noise(message) => write!(f, "Noise protocol error: {message}"),
+            Self::Io(message) => write!(f, "transport I/O error: {message}"),
             Self::InvalidMagic => f.write_str("packet magic header did not match relay config"),
             Self::Truncated => f.write_str("packet is shorter than its framed body"),
             Self::InvalidHandshake(message) => write!(f, "invalid handshake packet: {message}"),
@@ -36,6 +38,12 @@ impl fmt::Display for TransportError {
 }
 
 impl std::error::Error for TransportError {}
+
+impl From<std::io::Error> for TransportError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}
 
 impl From<snow::Error> for TransportError {
     fn from(error: snow::Error) -> Self {
@@ -218,6 +226,97 @@ pub fn read_data_packet(
     }
     let header = FrameHeader::decode_tcp_masked(&plain[..FRAME_HEADER_LEN])
         .map_err(|_| TransportError::Truncated)?;
+    let payload = plain[FRAME_HEADER_LEN..].to_vec();
+    if payload.len() != header.payload_len as usize {
+        return Err(TransportError::Truncated);
+    }
+    Ok((header, payload))
+}
+
+/// Write a Noise_IKpsk2 handshake Init message for WebSocket framing.
+///
+/// WebSocket transports ignore the native stealth H1/S1/H2/S2 magic and junk
+/// flags; both sides share the same sans-IO Noise core.
+pub fn write_ws_handshake_init(
+    handshake: &mut HandshakeState,
+    device_id: u64,
+) -> Result<Vec<u8>, TransportError> {
+    let mut noise = [0u8; HANDSHAKE_BUF_LEN];
+    let len = handshake.write_message(&device_id.to_le_bytes(), &mut noise)?;
+    Ok(noise[..len].to_vec())
+}
+
+/// Read a Noise_IKpsk2 handshake Init message carried in a WebSocket frame.
+pub fn read_ws_handshake_init(
+    handshake: &mut HandshakeState,
+    message: &[u8],
+) -> Result<u64, TransportError> {
+    let mut payload = [0u8; HANDSHAKE_BUF_LEN];
+    let len = handshake.read_message(message, &mut payload)?;
+    if len < 8 {
+        return Err(TransportError::InvalidHandshake("missing device_id"));
+    }
+    Ok(u64::from_le_bytes(payload[..8].try_into().unwrap()))
+}
+
+/// Write a Noise_IKpsk2 handshake Response message for WebSocket framing.
+pub fn write_ws_handshake_response(
+    handshake: &mut HandshakeState,
+    relay_timestamp: u64,
+) -> Result<Vec<u8>, TransportError> {
+    let mut noise = [0u8; HANDSHAKE_BUF_LEN];
+    let len = handshake.write_message(&relay_timestamp.to_le_bytes(), &mut noise)?;
+    Ok(noise[..len].to_vec())
+}
+
+/// Read a Noise_IKpsk2 handshake Response message from a WebSocket frame.
+pub fn read_ws_handshake_response(
+    handshake: &mut HandshakeState,
+    message: &[u8],
+) -> Result<u64, TransportError> {
+    let mut payload = [0u8; HANDSHAKE_BUF_LEN];
+    let len = handshake.read_message(message, &mut payload)?;
+    if len < 8 {
+        return Err(TransportError::InvalidHandshake("missing relay timestamp"));
+    }
+    Ok(u64::from_le_bytes(payload[..8].try_into().unwrap()))
+}
+
+/// Encrypt one multiplexed frame for a Noise_IKpsk2-over-WebSocket binary
+/// message (no H4 magic prefix; the WebSocket frame is the outer envelope).
+pub fn write_ws_data_frame(
+    transport: &mut TransportState,
+    header: &FrameHeader,
+    payload: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    if payload.len() > u16::MAX as usize {
+        return Err(TransportError::InvalidHandshake("frame payload too large"));
+    }
+    let mut plain = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+    plain.extend_from_slice(&header.encode());
+    plain.extend_from_slice(payload);
+    let mut ciphertext = vec![0u8; plain.len() + NOISE_TAG_LEN];
+    let len = transport.write_message(&plain, &mut ciphertext)?;
+    ciphertext.truncate(len);
+    Ok(ciphertext)
+}
+
+/// Decrypt one multiplexed frame from a Noise_IKpsk2-over-WebSocket message.
+pub fn read_ws_data_frame(
+    transport: &mut TransportState,
+    message: &[u8],
+) -> Result<(FrameHeader, Vec<u8>), TransportError> {
+    if message.len() < NOISE_TAG_LEN + FRAME_HEADER_LEN {
+        return Err(TransportError::Truncated);
+    }
+    let mut plain = vec![0u8; message.len()];
+    let len = transport.read_message(message, &mut plain)?;
+    plain.truncate(len);
+    if plain.len() < FRAME_HEADER_LEN {
+        return Err(TransportError::Truncated);
+    }
+    let header =
+        FrameHeader::decode(&plain[..FRAME_HEADER_LEN]).map_err(|_| TransportError::Truncated)?;
     let payload = plain[FRAME_HEADER_LEN..].to_vec();
     if payload.len() != header.payload_len as usize {
         return Err(TransportError::Truncated);

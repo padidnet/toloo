@@ -7,6 +7,7 @@
 pub mod asset;
 pub mod authority;
 pub mod budget;
+pub mod chunk;
 pub mod directory;
 pub mod envelope;
 pub mod identity;
@@ -28,6 +29,10 @@ pub use authority::{AuthorityError, AuthorityRole, AuthoritySet, TrustedKey};
 pub use budget::{
     BudgetStatus, ChatMode, DM_MAX_PLAINTEXT_BYTES, PUBLIC_MAX_PAYLOAD_BYTES,
     PUBLIC_MAX_PLAINTEXT_BYTES, measure_message_budget,
+};
+pub use chunk::{
+    AuthenticatedChunkDescriptor, CHUNK_DESCRIPTOR_VERSION, ChunkAuthError, ChunkDescriptor,
+    ChunkMerkleProof, MAX_CHUNK_MERKLE_PROOF, RoomChunkManifest, compute_manifest_root,
 };
 pub use directory::{DirectoryError, DirectoryListing, ListingKind, verify_directory_listing};
 pub use envelope::{

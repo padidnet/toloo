@@ -1803,3 +1803,196 @@ mod proxy_and_path_routing {
         assert_eq!(PathScoreTable::decode_snapshot(&bytes).unwrap(), snapshot);
     }
 }
+
+mod chunk_auth {
+    use ed25519_dalek::SigningKey;
+    use toloo::protocol::chunk::*;
+
+    fn descriptor(segment_id: u64, offset: u64, checksum: [u8; 32]) -> ChunkDescriptor {
+        ChunkDescriptor {
+            room_or_tag: [0x44; 32],
+            room_epoch: 21_000,
+            manifest_root: [0; 32],
+            segment_id,
+            bucket_day: 21_000,
+            stream_id: [0x44; 32],
+            min_timestamp_ms: 1_814_400_000_000,
+            max_timestamp_ms: 1_814_400_001_000,
+            chunk_offset: offset,
+            stored_len: 1024,
+            raw_len: 2048,
+            record_count: 4,
+            compressed: true,
+            stored_checksum: checksum,
+            merkle_root: [0x77; 32],
+        }
+    }
+
+    #[test]
+    fn manifest_signs_descriptors_and_rejects_substitution() {
+        let key = SigningKey::from_bytes(&[9u8; 32]);
+        let descs = vec![
+            descriptor(1, 4096, [0x11; 32]),
+            descriptor(1, 8192, [0x22; 32]),
+            descriptor(2, 4096, [0x33; 32]),
+        ];
+        let mut manifest = RoomChunkManifest::new([0x44; 32], 21_000, descs.clone()).unwrap();
+        manifest.sign(&key).unwrap();
+        manifest.verify(None).unwrap();
+        manifest
+            .verify(Some(key.verifying_key().to_bytes()))
+            .unwrap();
+        manifest.verify(Some([0x99; 32])).unwrap_err();
+
+        for index in 0..descs.len() {
+            let leaf = &manifest.descriptors[index];
+            let proof = manifest.proof(index).unwrap();
+            RoomChunkManifest::verify_proof(leaf, manifest.manifest_root, &proof).unwrap();
+            let auth = AuthenticatedChunkDescriptor::sign(leaf.clone(), &key).unwrap();
+            auth.verify(
+                Some(key.verifying_key().to_bytes()),
+                Some(manifest.manifest_root),
+            )
+            .unwrap();
+            let mut bad = auth.clone();
+            bad.descriptor.stored_checksum[0] ^= 1;
+            assert!(bad.verify(None, None).is_err());
+        }
+
+        let mut swapped = manifest.descriptors[0].clone();
+        swapped.stored_checksum = [0x99; 32];
+        manifest.verify_descriptor(&swapped, None).unwrap_err();
+        let auth =
+            AuthenticatedChunkDescriptor::sign(manifest.descriptors[0].clone(), &key).unwrap();
+        auth.verify(None, Some([0x55; 32])).unwrap_err();
+    }
+}
+
+mod websocket_and_proxy_dial {
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    use toloo::transport::proxy_dial::*;
+    use toloo::transport::stealth::{RelayConfig, UriTransport};
+    use toloo::transport::ws::{WebSocket, ws_accept_key};
+
+    #[test]
+    fn websocket_accept_key_matches_rfc6455_vector_and_binary_echo_works() {
+        assert_eq!(
+            ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut ws = WebSocket::accept(stream).unwrap();
+            let first = ws.recv_binary().unwrap().unwrap();
+            assert_eq!(first, b"hello websocket");
+            ws.send_binary(b"echo").unwrap();
+            let second = ws.recv_binary().unwrap().unwrap();
+            assert_eq!(second, b"fragmented");
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut ws = WebSocket::connect(stream, "localhost", "/").unwrap();
+        ws.send_binary(b"hello websocket").unwrap();
+        assert_eq!(ws.recv_binary().unwrap().unwrap(), b"echo");
+        ws.send_binary(b"fragmented").unwrap();
+        drop(ws);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn proxy_dial_npsk0_native_and_websocket_flights_roundtrip_with_ssrf_and_replay() {
+        let proxy = RelayConfig::generate("proxy.example", 9443).unwrap();
+        let timestamp = 1_800_000_000_000u64;
+        let header = ProxyDialHeader::new(
+            PROXY_TARGET_STEALTH_TCP,
+            [0x77; 32],
+            443,
+            "127.0.0.1",
+            timestamp,
+        );
+        let inner = b"inner noise ik flight one";
+        let message =
+            build_proxy_dial_message(&proxy.public_key, &proxy.psk, &header, inner).unwrap();
+        let (decoded, opened) =
+            open_proxy_dial_message(&proxy.private_key, &proxy.psk, &message).unwrap();
+        assert_eq!(opened, inner);
+        assert_eq!(decoded.target_addr, "127.0.0.1");
+        assert_eq!(decoded.target_port, 443);
+        assert_eq!(decoded.target_proto, PROXY_TARGET_STEALTH_TCP);
+
+        let native = build_native_first_flight(
+            &proxy.stealth,
+            &proxy.public_key,
+            &proxy.psk,
+            &header,
+            inner,
+        )
+        .unwrap();
+        let (_, opened_native) =
+            open_native_first_flight(&proxy.stealth, &proxy.private_key, &proxy.psk, &native)
+                .unwrap();
+        assert_eq!(opened_native, inner);
+
+        let ws_flight =
+            build_websocket_first_flight(&proxy.public_key, &proxy.psk, &header, inner).unwrap();
+        let (_, opened_ws) =
+            open_websocket_first_flight(&proxy.private_key, &proxy.psk, &ws_flight).unwrap();
+        assert_eq!(opened_ws, inner);
+
+        let mut replay = ProxyReplayGuard::new();
+        assert!(matches!(
+            validate_proxy_header(&header, timestamp, &mut replay, false),
+            Err(ProxyDialError::PrivateTarget)
+        ));
+        assert!(validate_proxy_header(&header, timestamp, &mut replay, true).is_ok());
+        assert!(matches!(
+            validate_proxy_header(&header, timestamp, &mut replay, true),
+            Err(ProxyDialError::Replay)
+        ));
+        let mut skewed = header.clone();
+        skewed.nonce[0] ^= 1;
+        assert!(matches!(
+            validate_proxy_header(
+                &skewed,
+                timestamp + PROXY_CLOCK_SKEW_MS + 1,
+                &mut replay,
+                true
+            ),
+            Err(ProxyDialError::TimestampSkew)
+        ));
+        assert!(is_global_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_global_ip("10.0.0.1".parse().unwrap()));
+        assert!(!is_global_ip("::1".parse().unwrap()));
+
+        // Wrong ppsk fails Noise_Npsk0 authentication.
+        let mut wrong = proxy.psk;
+        wrong[0] ^= 1;
+        assert!(open_proxy_dial_message(&proxy.private_key, &wrong, &message).is_err());
+
+        // Unified relay/proxy URI parsing and transport selection.
+        let relay = proxy.invite_uri();
+        assert!(toloo::transport::TolooUri::parse(&relay).is_ok());
+        let proxy_tcp = proxy.proxy_invite_uri(UriTransport::StealthTcp);
+        let parsed = toloo::transport::ProxyUri::parse(&proxy_tcp).unwrap();
+        assert_eq!(parsed.host, proxy.host);
+        assert_eq!(parsed.port, proxy.port);
+        assert_eq!(parsed.public_key, proxy.public_key);
+        assert_eq!(parsed.ppsk, proxy.psk);
+        assert_eq!(parsed.transport, UriTransport::StealthTcp);
+        assert_eq!(parsed.stealth, proxy.stealth);
+        let proxy_ws = proxy.proxy_invite_uri(UriTransport::WebSocket);
+        let parsed_ws = toloo::transport::ProxyUri::parse(&proxy_ws).unwrap();
+        assert_eq!(parsed_ws.transport, UriTransport::WebSocket);
+        assert_eq!(parsed_ws.public_key, proxy.public_key);
+        assert!(matches!(
+            toloo::transport::TolooUri::parse(&proxy_ws).unwrap(),
+            toloo::transport::TolooUri::Proxy(_)
+        ));
+        let mut output = Vec::new();
+        output.write_all(b"unused").unwrap();
+    }
+}

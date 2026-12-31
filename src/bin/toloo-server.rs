@@ -13,18 +13,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use snow::TransportState;
 use toloo::api::sync::{
     MAX_RAW_CHUNK_FRAGMENT_BYTES, RAW_CHUNK_FRAME_HEADER_BYTES, RawChunkFrameHeader, RawChunkPlan,
-    encode_raw_chunk_frame_into,
+    RawChunkRangePlan, encode_raw_chunk_frame_into,
 };
 use toloo::api::{API_STREAM_ID, ApiMessage, decode_message, encode_message};
 use toloo::server::{
-    CostTimer, DashboardStats, Metrics, PrivateRelayPolicy, Router, RouterProfile,
-    StorageBrokerHandle, Supervisor, TieredConfig, run_dashboard,
+    CostTimer, DashboardStats, Metrics, PrivateRelayPolicy, ProxyPolicy, ProxyUdpRouter,
+    RelayTomlConfig, Router, RouterProfile, ServerRole, StorageBrokerHandle, Supervisor,
+    TieredConfig, run_dashboard, serve_proxy_native_tcp_shared, serve_proxy_websocket_shared,
 };
 use toloo::transport::{
     DataPacketBuffer, FRAME_TYPE_ARCHIVE_CHUNK, FRAME_TYPE_DATA, FrameHeader, ProxyList,
-    RelayConfig, ResumeBody, build_responder, handshake_ephemeral_key, has_known_magic,
-    read_data_packet, read_init_packet, read_tcp_packet, tcp_length_mask,
-    write_data_packet_buffered, write_response_packet, write_tcp_packet,
+    ProxyReplayGuard, RelayConfig, ResumeBody, WebSocket, build_responder, handshake_ephemeral_key,
+    has_known_magic, read_data_packet, read_init_packet, read_tcp_packet, read_ws_data_frame,
+    read_ws_handshake_init, tcp_length_mask, write_data_packet_buffered, write_response_packet,
+    write_tcp_packet, write_ws_data_frame, write_ws_handshake_response,
 };
 
 const HELP: &str = "\
@@ -36,7 +38,9 @@ Usage:
   toloo-server uri [OPTIONS]
 
 Options:
-  --config <path>                    Relay key file (default: relay.key)
+  --config <path>                    Relay key file or multi-role TOML config (default: relay.key)
+  --key <path>                       Relay key file when --config is TOML (default: relay.key)
+  --role <role>                      node | edge | proxy | hybrid (default: from TOML or node)
   --pool <path>                      Flat storage pool path (default: pool.dat)
   --capacity <bytes>                 Pre-allocated pool size (default: 67108864)
   --bind <addr>                      Listen address (default: 0.0.0.0)
@@ -63,6 +67,8 @@ Options:
 
 struct Options {
     config: PathBuf,
+    key: Option<PathBuf>,
+    role: Option<String>,
     pool: PathBuf,
     capacity: u64,
     bind: String,
@@ -89,6 +95,8 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             config: PathBuf::from("relay.key"),
+            key: None,
+            role: None,
             pool: PathBuf::from("pool.dat"),
             capacity: 64 * 1024 * 1024,
             bind: "0.0.0.0".to_string(),
@@ -209,6 +217,12 @@ fn parse_command() -> Result<Command, String> {
             "--config" => {
                 options.config = PathBuf::from(next_value(&mut iter, "--config")?);
             }
+            "--key" => {
+                options.key = Some(PathBuf::from(next_value(&mut iter, "--key")?));
+            }
+            "--role" => {
+                options.role = Some(next_value(&mut iter, "--role")?);
+            }
             "--pool" => options.pool = PathBuf::from(next_value(&mut iter, "--pool")?),
             "--capacity" => {
                 options.capacity = next_value(&mut iter, "--capacity")?
@@ -276,17 +290,55 @@ fn next_value(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<Str
         .ok_or_else(|| format!("{flag} requires a value"))
 }
 
-fn load_config(options: &Options) -> Result<RelayConfig, String> {
-    let text = fs::read_to_string(&options.config)
-        .map_err(|error| format!("cannot read {}: {error}", options.config.display()))?;
-    let mut config = RelayConfig::from_key_file(&text).map_err(|error| error.to_string())?;
+struct LoadedConfig {
+    relay: RelayConfig,
+    toml: Option<RelayTomlConfig>,
+}
+
+fn load_config_bundle(options: &Options, generate_missing: bool) -> Result<LoadedConfig, String> {
+    let toml = match fs::read_to_string(&options.config) {
+        Ok(text) if RelayTomlConfig::looks_like_toml(&text) => {
+            Some(RelayTomlConfig::parse(&text).map_err(|error| error.to_string())?)
+        }
+        Ok(_) => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(format!("cannot read {}: {error}", options.config.display()));
+        }
+    };
+    let key_path = if toml.is_some() {
+        options
+            .key
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("relay.key"))
+    } else {
+        options.config.clone()
+    };
+    let mut relay = match fs::read_to_string(&key_path) {
+        Ok(text) => RelayConfig::from_key_file(&text).map_err(|error| error.to_string())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && generate_missing => {
+            let host = options.host.clone().unwrap_or_else(|| "127.0.0.1".into());
+            let port = options.port.unwrap_or(443);
+            let config = RelayConfig::generate(host, port).map_err(|error| error.to_string())?;
+            fs::write(&key_path, config.to_key_file())
+                .map_err(|error| format!("cannot write {}: {error}", key_path.display()))?;
+            config
+        }
+        Err(error) => {
+            return Err(format!("cannot read {}: {error}", key_path.display()));
+        }
+    };
     if let Some(host) = &options.host {
-        config.host = host.clone();
+        relay.host = host.clone();
     }
     if let Some(port) = options.port {
-        config.port = port;
+        relay.port = port;
     }
-    Ok(config)
+    Ok(LoadedConfig { relay, toml })
+}
+
+fn load_config(options: &Options) -> Result<RelayConfig, String> {
+    Ok(load_config_bundle(options, false)?.relay)
 }
 
 fn run_keygen(options: Options) -> Result<(), String> {
@@ -308,19 +360,66 @@ fn run_uri(options: Options) -> Result<(), String> {
 }
 
 fn run_daemon(options: Options) -> Result<(), String> {
-    let config = if options.config.exists() {
-        load_config(&options)?
-    } else {
-        let host = options.host.clone().unwrap_or_else(|| "127.0.0.1".into());
-        let port = options.port.unwrap_or(443);
-        let config = RelayConfig::generate(host, port).map_err(|error| error.to_string())?;
-        fs::write(&options.config, config.to_key_file())
-            .map_err(|error| format!("cannot write {}: {error}", options.config.display()))?;
-        config
+    let LoadedConfig { relay, toml } = load_config_bundle(&options, true)?;
+    let role = match &options.role {
+        Some(raw) => ServerRole::parse(raw)
+            .ok_or_else(|| format!("unknown --role `{raw}` (expected node|edge|proxy|hybrid)"))?,
+        None => toml
+            .as_ref()
+            .map(ServerRole::from_sections)
+            .unwrap_or(ServerRole::Node),
     };
+    let node_section = toml.as_ref().and_then(|config| config.node.clone());
+    let proxy_section = toml.as_ref().and_then(|config| config.proxy.clone());
+    let node_enabled = role.serves_node() && node_section.as_ref().is_none_or(|s| s.enabled);
+    let proxy_enabled = role.serves_proxy()
+        && match &proxy_section {
+            Some(section) => section.enabled,
+            None => true,
+        };
+    if !node_enabled && !proxy_enabled {
+        return Err("no enabled roles (check --role and [node]/[proxy] enabled)".to_owned());
+    }
 
-    let registry_dir = options.pool.with_extension("registry");
-    let quarantine_path = options.pool.with_extension("quarantine");
+    let mut node_tui = None;
+    if node_enabled {
+        let section = node_section.unwrap_or_default();
+        node_tui = spawn_node_daemon(relay.clone(), &options, &section)?;
+    }
+    if proxy_enabled {
+        let section = proxy_section.unwrap_or_else(|| {
+            let default_addr = format!("{}:{}", options.bind, relay.port);
+            toloo::server::ProxySection {
+                listen_udp: Some(default_addr.clone()),
+                listen_tcp: Some(default_addr),
+                ..toloo::server::ProxySection::default()
+            }
+        });
+        spawn_proxy_daemon(relay.clone(), &section)?;
+    }
+
+    if options.tui {
+        if let Some(tui_stats) = node_tui {
+            run_dashboard(tui_stats).map_err(|error| error.to_string())?;
+            return Ok(());
+        }
+    }
+    loop {
+        thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+fn spawn_node_daemon(
+    config: RelayConfig,
+    options: &Options,
+    section: &toloo::server::NodeSection,
+) -> Result<Option<Arc<RwLock<DashboardStats>>>, String> {
+    let pool_path = section
+        .pool_path
+        .clone()
+        .unwrap_or_else(|| options.pool.clone());
+    let registry_dir = pool_path.with_extension("registry");
+    let quarantine_path = pool_path.with_extension("quarantine");
     let mut tiered = TieredConfig::default();
     if let Some(dir) = &options.archive_dir {
         tiered.archive_dir = Some(dir.clone());
@@ -352,7 +451,7 @@ fn run_daemon(options: Options) -> Result<(), String> {
         None => None,
     };
     let broker = StorageBrokerHandle::open_with_config(
-        &options.pool,
+        &pool_path,
         options.capacity,
         &registry_dir,
         &quarantine_path,
@@ -401,10 +500,23 @@ fn run_daemon(options: Options) -> Result<(), String> {
         last_relay_timestamp: now_secs(),
     };
     let tui_stats = Arc::new(RwLock::new(stats));
-    let bind = format!("{}:{}", options.bind, config.port);
-    let udp = UdpSocket::bind(&bind).map_err(|error| format!("cannot bind UDP {bind}: {error}"))?;
-    let tcp =
-        TcpListener::bind(&bind).map_err(|error| format!("cannot bind TCP {bind}: {error}"))?;
+    let default_addr = format!("{}:{}", options.bind, config.port);
+    let explicit_listeners =
+        section.listen_udp.is_some() || section.listen_tcp.is_some() || section.listen_ws.is_some();
+    let udp_addr = if explicit_listeners {
+        section.listen_udp.clone()
+    } else {
+        Some(default_addr.clone())
+    };
+    let tcp_addr = if explicit_listeners {
+        section.listen_tcp.clone()
+    } else {
+        Some(default_addr.clone())
+    };
+    let ws_addr = section.listen_ws.clone();
+    if udp_addr.is_none() && tcp_addr.is_none() && ws_addr.is_none() {
+        return Err("node role has no listeners configured".to_owned());
+    }
     let tcp_mask = tcp_length_mask(&config.stealth);
     let policy = match &options.allowed_pks {
         Some(value) => {
@@ -431,11 +543,28 @@ fn run_daemon(options: Options) -> Result<(), String> {
             shared.proxy_list.len()
         );
     }
-
-    let udp_shared = shared.clone();
-    thread::spawn(move || run_udp_loop(udp_shared, udp));
-    let tcp_shared = shared.clone();
-    thread::spawn(move || run_tcp_loop(tcp_shared, tcp));
+    let workers = section.workers.clamp(1, 32);
+    if let Some(addr) = udp_addr {
+        let socket =
+            UdpSocket::bind(&addr).map_err(|error| format!("cannot bind UDP {addr}: {error}"))?;
+        let udp_shared = shared.clone();
+        thread::spawn(move || run_udp_loop(udp_shared, socket));
+        eprintln!("toloo-server node UDP listening on {addr}");
+    }
+    if let Some(addr) = tcp_addr {
+        let listener =
+            TcpListener::bind(&addr).map_err(|error| format!("cannot bind TCP {addr}: {error}"))?;
+        let tcp_shared = shared.clone();
+        thread::spawn(move || run_tcp_loop(tcp_shared, listener, workers));
+        eprintln!("toloo-server node TCP listening on {addr}");
+    }
+    if let Some(addr) = ws_addr {
+        let listener =
+            TcpListener::bind(&addr).map_err(|error| format!("cannot bind WS {addr}: {error}"))?;
+        let ws_shared = shared.clone();
+        thread::spawn(move || run_ws_loop(ws_shared, listener));
+        eprintln!("toloo-server node WebSocket listening on ws://{addr}");
+    }
     let maintenance_shared = shared.clone();
     let metric_interval = options.metrics_interval_secs.max(1);
     thread::spawn(move || {
@@ -463,8 +592,6 @@ fn run_daemon(options: Options) -> Result<(), String> {
             }
         }
     });
-
-    eprintln!("toloo-server listening on {bind} (UDP + TCP)");
     eprintln!("invite URI: {}", shared.config.invite_uri());
     eprintln!(
         "storage broker active; worker {} generation 1; drain timeout {}ms",
@@ -475,14 +602,61 @@ fn run_daemon(options: Options) -> Result<(), String> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .drain_timeout_ms()
     );
+    Ok(Some(tui_stats))
+}
 
-    if options.tui {
-        run_dashboard(tui_stats).map_err(|error| error.to_string())?;
-    } else {
-        loop {
-            thread::sleep(Duration::from_secs(3600));
-        }
+struct ProxyShared {
+    config: RelayConfig,
+    policy: ProxyPolicy,
+    replay: Arc<Mutex<ProxyReplayGuard>>,
+}
+
+fn spawn_proxy_daemon(
+    config: RelayConfig,
+    section: &toloo::server::ProxySection,
+) -> Result<(), String> {
+    if section.listen_udp.is_none() && section.listen_tcp.is_none() && section.listen_ws.is_none() {
+        return Err("proxy role has no listeners configured".to_owned());
     }
+    let shared = Arc::new(ProxyShared {
+        config: config.clone(),
+        policy: ProxyPolicy {
+            allow_private_targets: section.allow_private_targets,
+            max_rate_kbps: section.max_rate_kbps,
+            connect_timeout_ms: 5000,
+        },
+        replay: Arc::new(Mutex::new(ProxyReplayGuard::new())),
+    });
+    let workers = section.workers.clamp(1, 32);
+    if let Some(addr) = &section.listen_udp {
+        let socket = UdpSocket::bind(addr)
+            .map_err(|error| format!("cannot bind proxy UDP {addr}: {error}"))?;
+        let udp_shared = shared.clone();
+        thread::spawn(move || run_proxy_udp_loop(udp_shared, socket));
+        eprintln!("toloo-server proxy UDP listening on {addr}");
+    }
+    if let Some(addr) = &section.listen_tcp {
+        let listener = TcpListener::bind(addr)
+            .map_err(|error| format!("cannot bind proxy TCP {addr}: {error}"))?;
+        let tcp_shared = shared.clone();
+        thread::spawn(move || run_proxy_tcp_listener(tcp_shared, listener, workers, false));
+        eprintln!("toloo-server proxy TCP listening on {addr}");
+    }
+    if let Some(addr) = &section.listen_ws {
+        let listener = TcpListener::bind(addr)
+            .map_err(|error| format!("cannot bind proxy WS {addr}: {error}"))?;
+        let ws_shared = shared.clone();
+        thread::spawn(move || run_proxy_tcp_listener(ws_shared, listener, workers, true));
+        eprintln!("toloo-server proxy WebSocket listening on ws://{addr}");
+    }
+    eprintln!(
+        "proxy URI (ws): {}",
+        config.proxy_invite_uri(toloo::transport::UriTransport::WebSocket)
+    );
+    eprintln!(
+        "proxy URI (tcp): {}",
+        config.proxy_invite_uri(toloo::transport::UriTransport::StealthTcp)
+    );
     Ok(())
 }
 
@@ -543,6 +717,7 @@ fn publish_stats(shared: &Shared) {
 enum ApiOutput {
     Data(u8, Vec<u8>),
     RawChunk(RawChunkPlan),
+    RawChunkRange(RawChunkRangePlan),
 }
 
 fn record_network(shared: &Shared, rx_bytes: u64, tx_bytes: u64, frames: u64) {
@@ -564,6 +739,18 @@ fn handle_api_payload(shared: &Shared, payload: &[u8]) -> Vec<ApiOutput> {
                 out.push(ApiOutput::Data(FRAME_TYPE_DATA, encoded));
             }
             out.push(ApiOutput::RawChunk(plan));
+            return out;
+        }
+    }
+    if let ApiMessage::RawChunkRangeRequest { request } = &message {
+        if let Ok(Some(plan)) = shared.broker.prepare_raw_chunk_range(request.clone()) {
+            let mut out = Vec::new();
+            if let Ok(encoded) = encode_message(&ApiMessage::RawChunkRangeHeader {
+                header: plan.header.clone(),
+            }) {
+                out.push(ApiOutput::Data(FRAME_TYPE_DATA, encoded));
+            }
+            out.push(ApiOutput::RawChunkRange(plan));
             return out;
         }
     }
@@ -621,6 +808,59 @@ fn stream_raw_plan(shared: &Shared, plan: &RawChunkPlan, mut emit: impl FnMut(u8
         }
         emit(FRAME_TYPE_ARCHIVE_CHUNK, &frame_buf);
         offset += want as u32;
+    }
+}
+
+fn stream_raw_range_plan(
+    shared: &Shared,
+    plan: &RawChunkRangePlan,
+    mut emit: impl FnMut(u8, &[u8]),
+) {
+    let descriptor = &plan.header.descriptor.descriptor;
+    let Ok(mut file) = File::open(&plan.path) else {
+        return;
+    };
+    let start = descriptor
+        .chunk_offset
+        .saturating_add(plan.header.byte_offset as u64);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return;
+    }
+    let mut raw_buf = [0u8; MAX_RAW_CHUNK_FRAGMENT_BYTES];
+    let mut frame_buf =
+        Vec::with_capacity(RAW_CHUNK_FRAME_HEADER_BYTES + MAX_RAW_CHUNK_FRAGMENT_BYTES);
+    if let Some(metrics) = &shared.metrics {
+        metrics.add_alloc(frame_buf.capacity() as u64);
+    }
+    let fragment_limit = plan
+        .header
+        .max_fragment_len
+        .min(MAX_RAW_CHUNK_FRAGMENT_BYTES as u32) as usize;
+    let mut offset = plan.header.byte_offset;
+    while offset < descriptor.stored_len {
+        let want = (descriptor.stored_len - offset).min(fragment_limit as u32) as usize;
+        if file.read_exact(&mut raw_buf[..want]).is_err() {
+            break;
+        }
+        let header = RawChunkFrameHeader {
+            request_id: plan.header.request_id,
+            segment_id: descriptor.segment_id,
+            chunk_offset: descriptor.chunk_offset,
+            total_len: descriptor.stored_len,
+            fragment_offset: offset,
+            fragment_len: want as u32,
+            compressed: descriptor.compressed,
+            stored_checksum: descriptor.stored_checksum,
+        };
+        if encode_raw_chunk_frame_into(&header, &raw_buf[..want], &mut frame_buf).is_err() {
+            break;
+        }
+        if let Some(metrics) = &shared.metrics {
+            metrics.add_disk_read(want as u64);
+            metrics.add_syscalls(2);
+        }
+        emit(FRAME_TYPE_ARCHIVE_CHUNK, &frame_buf);
+        offset = offset.saturating_add(want as u32);
     }
 }
 
@@ -787,6 +1027,11 @@ fn run_udp_loop(shared: Arc<Shared>, socket: UdpSocket) {
                             });
                             timer.finish(false);
                         }
+                        ApiOutput::RawChunkRange(_) => {
+                            // Bulk resumable ranges require reliable ordered
+                            // delivery; use TCP/WebSocket (or a future UDP
+                            // bitmap/ack layer) instead of silently dropping.
+                        }
                     }
                 }
             } else if shared.policy.admits(&payload) {
@@ -801,11 +1046,8 @@ fn run_udp_loop(shared: Arc<Shared>, socket: UdpSocket) {
     }
 }
 
-fn run_tcp_loop(shared: Arc<Shared>, listener: TcpListener) {
-    let workers = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(4)
-        .clamp(2, 8);
+fn run_tcp_loop(shared: Arc<Shared>, listener: TcpListener, workers: usize) {
+    let workers = workers.clamp(1, 32);
     let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(256);
     let rx = Arc::new(Mutex::new(rx));
     for index in 0..workers {
@@ -894,6 +1136,20 @@ fn handle_tcp_connection(shared: Arc<Shared>, mut stream: TcpStream) {
                             ApiOutput::RawChunk(plan) => {
                                 let timer = CostTimer::start(shared.metrics.as_ref());
                                 stream_raw_plan(&shared, &plan, |frame_type, bytes| {
+                                    let _ = send_tcp_frame(
+                                        &shared,
+                                        &mut stream,
+                                        &mut active.transport,
+                                        &mut active.packet_buf,
+                                        frame_type,
+                                        bytes,
+                                    );
+                                });
+                                timer.finish(false);
+                            }
+                            ApiOutput::RawChunkRange(plan) => {
+                                let timer = CostTimer::start(shared.metrics.as_ref());
+                                stream_raw_range_plan(&shared, &plan, |frame_type, bytes| {
                                     let _ = send_tcp_frame(
                                         &shared,
                                         &mut stream,
@@ -1005,4 +1261,263 @@ fn increment_dropped(shared: &Shared) {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     stats.dropped_scanners += 1;
+}
+
+fn send_ws_frame(
+    shared: &Shared,
+    ws: &mut WebSocket,
+    transport: &mut TransportState,
+    frame_type: u8,
+    payload: &[u8],
+) -> bool {
+    if payload.len() > u16::MAX as usize {
+        return false;
+    }
+    let frame = FrameHeader {
+        frame_type,
+        stream_id: API_STREAM_ID,
+        payload_len: payload.len() as u16,
+        flags: 0,
+        reserved: 0,
+    };
+    match write_ws_data_frame(transport, &frame, payload) {
+        Ok(message) if ws.send_binary(&message).is_ok() => {
+            record_network(shared, 0, message.len() as u64, 1);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn run_ws_loop(shared: Arc<Shared>, listener: TcpListener) {
+    for stream in listener.incoming().flatten() {
+        let shared = shared.clone();
+        let _ = thread::Builder::new()
+            .name("toloo-ws-conn".to_owned())
+            .stack_size(256 * 1024)
+            .spawn(move || handle_ws_connection(shared, stream));
+    }
+}
+
+fn handle_ws_connection(shared: Arc<Shared>, stream: TcpStream) {
+    let mut ws = match WebSocket::accept(stream) {
+        Ok(ws) => ws,
+        Err(_) => {
+            increment_dropped(&shared);
+            return;
+        }
+    };
+    let first = match ws.recv_binary() {
+        Ok(Some(message)) => message,
+        _ => {
+            increment_dropped(&shared);
+            return;
+        }
+    };
+    let Some(ephemeral) = first
+        .get(..32)
+        .and_then(|slice| <[u8; 32]>::try_from(slice).ok())
+    else {
+        increment_dropped(&shared);
+        return;
+    };
+    {
+        let mut router = shared
+            .router
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !router.accept_ephemeral_key(&ephemeral, now_secs()) {
+            increment_dropped(&shared);
+            return;
+        }
+    }
+    let mut handshake = match build_responder(&shared.config.private_key, &shared.config.psk) {
+        Ok(handshake) => handshake,
+        Err(_) => {
+            increment_dropped(&shared);
+            return;
+        }
+    };
+    let device_id = match read_ws_handshake_init(&mut handshake, &first) {
+        Ok(device_id) => device_id,
+        Err(_) => {
+            increment_dropped(&shared);
+            return;
+        }
+    };
+    let sender_pk: [u8; 32] = match handshake
+        .get_remote_static()
+        .and_then(|bytes| bytes.try_into().ok())
+    {
+        Some(bytes) => bytes,
+        None => {
+            increment_dropped(&shared);
+            return;
+        }
+    };
+    let response = match write_ws_handshake_response(&mut handshake, now_secs()) {
+        Ok(response) => response,
+        Err(_) => {
+            increment_dropped(&shared);
+            return;
+        }
+    };
+    if ws.send_binary(&response).is_err() {
+        increment_dropped(&shared);
+        return;
+    }
+    let mut transport = match handshake.into_transport_mode() {
+        Ok(transport) => transport,
+        Err(_) => {
+            increment_dropped(&shared);
+            return;
+        }
+    };
+    let session_id = next_session_id(&shared);
+    let worker_id = {
+        let mut supervisor = shared
+            .supervisor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match supervisor.assign_session(now_ms()) {
+            Ok(assignment) => assignment.worker_id,
+            Err(_) => return,
+        }
+    };
+    {
+        let mut router = shared
+            .router
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        router.register_device(sender_pk, device_id, session_id, None, now_ms());
+    }
+    publish_stats(&shared);
+    loop {
+        let message = match ws.recv_binary() {
+            Ok(Some(message)) => message,
+            _ => break,
+        };
+        record_network(&shared, message.len() as u64, 0, 1);
+        let (header, payload) = match read_ws_data_frame(&mut transport, &message) {
+            Ok(frame) => frame,
+            Err(_) => continue,
+        };
+        if header.frame_type != FRAME_TYPE_DATA {
+            continue;
+        }
+        if header.stream_id == API_STREAM_ID {
+            let responses = handle_api_payload(&shared, &payload);
+            for output in responses {
+                match output {
+                    ApiOutput::Data(frame_type, response) => {
+                        let _ =
+                            send_ws_frame(&shared, &mut ws, &mut transport, frame_type, &response);
+                    }
+                    ApiOutput::RawChunk(plan) => {
+                        let timer = CostTimer::start(shared.metrics.as_ref());
+                        stream_raw_plan(&shared, &plan, |frame_type, bytes| {
+                            let _ =
+                                send_ws_frame(&shared, &mut ws, &mut transport, frame_type, bytes);
+                        });
+                        timer.finish(false);
+                    }
+                    ApiOutput::RawChunkRange(plan) => {
+                        let timer = CostTimer::start(shared.metrics.as_ref());
+                        stream_raw_range_plan(&shared, &plan, |frame_type, bytes| {
+                            let _ =
+                                send_ws_frame(&shared, &mut ws, &mut transport, frame_type, bytes);
+                        });
+                        timer.finish(false);
+                    }
+                }
+            }
+        } else if shared.policy.admits(&payload) {
+            let _ = shared.broker.accept_batch(vec![payload], now_ms());
+            publish_stats(&shared);
+        } else {
+            increment_dropped(&shared);
+        }
+    }
+    {
+        let mut router = shared
+            .router
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        router.remove_device(&sender_pk, device_id);
+    }
+    release_worker(&shared, worker_id);
+    publish_stats(&shared);
+}
+
+fn run_proxy_tcp_listener(
+    shared: Arc<ProxyShared>,
+    listener: TcpListener,
+    workers: usize,
+    websocket: bool,
+) {
+    let workers = workers.clamp(1, 32);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(256);
+    let rx = Arc::new(Mutex::new(rx));
+    for index in 0..workers {
+        let shared = shared.clone();
+        let rx = rx.clone();
+        let _ = thread::Builder::new()
+            .name(format!("toloo-proxy-{index}"))
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                loop {
+                    let stream = {
+                        let receiver = rx.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        receiver.recv()
+                    };
+                    match stream {
+                        Ok(stream) => {
+                            let _ = if websocket {
+                                serve_proxy_websocket_shared(
+                                    stream,
+                                    &shared.config,
+                                    &shared.policy,
+                                    &shared.replay,
+                                )
+                            } else {
+                                serve_proxy_native_tcp_shared(
+                                    stream,
+                                    &shared.config,
+                                    &shared.policy,
+                                    &shared.replay,
+                                )
+                            };
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+    }
+    for stream in listener.incoming().flatten() {
+        if tx.send(stream).is_err() {
+            break;
+        }
+    }
+}
+
+fn run_proxy_udp_loop(shared: Arc<ProxyShared>, socket: UdpSocket) {
+    let mut router = ProxyUdpRouter::new();
+    let mut buffer = vec![0u8; 65535];
+    loop {
+        let Ok((len, addr)) = socket.recv_from(&mut buffer) else {
+            continue;
+        };
+        let mut replay = shared
+            .replay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = router.handle_packet(
+            &socket,
+            addr,
+            buffer[..len].to_vec(),
+            &shared.config,
+            &shared.policy,
+            &mut replay,
+        );
+    }
 }

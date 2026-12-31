@@ -13,6 +13,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use ed25519_dalek::SigningKey;
+
+use crate::protocol::chunk::{AuthenticatedChunkDescriptor, ChunkDescriptor, RoomChunkManifest};
 use crate::protocol::envelope::MAX_REPORT_ENVELOPE_BYTES;
 use crate::protocol::{compress_with_dictionary, decompress_with_dictionary};
 use crate::server::metrics::Metrics;
@@ -573,6 +576,7 @@ pub struct ArchiveStore {
     next_segment_id: u64,
     cache: Mutex<ArchiveCache>,
     footer_cache: Mutex<FooterCache>,
+    signing_key: SigningKey,
     metrics: Option<Arc<Metrics>>,
 }
 
@@ -592,6 +596,11 @@ impl ArchiveStore {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
+        let signing_key = if config.enabled {
+            load_or_create_signing_key(&archive_dir)?
+        } else {
+            SigningKey::from_bytes(&[0u8; 32])
+        };
         Ok(Self {
             config: config.clone(),
             archive_dir,
@@ -599,6 +608,7 @@ impl ArchiveStore {
             next_segment_id,
             cache: Mutex::new(ArchiveCache::new(config.cache_bytes)),
             footer_cache: Mutex::new(FooterCache::new(64)),
+            signing_key,
             metrics,
         })
     }
@@ -636,6 +646,118 @@ impl ArchiveStore {
 
     pub fn chunk_file_path(&self, chunk: &ArchiveRawChunk) -> PathBuf {
         self.archive_dir.join(&chunk.file_name)
+    }
+
+    pub fn chunk_signer_public(&self) -> [u8; 32] {
+        self.signing_key.verifying_key().to_bytes()
+    }
+
+    /// Find the exact immutable chunk addressed by a resume range request.
+    pub fn find_raw_chunk_by_range(
+        &self,
+        segment_id: u64,
+        chunk_offset: u64,
+        stored_len: u32,
+        expected_checksum: [u8; 32],
+    ) -> Result<Option<ArchiveRawChunk>, ArchiveError> {
+        let Some(entry) = self
+            .manifest
+            .entries
+            .iter()
+            .find(|entry| entry.segment_id == segment_id)
+        else {
+            return Ok(None);
+        };
+        let segment = self.load_segment(entry)?;
+        let Some(footer) = segment.footer.iter().find(|footer| {
+            footer.chunk_offset == chunk_offset
+                && footer.stored_len == stored_len
+                && footer.stored_checksum == expected_checksum
+        }) else {
+            return Ok(None);
+        };
+        Ok(Some(ArchiveRawChunk {
+            file_name: entry.file_name.clone(),
+            bucket_day: entry.bucket_day,
+            segment_id: entry.segment_id,
+            compressed: segment.flags & FLAG_COMPRESSED != 0,
+            footer: footer.clone(),
+        }))
+    }
+
+    /// Build and sign the room/epoch manifest containing every archive chunk
+    /// for `stream_id` on `bucket_day`.
+    pub fn room_chunk_manifest(
+        &self,
+        stream_id: &[u8; 32],
+        bucket_day: i64,
+    ) -> Result<RoomChunkManifest, ArchiveError> {
+        let room_epoch = u64::try_from(bucket_day)
+            .ok()
+            .filter(|epoch| *epoch != 0)
+            .ok_or(ArchiveError::Corrupt("archive bucket epoch"))?;
+        let mut descriptors = Vec::new();
+        for entry in self
+            .manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.bucket_day == bucket_day)
+        {
+            let segment = self.load_segment(entry)?;
+            let compressed = segment.flags & FLAG_COMPRESSED != 0;
+            for footer in &segment.footer {
+                if footer.stream_id != *stream_id {
+                    continue;
+                }
+                descriptors.push(ChunkDescriptor {
+                    room_or_tag: *stream_id,
+                    room_epoch,
+                    manifest_root: [0u8; 32],
+                    segment_id: entry.segment_id,
+                    bucket_day,
+                    stream_id: *stream_id,
+                    min_timestamp_ms: footer.min_timestamp_ms,
+                    max_timestamp_ms: footer.max_timestamp_ms,
+                    chunk_offset: footer.chunk_offset,
+                    stored_len: footer.stored_len,
+                    raw_len: footer.raw_len,
+                    record_count: footer.record_count,
+                    compressed,
+                    stored_checksum: footer.stored_checksum,
+                    merkle_root: footer.merkle_root,
+                });
+            }
+        }
+        if descriptors.is_empty() {
+            return Err(ArchiveError::Corrupt("missing chunk manifest"));
+        }
+        let mut manifest = RoomChunkManifest::new(*stream_id, room_epoch, descriptors)
+            .map_err(|_| ArchiveError::Corrupt("chunk manifest"))?;
+        manifest
+            .sign(&self.signing_key)
+            .map_err(|_| ArchiveError::Corrupt("chunk manifest signature"))?;
+        Ok(manifest)
+    }
+
+    /// Return an authenticated descriptor for one stored chunk.
+    pub fn authenticate_chunk(
+        &self,
+        chunk: &ArchiveRawChunk,
+    ) -> Result<AuthenticatedChunkDescriptor, ArchiveError> {
+        let manifest = self.room_chunk_manifest(&chunk.footer.stream_id, chunk.bucket_day)?;
+        let descriptor = manifest
+            .descriptors
+            .iter()
+            .find(|descriptor| {
+                descriptor.segment_id == chunk.segment_id
+                    && descriptor.chunk_offset == chunk.footer.chunk_offset
+                    && descriptor.stored_len == chunk.footer.stored_len
+                    && descriptor.stored_checksum == chunk.footer.stored_checksum
+            })
+            .cloned()
+            .ok_or(ArchiveError::Corrupt("chunk descriptor lookup"))?;
+        AuthenticatedChunkDescriptor::sign(descriptor, &self.signing_key)
+            .map_err(|_| ArchiveError::Corrupt("chunk descriptor signature"))
     }
 
     pub fn set_manifest(&mut self, manifest: ArchiveManifest) {
@@ -1235,6 +1357,37 @@ fn compact_pool_path(pool_path: &Path) -> PathBuf {
 
 fn old_pool_path(pool_path: &Path) -> PathBuf {
     pool_path.with_extension("old")
+}
+
+fn load_or_create_signing_key(archive_dir: &Path) -> Result<SigningKey, ArchiveError> {
+    std::fs::create_dir_all(archive_dir)?;
+    let path = archive_dir.join("chunk-signer.key");
+    if let Ok(bytes) = std::fs::read(&path)
+        && bytes.len() == 32
+    {
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&bytes);
+        return Ok(SigningKey::from_bytes(&seed));
+    }
+    let mut seed = [0u8; 32];
+    getrandom::getrandom(&mut seed).map_err(|_| ArchiveError::Corrupt("signing key random"))?;
+    match OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(mut file) => {
+            file.write_all(&seed)?;
+            file.sync_all()?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing = std::fs::read(&path)?;
+            if existing.len() != 32 {
+                return Err(ArchiveError::Corrupt("chunk signer key length"));
+            }
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&existing);
+            return Ok(SigningKey::from_bytes(&seed));
+        }
+        Err(error) => return Err(ArchiveError::Io(error)),
+    }
+    Ok(SigningKey::from_bytes(&seed))
 }
 
 fn write_tx_file(path: &Path, segment_ids: &[u64]) -> Result<(), ArchiveError> {

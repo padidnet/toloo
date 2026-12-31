@@ -918,3 +918,60 @@ fn sync_refill_merge_and_push_api_messages_roundtrip_and_validate() {
     assert_eq!(toloo::api::MAX_UNACKED_PUSHES, 3);
     assert_eq!(toloo::api::PUSH_LEASE_MS, 7 * 24 * 60 * 60 * 1000);
 }
+
+#[test]
+fn raw_chunk_range_request_and_header_validate_canonically() {
+    use toloo::protocol::chunk::{AuthenticatedChunkDescriptor, ChunkDescriptor};
+
+    let request = toloo::api::sync::RawChunkRangeRequest {
+        request_id: 7,
+        segment_id: 1,
+        chunk_offset: 4096,
+        stored_len: 2048,
+        expected_checksum: [9; 32],
+        byte_offset: 1024,
+        max_fragment_len: 512,
+    };
+    let message = ApiMessage::RawChunkRangeRequest {
+        request: request.clone(),
+    };
+    let encoded = encode_message(&message).unwrap();
+    assert_eq!(decode_message(&encoded).unwrap(), message);
+
+    let mut invalid = request.clone();
+    invalid.byte_offset = 2049;
+    assert!(invalid.validate().is_err());
+    let mut invalid_len = request;
+    invalid_len.max_fragment_len = 0;
+    assert!(invalid_len.validate().is_err());
+
+    let descriptor = ChunkDescriptor {
+        room_or_tag: [0x42; 32],
+        room_epoch: 21_000,
+        manifest_root: [0x33; 32],
+        segment_id: 1,
+        bucket_day: 21_000,
+        stream_id: [0x42; 32],
+        min_timestamp_ms: 1_814_400_000_000,
+        max_timestamp_ms: 1_814_400_001_000,
+        chunk_offset: 4096,
+        stored_len: 2048,
+        raw_len: 4096,
+        record_count: 2,
+        compressed: true,
+        stored_checksum: [9; 32],
+        merkle_root: [8; 32],
+    };
+    let key = SigningKey::from_bytes(&[5; 32]);
+    let authenticated = AuthenticatedChunkDescriptor::sign(descriptor, &key).unwrap();
+    authenticated.verify(None, None).unwrap();
+    let header = toloo::api::sync::RawChunkRangeHeader {
+        request_id: 7,
+        byte_offset: 1024,
+        max_fragment_len: 512,
+        descriptor: authenticated,
+    };
+    let message = ApiMessage::RawChunkRangeHeader { header };
+    let encoded = encode_message(&message).unwrap();
+    assert_eq!(decode_message(&encoded).unwrap(), message);
+}

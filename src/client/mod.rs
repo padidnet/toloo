@@ -7,6 +7,7 @@
 pub mod badges;
 pub mod bidi;
 pub mod bridge;
+pub mod chunk;
 pub mod cli;
 pub mod data;
 pub mod identity;

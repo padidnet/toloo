@@ -7,9 +7,9 @@ use crate::api::ApiError;
 use crate::api::hello::Hello;
 use crate::api::push::{PushAckCursor, PushDeviceRegistration};
 use crate::api::sync::{
-    FetchByEidRequest, FetchSeqRangeRequest, GapReset, RefillBatch, RefillBatchAck,
-    RoomChunkHeader, RoomChunkRequest, RoomHistoryRecord, RoomHistoryRequest, RoomHistoryStatus,
-    SyncSliceRecord, SyncSliceRequest, SyncSliceStatus,
+    FetchByEidRequest, FetchSeqRangeRequest, GapReset, RawChunkRangeHeader, RawChunkRangeRequest,
+    RefillBatch, RefillBatchAck, RoomChunkHeader, RoomChunkRequest, RoomHistoryRecord,
+    RoomHistoryRequest, RoomHistoryStatus, SyncSliceRecord, SyncSliceRequest, SyncSliceStatus,
 };
 use crate::api::transfer::{MAX_API_CHUNK_BYTES, decode_hex, validate_hash32};
 
@@ -415,6 +415,12 @@ pub enum ApiMessage {
     RoomChunkHeader {
         header: RoomChunkHeader,
     },
+    RawChunkRangeRequest {
+        request: RawChunkRangeRequest,
+    },
+    RawChunkRangeHeader {
+        header: RawChunkRangeHeader,
+    },
 }
 
 impl ApiMessage {
@@ -454,6 +460,8 @@ impl ApiMessage {
             Self::RoomHistoryStatus { status } => status.validate(),
             Self::RoomChunkRequest { request } => request.validate(),
             Self::RoomChunkHeader { header } => header.validate(),
+            Self::RawChunkRangeRequest { request } => request.validate(),
+            Self::RawChunkRangeHeader { header } => header.validate(),
         }
     }
 }

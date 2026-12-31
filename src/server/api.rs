@@ -7,9 +7,10 @@ use std::path::Path;
 
 use crate::api::sync::{
     FetchByEidRequest, FetchSeqRangeRequest, MAX_RAW_CHUNK_FRAGMENT_BYTES, RawChunkFrameHeader,
-    RawChunkPlan, RawChunkStream, RefillBatch, RefillBatchAck, RoomChunkHeader, RoomChunkRequest,
-    RoomHistoryRecord, RoomHistoryRequest, RoomHistoryStatus, SyncSliceRequest, SyncSliceStatus,
-    encode_raw_chunk_frame,
+    RawChunkPlan, RawChunkRangeHeader, RawChunkRangePlan, RawChunkRangeRequest,
+    RawChunkRangeStream, RawChunkStream, RefillBatch, RefillBatchAck, RoomChunkHeader,
+    RoomChunkRequest, RoomHistoryRecord, RoomHistoryRequest, RoomHistoryStatus, SyncSliceRequest,
+    SyncSliceStatus, encode_raw_chunk_frame,
 };
 use crate::api::{
     ApiError, ApiMessage, ArtifactChunk, ArtifactOffer, ArtifactRequest, ChunkAssembly, HeadOffer,
@@ -547,6 +548,116 @@ impl RelayEngine {
         }))
     }
 
+    /// Library helper: build the authenticated range header and frames for a
+    /// resume request starting at `byte_offset` (stateless range streaming).
+    pub fn raw_chunk_range_frames(
+        &mut self,
+        request: &RawChunkRangeRequest,
+    ) -> Result<Option<RawChunkRangeStream>, RelayEngineError> {
+        let timer = crate::server::metrics::CostTimer::start(self.pool.metrics());
+        let result = self.raw_chunk_range_frames_inner(request);
+        timer.finish(result.is_err());
+        result
+    }
+
+    fn raw_chunk_range_frames_inner(
+        &mut self,
+        request: &RawChunkRangeRequest,
+    ) -> Result<Option<RawChunkRangeStream>, RelayEngineError> {
+        request.validate()?;
+        let Some(chunk) = self.pool.raw_chunk_range(
+            request.segment_id,
+            request.chunk_offset,
+            request.stored_len,
+            request.expected_checksum,
+        )?
+        else {
+            return Ok(None);
+        };
+        let descriptor = self.pool.authenticate_raw_chunk(&chunk)?;
+        if descriptor.descriptor.stored_len != request.stored_len
+            || descriptor.descriptor.stored_checksum != request.expected_checksum
+            || descriptor.descriptor.segment_id != request.segment_id
+            || descriptor.descriptor.chunk_offset != request.chunk_offset
+        {
+            return Ok(None);
+        }
+        let header = RawChunkRangeHeader {
+            request_id: request.request_id,
+            byte_offset: request.byte_offset,
+            max_fragment_len: request.max_fragment_len,
+            descriptor,
+        };
+        header.validate()?;
+        let mut buffer = [0u8; MAX_RAW_CHUNK_FRAGMENT_BYTES];
+        let mut frames = Vec::new();
+        let mut offset = request.byte_offset;
+        let fragment_limit = request
+            .max_fragment_len
+            .min(MAX_RAW_CHUNK_FRAGMENT_BYTES as u32) as usize;
+        while offset < request.stored_len {
+            let want = (request.stored_len - offset).min(fragment_limit as u32) as usize;
+            let read = self
+                .pool
+                .read_raw_chunk_into(&chunk, offset as u64, &mut buffer[..want])?;
+            if read == 0 {
+                break;
+            }
+            let frame_header = RawChunkFrameHeader {
+                request_id: request.request_id,
+                segment_id: request.segment_id,
+                chunk_offset: request.chunk_offset,
+                total_len: request.stored_len,
+                fragment_offset: offset,
+                fragment_len: read as u32,
+                compressed: descriptor.descriptor.compressed,
+                stored_checksum: request.expected_checksum,
+            };
+            let frame = encode_raw_chunk_frame(&frame_header, &buffer[..read])?;
+            if let Some(metrics) = self.pool.metrics() {
+                metrics.add_network(0, frame.len() as u64, 1);
+                metrics.add_alloc(frame.len() as u64);
+            }
+            frames.push(frame);
+            offset = offset.saturating_add(read as u32);
+        }
+        Ok(Some((header, frames)))
+    }
+
+    /// Worker-side range plan: authenticate descriptor, validate exact chunk,
+    /// and hand back immutable archive path + seek offset.
+    pub fn prepare_raw_chunk_range(
+        &self,
+        request: &RawChunkRangeRequest,
+    ) -> Result<Option<RawChunkRangePlan>, RelayEngineError> {
+        request.validate()?;
+        let Some(chunk) = self.pool.raw_chunk_range(
+            request.segment_id,
+            request.chunk_offset,
+            request.stored_len,
+            request.expected_checksum,
+        )?
+        else {
+            return Ok(None);
+        };
+        let descriptor = self.pool.authenticate_raw_chunk(&chunk)?;
+        let header = RawChunkRangeHeader {
+            request_id: request.request_id,
+            byte_offset: request.byte_offset,
+            max_fragment_len: request.max_fragment_len,
+            descriptor,
+        };
+        header.validate()?;
+        Ok(Some(RawChunkRangePlan {
+            header,
+            path: self
+                .pool
+                .raw_chunk_file_path(&chunk)
+                .to_string_lossy()
+                .into_owned(),
+        }))
+    }
+
     /// Cost-accounting snapshot when metrics are enabled.
     pub fn metrics_snapshot(&self) -> Option<CostCounter> {
         self.pool.metrics_snapshot()
@@ -855,9 +966,10 @@ impl RelayEngine {
             ApiMessage::RoomHistoryRecord { .. } | ApiMessage::RoomHistoryStatus { .. } => {
                 Ok(Vec::new())
             }
-            ApiMessage::RoomChunkRequest { .. } | ApiMessage::RoomChunkHeader { .. } => {
-                Ok(Vec::new())
-            }
+            ApiMessage::RoomChunkRequest { .. }
+            | ApiMessage::RoomChunkHeader { .. }
+            | ApiMessage::RawChunkRangeRequest { .. }
+            | ApiMessage::RawChunkRangeHeader { .. } => Ok(Vec::new()),
         }
     }
 

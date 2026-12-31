@@ -1686,3 +1686,197 @@ fn proxy_list_cli_flag_parses_and_validates_values() {
     assert!(toloo::client::cli::ClientCli::parse(["--proxy-list".to_owned()]).is_err());
     assert!(toloo::client::cli::ClientCli::parse(["--proxy-list=".to_owned()]).is_err());
 }
+
+mod chunk_resume {
+    use toloo::api::sync::{RawChunkFrameHeader, decode_raw_chunk_frame, encode_raw_chunk_frame};
+    use toloo::client::chunk::{ChunkPartWriter, ChunkResumeError, decode_verified_chunk};
+    use toloo::client::store::LocalStore;
+    use toloo::protocol::chunk::{ChunkAuthError, ChunkDescriptor};
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "toloo-chunk-resume-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn descriptor(bytes: &[u8], segment_id: u64) -> ChunkDescriptor {
+        ChunkDescriptor {
+            room_or_tag: [0x44; 32],
+            room_epoch: 21_000,
+            manifest_root: [0x66; 32],
+            segment_id,
+            bucket_day: 21_000,
+            stream_id: [0x44; 32],
+            min_timestamp_ms: 1_814_400_000_000,
+            max_timestamp_ms: 1_814_400_001_000,
+            chunk_offset: 4096,
+            stored_len: bytes.len() as u32,
+            raw_len: bytes.len() as u32,
+            record_count: 1,
+            compressed: false,
+            stored_checksum: *blake3::hash(bytes).as_bytes(),
+            merkle_root: [0x55; 32],
+        }
+    }
+
+    fn frames_for(descriptor: &ChunkDescriptor, bytes: &[u8], fragment_len: usize) -> Vec<Vec<u8>> {
+        bytes
+            .chunks(fragment_len)
+            .enumerate()
+            .map(|(index, chunk)| {
+                let offset = index * fragment_len;
+                encode_raw_chunk_frame(
+                    &RawChunkFrameHeader {
+                        request_id: 1,
+                        segment_id: descriptor.segment_id,
+                        chunk_offset: descriptor.chunk_offset,
+                        total_len: descriptor.stored_len,
+                        fragment_offset: offset as u32,
+                        fragment_len: chunk.len() as u32,
+                        compressed: descriptor.compressed,
+                        stored_checksum: descriptor.stored_checksum,
+                    },
+                    chunk,
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn partial_chunk_resumes_truncates_corrupt_tail_and_commits_atomically() {
+        let dir = temp_dir("resume");
+        let db_path = dir.join("client.redb");
+        let part_path = dir.join("chunk.part");
+        let final_path = dir.join("chunk.dat");
+        let bytes: Vec<u8> = (0..10_000u32).map(|v| (v * 31) as u8).collect();
+        let desc = descriptor(&bytes, 7);
+        let frames = frames_for(&desc, &bytes, 4096);
+        assert_eq!(frames.len(), 3);
+
+        {
+            let store = LocalStore::open(&db_path).unwrap();
+            let mut writer =
+                ChunkPartWriter::open_or_resume(&store, desc.clone(), &part_path, &final_path)
+                    .unwrap();
+            assert_eq!(writer.received_offset(), 0);
+            for frame in &frames[..2] {
+                let (header, payload) = decode_raw_chunk_frame(frame).unwrap();
+                let commit = writer.apply_frame(&header, payload).unwrap();
+                assert!(commit.is_none());
+            }
+            assert_eq!(writer.received_offset(), 8192);
+            assert_eq!(
+                store
+                    .get_chunk_part(7, 4096)
+                    .unwrap()
+                    .unwrap()
+                    .received_offset,
+                8192
+            );
+            let request = writer.next_request(9, 1024).unwrap();
+            assert_eq!(request.byte_offset, 8192);
+            assert_eq!(request.max_fragment_len, 1024);
+        }
+        // Simulate an unclean disconnect that left an incomplete/corrupt tail.
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&part_path)
+                .unwrap();
+            file.write_all(b"corrupt-uncommitted-tail").unwrap();
+        }
+        {
+            let store = LocalStore::open(&db_path).unwrap();
+            let mut writer =
+                ChunkPartWriter::open_or_resume(&store, desc.clone(), &part_path, &final_path)
+                    .unwrap();
+            assert_eq!(
+                std::fs::metadata(&part_path).unwrap().len(),
+                8192,
+                "corrupt tail must be truncated back to last complete frame"
+            );
+            assert_eq!(writer.received_offset(), 8192);
+            let (header, payload) = decode_raw_chunk_frame(&frames[2]).unwrap();
+            let committed = writer.apply_frame(&header, payload).unwrap().unwrap();
+            assert_eq!(committed, final_path);
+            assert!(!part_path.exists());
+            assert_eq!(std::fs::read(&final_path).unwrap(), bytes);
+            assert!(store.get_chunk_part(7, 4096).unwrap().is_none());
+        }
+
+        // Persisted part state rejects a substituted descriptor/checksum.
+        {
+            let store = LocalStore::open(&db_path).unwrap();
+            let other_part = dir.join("other.part");
+            let mut writer = ChunkPartWriter::open_or_resume(
+                &store,
+                desc.clone(),
+                &other_part,
+                &dir.join("other.dat"),
+            )
+            .unwrap();
+            let (header, payload) = decode_raw_chunk_frame(&frames[0]).unwrap();
+            writer.apply_frame(&header, payload).unwrap();
+            drop(writer);
+            let mut substituted = desc.clone();
+            substituted.stored_checksum[0] ^= 1;
+            let result = ChunkPartWriter::open_or_resume(
+                &store,
+                substituted,
+                &other_part,
+                &dir.join("other.dat"),
+            );
+            assert!(matches!(result, Err(ChunkResumeError::DescriptorMismatch)));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checksum_mismatch_rejects_commit_and_auth_errors_propagate() {
+        let dir = temp_dir("checksum");
+        let db_path = dir.join("client.redb");
+        let part_path = dir.join("bad.part");
+        let final_path = dir.join("bad.dat");
+        let bytes = vec![7u8; 5000];
+        let mut desc = descriptor(&bytes, 9);
+        desc.stored_checksum = [0xab; 32];
+        let frames = frames_for(&desc, &bytes, 4096);
+        let store = LocalStore::open(&db_path).unwrap();
+        let mut writer =
+            ChunkPartWriter::open_or_resume(&store, desc.clone(), &part_path, &final_path).unwrap();
+        let (header, payload) = decode_raw_chunk_frame(&frames[0]).unwrap();
+        assert!(writer.apply_frame(&header, payload).unwrap().is_none());
+        let (header, payload) = decode_raw_chunk_frame(&frames[1]).unwrap();
+        assert!(matches!(
+            writer.apply_frame(&header, payload),
+            Err(ChunkResumeError::ChecksumMismatch)
+        ));
+        assert!(!final_path.exists());
+        assert!(part_path.exists());
+
+        let key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
+        let mut auth = desc.sign(&key);
+        auth.verify(None, None).unwrap();
+        auth.signature[0] ^= 1;
+        assert!(matches!(
+            auth.verify(None, None),
+            Err(ChunkAuthError::InvalidSignature)
+        ));
+
+        assert_eq!(
+            decode_verified_chunk(&descriptor(&bytes, 10), &bytes).unwrap(),
+            bytes
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

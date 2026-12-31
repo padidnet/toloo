@@ -208,11 +208,70 @@ const QUARANTINE_TABLE: TableDefinition<&[u8; 32], &[u8]> =
 const SPARKS_WALLET_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("sparks_wallet");
 const PATH_SCORE_TABLE: TableDefinition<&[u8; 48], &[u8]> = TableDefinition::new("path_scores");
 const SERVER_POOL_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("server_pool");
+const CHUNK_PARTS_TABLE: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("chunk_parts");
 
 /// One persisted quarantine row: `(envelope_id, received_at_ms, raw_bytes)`.
 pub type QuarantineRow = ([u8; 32], u64, Vec<u8>);
 /// One persisted ServerPool row: `(server_pubkey, encoded_server)`.
 pub type ServerPoolRow = ([u8; 32], Vec<u8>);
+
+/// Persisted `.part` resume state for one immutable compressed archive chunk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChunkPartRecord {
+    pub segment_id: u64,
+    pub chunk_offset: u64,
+    pub stored_len: u32,
+    pub stored_checksum: [u8; 32],
+    pub received_offset: u32,
+    pub partial_file_path: String,
+}
+
+impl ChunkPartRecord {
+    pub fn key(&self) -> [u8; 16] {
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&self.segment_id.to_le_bytes());
+        key[8..].copy_from_slice(&self.chunk_offset.to_le_bytes());
+        key
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let path = self.partial_file_path.as_bytes();
+        let path_len = path.len().min(u16::MAX as usize);
+        let mut out = Vec::with_capacity(8 + 8 + 4 + 32 + 4 + 2 + path_len);
+        out.extend_from_slice(&self.segment_id.to_le_bytes());
+        out.extend_from_slice(&self.chunk_offset.to_le_bytes());
+        out.extend_from_slice(&self.stored_len.to_le_bytes());
+        out.extend_from_slice(&self.stored_checksum);
+        out.extend_from_slice(&self.received_offset.to_le_bytes());
+        out.extend_from_slice(&(path_len as u16).to_le_bytes());
+        out.extend_from_slice(&path[..path_len]);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 8 + 8 + 4 + 32 + 4 + 2 {
+            return None;
+        }
+        let segment_id = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+        let chunk_offset = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+        let stored_len = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+        let stored_checksum: [u8; 32] = bytes[20..52].try_into().ok()?;
+        let received_offset = u32::from_le_bytes(bytes[52..56].try_into().ok()?);
+        let path_len = u16::from_le_bytes(bytes[56..58].try_into().ok()?) as usize;
+        if bytes.len() != 58 + path_len || path_len == 0 {
+            return None;
+        }
+        let partial_file_path = std::str::from_utf8(&bytes[58..]).ok()?.to_owned();
+        Some(Self {
+            segment_id,
+            chunk_offset,
+            stored_len,
+            stored_checksum,
+            received_offset,
+            partial_file_path,
+        })
+    }
+}
 
 /// Local redb persistence backend.
 ///
@@ -246,6 +305,7 @@ impl LocalStore {
             write.open_table(SPARKS_WALLET_TABLE)?;
             write.open_table(PATH_SCORE_TABLE)?;
             write.open_table(SERVER_POOL_TABLE)?;
+            write.open_table(CHUNK_PARTS_TABLE)?;
         }
         write.commit()?;
         Ok(())
@@ -569,6 +629,77 @@ impl LocalStore {
         }
         write.commit()?;
         Ok(())
+    }
+
+    /// Persist or update one `.part` chunk resume record.
+    pub fn put_chunk_part(&self, part: &ChunkPartRecord) -> Result<(), redb::Error> {
+        let key = part.key();
+        let value = part.encode();
+        let write = self.db.begin_write()?;
+        {
+            let mut table = write.open_table(CHUNK_PARTS_TABLE)?;
+            table.insert(key, value.as_slice())?;
+        }
+        write.commit()?;
+        Ok(())
+    }
+
+    /// Load one `.part` chunk resume record by chunk identity.
+    pub fn get_chunk_part(
+        &self,
+        segment_id: u64,
+        chunk_offset: u64,
+    ) -> Result<Option<ChunkPartRecord>, redb::Error> {
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&segment_id.to_le_bytes());
+        key[8..].copy_from_slice(&chunk_offset.to_le_bytes());
+        let read = self.db.begin_read()?;
+        let table = read.open_table(CHUNK_PARTS_TABLE)?;
+        Ok(table
+            .get(key)?
+            .and_then(|value| ChunkPartRecord::decode(value.value())))
+    }
+
+    /// Delete one `.part` record, returning whether it existed.
+    pub fn delete_chunk_part(
+        &self,
+        segment_id: u64,
+        chunk_offset: u64,
+    ) -> Result<bool, redb::Error> {
+        let mut key = [0u8; 16];
+        key[..8].copy_from_slice(&segment_id.to_le_bytes());
+        key[8..].copy_from_slice(&chunk_offset.to_le_bytes());
+        let write = self.db.begin_write()?;
+        let removed = {
+            let mut table = write.open_table(CHUNK_PARTS_TABLE)?;
+            table.remove(key)?.is_some()
+        };
+        write.commit()?;
+        Ok(removed)
+    }
+
+    /// Alias for [`LocalStore::delete_chunk_part`].
+    pub fn remove_chunk_part(
+        &self,
+        segment_id: u64,
+        chunk_offset: u64,
+    ) -> Result<bool, redb::Error> {
+        self.delete_chunk_part(segment_id, chunk_offset)
+    }
+
+    /// List all persisted `.part` chunk resume records.
+    pub fn chunk_parts(&self) -> Result<Vec<ChunkPartRecord>, redb::Error> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(CHUNK_PARTS_TABLE)?;
+        let mut parts = Vec::new();
+        for entry in table.iter()? {
+            let (_, value) = entry?;
+            if let Some(part) = ChunkPartRecord::decode(value.value()) {
+                parts.push(part);
+            }
+        }
+        parts.sort_by_key(|part| (part.segment_id, part.chunk_offset));
+        Ok(parts)
     }
 
     /// List all persisted quarantine records. Malformed local rows are skipped.

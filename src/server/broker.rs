@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use crate::api::ApiMessage;
-use crate::api::sync::{RawChunkPlan, RawChunkStream, RoomChunkRequest};
+use crate::api::sync::{
+    RawChunkPlan, RawChunkRangePlan, RawChunkRangeRequest, RawChunkRangeStream, RawChunkStream,
+    RoomChunkRequest,
+};
 use crate::protocol::authority::AuthoritySet;
 use crate::server::api::{EnvelopeDisposition, RelayEngine, RelayEngineError};
 use crate::server::archive::TieredConfig;
@@ -102,6 +105,14 @@ enum StorageCommand {
     PrepareRawChunk {
         request: RoomChunkRequest,
         reply: SyncSender<Result<Option<RawChunkPlan>, BrokerError>>,
+    },
+    RawChunkRange {
+        request: RawChunkRangeRequest,
+        reply: SyncSender<Result<Option<RawChunkRangeStream>, BrokerError>>,
+    },
+    PrepareRawChunkRange {
+        request: RawChunkRangeRequest,
+        reply: SyncSender<Result<Option<RawChunkRangePlan>, BrokerError>>,
     },
     Network {
         rx_bytes: u64,
@@ -337,6 +348,36 @@ impl StorageBrokerHandle {
         reply_rx.recv().map_err(|_| BrokerError::Stopped)?
     }
 
+    /// Prepare metadata/path for worker-side raw range streaming.
+    pub fn prepare_raw_chunk_range(
+        &self,
+        request: RawChunkRangeRequest,
+    ) -> Result<Option<RawChunkRangePlan>, BrokerError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(StorageCommand::PrepareRawChunkRange {
+                request,
+                reply: reply_tx,
+            })
+            .map_err(|_| BrokerError::Stopped)?;
+        reply_rx.recv().map_err(|_| BrokerError::Stopped)?
+    }
+
+    /// Library helper to stream range frames through the broker.
+    pub fn raw_chunk_range(
+        &self,
+        request: RawChunkRangeRequest,
+    ) -> Result<Option<RawChunkRangeStream>, BrokerError> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(StorageCommand::RawChunkRange {
+                request,
+                reply: reply_tx,
+            })
+            .map_err(|_| BrokerError::Stopped)?;
+        reply_rx.recv().map_err(|_| BrokerError::Stopped)?
+    }
+
     /// Record network-level byte/frame counters without blocking workers.
     pub fn record_network(&self, rx_bytes: u64, tx_bytes: u64, frames: u64) {
         let _ = self.tx.try_send(StorageCommand::Network {
@@ -470,6 +511,18 @@ fn broker_loop(mut engine: RelayEngine, rx: Receiver<StorageCommand>) {
             StorageCommand::PrepareRawChunk { request, reply } => {
                 let result = engine
                     .prepare_raw_chunk(&request)
+                    .map_err(BrokerError::from);
+                let _ = reply.send(result);
+            }
+            StorageCommand::RawChunkRange { request, reply } => {
+                let result = engine
+                    .raw_chunk_range_frames(&request)
+                    .map_err(BrokerError::from);
+                let _ = reply.send(result);
+            }
+            StorageCommand::PrepareRawChunkRange { request, reply } => {
+                let result = engine
+                    .prepare_raw_chunk_range(&request)
                     .map_err(BrokerError::from);
                 let _ = reply.send(result);
             }

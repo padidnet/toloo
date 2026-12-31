@@ -16,6 +16,7 @@ use std::sync::atomic::{Ordering, fence};
 use memmap2::{MmapMut, MmapOptions};
 
 use crate::protocol::Envelope;
+use crate::protocol::chunk::{AuthenticatedChunkDescriptor, RoomChunkManifest};
 use crate::protocol::envelope::{
     EVENT_HEADER_BYTES, EventHeader, MAX_ENVELOPE_BYTES, MAX_REPORT_ENVELOPE_BYTES, compute_eid,
 };
@@ -539,6 +540,45 @@ impl StoragePool {
         out: &mut [u8],
     ) -> Result<usize, PoolError> {
         Ok(self.archive.read_raw_chunk_into(chunk, offset, out)?)
+    }
+
+    /// Resolve the exact immutable chunk addressed by an authenticated resume
+    /// request (segment_id + chunk_offset + stored_len + checksum).
+    pub fn raw_chunk_range(
+        &self,
+        segment_id: u64,
+        chunk_offset: u64,
+        stored_len: u32,
+        expected_checksum: [u8; 32],
+    ) -> Result<Option<ArchiveRawChunk>, PoolError> {
+        if !self.tiered.enabled {
+            return Ok(None);
+        }
+        Ok(self.archive.find_raw_chunk_by_range(
+            segment_id,
+            chunk_offset,
+            stored_len,
+            expected_checksum,
+        )?)
+    }
+
+    pub fn authenticate_raw_chunk(
+        &self,
+        chunk: &ArchiveRawChunk,
+    ) -> Result<AuthenticatedChunkDescriptor, PoolError> {
+        Ok(self.archive.authenticate_chunk(chunk)?)
+    }
+
+    pub fn archive_signer_public(&self) -> [u8; 32] {
+        self.archive.chunk_signer_public()
+    }
+
+    pub fn room_chunk_manifest(
+        &self,
+        stream_id: &[u8; 32],
+        bucket_day: i64,
+    ) -> Result<RoomChunkManifest, PoolError> {
+        Ok(self.archive.room_chunk_manifest(stream_id, bucket_day)?)
     }
 
     pub fn tiered_stats(&self) -> TieredStats {

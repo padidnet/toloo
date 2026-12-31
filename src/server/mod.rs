@@ -3,11 +3,13 @@
 pub mod api;
 pub mod archive;
 pub mod broker;
+pub mod config;
 pub mod mesh;
 pub mod metrics;
 pub mod path;
 pub mod policy;
 pub mod pool;
+pub mod proxy;
 pub mod push;
 pub mod quarantine;
 pub mod router;
@@ -25,6 +27,7 @@ pub use archive::{
     DEFAULT_HOT_RETENTION_MS, RoomHistoryCursor, TieredConfig,
 };
 pub use broker::{BrokerError, BrokerStats, StorageBrokerHandle};
+pub use config::{ConfigError, NodeSection, ProxySection, RelayTomlConfig, ServerRole};
 pub use mesh::{
     BloomEidSet, EidDedupSet, MESH_BLOOM_BITS, MESH_FANOUT_DEFAULT, MESH_FANOUT_MAX,
     MESH_FANOUT_MIN, MeshMode, ServerMesh,
@@ -38,6 +41,10 @@ pub use policy::{
 pub use pool::{
     CompactionFault, CompactionReport, PoolError, PoolStats, RoomHistoryPage, StoragePool,
     TieredStats,
+};
+pub use proxy::{
+    ProxyPolicy, ProxyUdpRouter, serve_proxy_native_tcp, serve_proxy_native_tcp_shared,
+    serve_proxy_websocket, serve_proxy_websocket_shared, splice_tcp,
 };
 pub use push::{PushDecision, PushDeviceKey, PushDeviceState, PushError, PushManager};
 pub use quarantine::{

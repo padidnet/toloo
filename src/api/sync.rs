@@ -4,6 +4,7 @@
 use crate::api::ApiError;
 use crate::api::transfer::{MAX_API_CHUNK_BYTES, decode_hex};
 use crate::protocol::MAX_REPORT_ENVELOPE_BYTES;
+use crate::protocol::chunk::AuthenticatedChunkDescriptor;
 
 /// Maximum entries requested in one SYNC_SLICE.
 pub const MAX_SYNC_SLICE_LIMIT: u16 = 64;
@@ -476,6 +477,79 @@ impl RoomChunkHeader {
         }
         Ok(())
     }
+}
+
+/// Exact authenticated byte-range request for one immutable raw chunk.
+///
+/// The server validates every identity field against its manifest/footer before
+/// seeking directly to `chunk_offset + byte_offset` and streaming remaining
+/// bytes in at most `max_fragment_len` fragments. Stateless: no per-transfer
+/// server state is needed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawChunkRangeRequest {
+    pub request_id: u32,
+    pub segment_id: u64,
+    pub chunk_offset: u64,
+    pub stored_len: u32,
+    pub expected_checksum: [u8; 32],
+    pub byte_offset: u32,
+    pub max_fragment_len: u32,
+}
+
+impl RawChunkRangeRequest {
+    pub fn validate(&self) -> Result<(), ApiError> {
+        if self.segment_id == 0
+            || self.stored_len == 0
+            || self.expected_checksum == [0u8; 32]
+            || self.byte_offset > self.stored_len
+            || self.max_fragment_len == 0
+            || self.max_fragment_len as usize > MAX_RAW_CHUNK_FRAGMENT_BYTES
+        {
+            return Err(ApiError::InvalidField("raw chunk range request"));
+        }
+        Ok(())
+    }
+
+    pub fn remaining_len(&self) -> u32 {
+        self.stored_len.saturating_sub(self.byte_offset)
+    }
+}
+
+/// Response metadata sent before the remaining raw chunk fragments.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawChunkRangeHeader {
+    pub request_id: u32,
+    pub byte_offset: u32,
+    pub max_fragment_len: u32,
+    pub descriptor: AuthenticatedChunkDescriptor,
+}
+
+impl RawChunkRangeHeader {
+    pub fn validate(&self) -> Result<(), ApiError> {
+        let descriptor = &self.descriptor.descriptor;
+        self.descriptor
+            .verify(None, None)
+            .map_err(|_| ApiError::InvalidField("chunk descriptor authentication"))?;
+        if self.byte_offset > descriptor.stored_len
+            || self.max_fragment_len == 0
+            || self.max_fragment_len as usize > MAX_RAW_CHUNK_FRAGMENT_BYTES
+        {
+            return Err(ApiError::InvalidField("raw chunk range header"));
+        }
+        Ok(())
+    }
+}
+
+/// Server raw range stream returned by RelayEngine/broker test APIs.
+pub type RawChunkRangeStream = (RawChunkRangeHeader, Vec<Vec<u8>>);
+
+/// Worker-side range streaming plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawChunkRangePlan {
+    pub header: RawChunkRangeHeader,
+    pub path: String,
 }
 
 /// Server raw chunk stream returned by RelayEngine/broker APIs.
