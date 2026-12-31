@@ -2917,51 +2917,49 @@ impl ChatView {
                     )),
             )
             .child(sidebar_section_label("THREADS"));
-        if let Some(range) = thread_range_for_room(room_index) {
-            for thread_index in range {
-                let channel = &BOOTSTRAP_CHANNELS[thread_index];
-                let active = self.store.active_index() == thread_index;
-                panel = panel.child(
-                    div()
-                        .id(("profile-thread", thread_index))
-                        .test_support()
-                        .px(px(10.))
-                        .py(px(8.))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .rounded(px(8.))
-                        .cursor_pointer()
-                        .when(active, |row| row.bg(theme::sidebar_active()))
-                        .when(!active, |row| row.bg(theme::pill_bg()))
-                        .hover(|style| style.bg(theme::sidebar_hover()))
-                        .on_click(cx.listener(
-                            move |this: &mut ChatView, _: &ClickEvent, window, cx| {
-                                this.select_bootstrap_thread(thread_index, true, window, cx);
-                                this.profile_panel = None;
-                                cx.notify();
-                            },
-                        ))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if active {
-                                    theme::accent()
-                                } else {
-                                    theme::text_soft()
-                                })
-                                .child(format!("# {}", channel.name)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::text_dim())
-                                .child(channel.subcategory_name),
-                        ),
-                );
-            }
+        for thread_index in self.sorted_threads_for_room(room_index) {
+            let channel = &BOOTSTRAP_CHANNELS[thread_index];
+            let active = self.store.active_index() == thread_index;
+            panel = panel.child(
+                div()
+                    .id(("profile-thread", thread_index))
+                    .test_support()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(active, |row| row.bg(theme::sidebar_active()))
+                    .when(!active, |row| row.bg(theme::pill_bg()))
+                    .hover(|style| style.bg(theme::sidebar_hover()))
+                    .on_click(cx.listener(
+                        move |this: &mut ChatView, _: &ClickEvent, window, cx| {
+                            this.select_bootstrap_thread(thread_index, true, window, cx);
+                            this.profile_panel = None;
+                            cx.notify();
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if active {
+                                theme::accent()
+                            } else {
+                                theme::text_soft()
+                            })
+                            .child(format!("# {}", channel.name)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_dim())
+                            .child(channel.subcategory_name),
+                    ),
+            );
         }
         panel
     }

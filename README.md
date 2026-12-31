@@ -121,10 +121,10 @@ simulator builds remain available locally.
 
 Android release APKs are signed with the committed test-only keystore
 `mobile/android/test-signing.p12` (PKCS#12 alias `toloo-test`), so every
-v0.5.2+ release uses the same certificate and installs as an in-place update.
+v0.5.3+ release uses the same certificate and installs as an in-place update.
 Earlier v0.4.x/v0.5.0/v0.5.1 APKs were signed with a fresh per-runner debug key;
 devices with one of those installed must uninstall it once before installing
-v0.5.2 or newer. This key is public test material, not a production signing key.
+v0.5.3 or newer. This key is public test material, not a production signing key.
 
 ## Hard-coded DE test relay bootstrap
 
@@ -139,9 +139,19 @@ and private-chat support:
   grouped under the 8 subcategory labels), and every thread has a deterministic
   32-byte stream identity
   (`SHA-256("toloo-bootstrap-channel-v1:<category>/<subcategory>/<channel>")`).
-- The sidebar is split into **Rooms** and **Privates**. Clicking a room expands
-  its threads and opens the last thread selected for that room; the active
+- The default chat listing is a unified, activity-sorted mix of **Rooms** and
+  **Privates**. Rooms with multiple threads navigate to a dedicated thread-list
+  page in the same sidebar (with a back button); threads sort by server pin
+  order (`BOOTSTRAP_PINNED_THREADS`) and then latest activity. The active
   thread per room is persisted in `bootstrap_prefs.txt`.
+- Room rows show a preview bubble for the latest active thread (thread name,
+  sender, and truncated message tail), while consecutive messages from the same
+  sender are visually grouped with deterministic public-key identicon avatars.
+- The composer is a wrapping multi-line editor (12 lines desktop, 6 mobile,
+  Enter sends, Shift+Enter inserts a newline) with a merged icon-only send
+  action, and loads conversations behind an explicit spinner. Desktop sidebars
+  and profile panes are resizable; narrow/portrait desktop and mobile use
+  dedicated listing/chat pages with back navigation and Escape/Back handling.
 - On launch without `--mock`, the Linux/Android/iOS client connects to the DE
   relay, sends a canonical API `Hello`, registers a signed Standard `Identity`
   envelope, and polls the active thread every ~500 ms for live messages while
@@ -337,18 +347,18 @@ Release gates in `tests/performance.rs` fail if average scroll frames exceed 4 m
 Pushing a `v*` tag runs `.github/workflows/release.yml`. The workflow builds and packages release binaries for Linux x86_64, Android arm64 (test-signed APK), iOS arm64 (unsigned IPA), macOS x86_64 (runs on Apple Silicon via Rosetta 2), and Windows x86_64. As soon as the Linux build finishes, `publish-linux` creates (or updates) the GitHub release with the Linux archive and generated release notes, and the `sync-arch-package` job immediately updates the Arch package. Android publishes its unsigned APK to the same release; iOS, macOS, and Windows run in parallel as best-effort extras. If an extra fails or gets cancelled due to runner pressure, the Linux release and Arch package still complete:
 
 ```bash
-git tag v0.5.2
-git push origin v0.5.2
+git tag v0.5.3
+git push origin v0.5.3
 ```
 
-Expected assets for `v0.5.2`: `toloo-v0.5.2-linux-x86_64.tar.gz`, `toloo-v0.5.2-android-arm64.apk`, `toloo-v0.5.2-ios-arm64-unsigned.ipa`, `toloo-v0.5.2-macos-x86_64.tar.gz`, `toloo-v0.5.2-windows-x86_64.zip`, and the static `toloo-server-v0.5.2-linux-x86_64-musl.tar.gz`.
+Expected assets for `v0.5.3`: `toloo-v0.5.3-linux-x86_64.tar.gz`, `toloo-v0.5.3-android-arm64.apk`, `toloo-v0.5.3-ios-arm64-unsigned.ipa`, `toloo-v0.5.3-macos-x86_64.tar.gz`, `toloo-v0.5.3-windows-x86_64.zip`, and the static `toloo-server-v0.5.3-linux-x86_64-musl.tar.gz`.
 
 Manual releases can be started from the Actions tab (`Release` → `Run workflow`) or with `gh`. The `tag` input is created automatically by GitHub if it does not exist, and individual targets can be enabled or disabled:
 
 ```bash
-# Linux + Android test release: creates v0.5.2, publishes both artifacts and updates Arch package
+# Linux + Android test release: creates v0.5.3, publishes both artifacts and updates Arch package
 gh workflow run release.yml \
-  -f tag=v0.5.2 -f linux=true -f android=true -f ios=true \
+  -f tag=v0.5.3 -f linux=true -f android=true -f ios=true \
   -f macos=false -f windows=false -f server=true
 ```
 
