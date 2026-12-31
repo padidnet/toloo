@@ -47,6 +47,7 @@ Options:
   --no-archive                       Disable cold archive compaction (router profile does this)
   --no-push                          Disable stateless wake-up push gateway delivery
   --metrics                          Enable per-operation server cost accounting
+  --metrics-interval-secs <secs>     Metrics log interval when --metrics is enabled (default 60)
   --tui                              Show the ratatui operator dashboard
   --out <path>                       keygen output file (default: relay.key)
   -h, --help                         Show this help
@@ -71,6 +72,7 @@ struct Options {
     hot_max_bytes: Option<u64>,
     no_archive: bool,
     metrics: bool,
+    metrics_interval_secs: u64,
     tui: bool,
     out: Option<PathBuf>,
 }
@@ -95,6 +97,7 @@ impl Default for Options {
             hot_max_bytes: None,
             no_archive: false,
             metrics: false,
+            metrics_interval_secs: 60,
             tui: false,
             out: None,
         }
@@ -119,6 +122,7 @@ struct Shared {
     tcp_mask: u16,
     policy: PrivateRelayPolicy,
     proxy_list: ProxyList,
+    metrics_enabled: bool,
 }
 
 struct UdpSession {
@@ -183,6 +187,11 @@ fn parse_command() -> Result<Command, String> {
             "--no-push" => options.no_push = true,
             "--no-archive" => options.no_archive = true,
             "--metrics" => options.metrics = true,
+            "--metrics-interval-secs" => {
+                options.metrics_interval_secs = next_value(&mut iter, "--metrics-interval-secs")?
+                    .parse()
+                    .map_err(|_| "invalid --metrics-interval-secs".to_string())?;
+            }
             "--config" => {
                 options.config = PathBuf::from(next_value(&mut iter, "--config")?);
             }
@@ -387,6 +396,7 @@ fn run_daemon(options: Options) -> Result<(), String> {
         tcp_mask,
         policy,
         proxy_list,
+        metrics_enabled: options.metrics,
     });
     if !shared.proxy_list.is_empty() {
         eprintln!(
@@ -400,11 +410,14 @@ fn run_daemon(options: Options) -> Result<(), String> {
     let tcp_shared = shared.clone();
     thread::spawn(move || run_tcp_loop(tcp_shared, tcp));
     let maintenance_shared = shared.clone();
+    let metric_interval = options.metrics_interval_secs.max(1);
     thread::spawn(move || {
         let mut compact_ticks = 0u32;
+        let mut metric_ticks = 0u64;
         loop {
             thread::sleep(Duration::from_secs(1));
             let now = now_ms();
+            metric_ticks = metric_ticks.saturating_add(1);
             maintenance_shared
                 .supervisor
                 .lock()
@@ -414,6 +427,9 @@ fn run_daemon(options: Options) -> Result<(), String> {
             if compact_ticks >= 60 {
                 compact_ticks = 0;
                 let _ = maintenance_shared.broker.compact(now);
+            }
+            if maintenance_shared.metrics_enabled && metric_ticks >= metric_interval {
+                metric_ticks = 0;
                 if let Ok(Some(counter)) = maintenance_shared.broker.metrics_snapshot() {
                     eprintln!("toloo-server metrics: {}", counter.summary());
                 }
@@ -617,7 +633,12 @@ fn run_udp_loop(shared: Arc<Shared>, socket: UdpSocket) {
                         &frame,
                         &response,
                     ) {
-                        let _ = socket.send_to(&response_packet, addr);
+                        if socket.send_to(&response_packet, addr).is_ok() && shared.metrics_enabled
+                        {
+                            shared
+                                .broker
+                                .record_network(0, response_packet.len() as u64, 1);
+                        }
                     }
                 }
             } else if shared.policy.admits(&payload) {
@@ -650,6 +671,9 @@ fn handle_tcp_connection(shared: Arc<Shared>, mut stream: TcpStream) {
     let _ = stream.set_nodelay(true);
     let mut session: Option<TcpSession> = None;
     while let Ok(Some(packet)) = read_tcp_packet(&mut stream, shared.tcp_mask) {
+        if shared.metrics_enabled {
+            shared.broker.record_network(packet.len() as u64, 0, 1);
+        }
         if !has_known_magic(&shared.config.stealth, &packet) {
             increment_dropped(&shared);
             continue;
@@ -696,8 +720,14 @@ fn handle_tcp_connection(shared: Arc<Shared>, mut stream: TcpStream) {
                             &frame,
                             &response,
                         ) {
-                            let _ =
-                                write_tcp_packet(&mut stream, &response_packet, shared.tcp_mask);
+                            if write_tcp_packet(&mut stream, &response_packet, shared.tcp_mask)
+                                .is_ok()
+                                && shared.metrics_enabled
+                            {
+                                shared
+                                    .broker
+                                    .record_network(0, response_packet.len() as u64, 1);
+                            }
                         }
                     }
                 } else if shared.policy.admits(&payload) {

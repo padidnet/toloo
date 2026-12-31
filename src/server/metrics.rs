@@ -26,6 +26,9 @@ pub struct CostCounter {
     pub frames: u64,
     pub syscalls: u64,
     pub cpu_ns: u64,
+    pub process_cpu_ns: u64,
+    pub rss_bytes: u64,
+    pub peak_rss_bytes: u64,
 }
 
 impl CostCounter {
@@ -51,11 +54,45 @@ impl CostCounter {
         self.frames = self.frames.saturating_add(other.frames);
         self.syscalls = self.syscalls.saturating_add(other.syscalls);
         self.cpu_ns = self.cpu_ns.saturating_add(other.cpu_ns);
+        self.process_cpu_ns = self.process_cpu_ns.saturating_add(other.process_cpu_ns);
+        self.rss_bytes = self.rss_bytes.max(other.rss_bytes);
+        self.peak_rss_bytes = self.peak_rss_bytes.max(other.peak_rss_bytes);
+    }
+
+    /// Sample real process RSS and CPU usage from Linux procfs.
+    pub fn sample_process(&mut self) {
+        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
+            let mut parts = statm.split_whitespace();
+            let _size = parts.next();
+            if let Some(rss_pages) = parts.next().and_then(|value| value.parse::<u64>().ok()) {
+                let page = 4096u64;
+                let rss = rss_pages.saturating_mul(page);
+                self.rss_bytes = rss;
+                self.peak_rss_bytes = self.peak_rss_bytes.max(rss);
+            }
+        }
+        if let Ok(stat) = std::fs::read_to_string("/proc/self/stat") {
+            if let Some(rest) = stat.rsplit_once(')').map(|(_, rest)| rest) {
+                let fields: Vec<&str> = rest.split_whitespace().collect();
+                let ticks_per_sec = 100u64;
+                let utime = fields
+                    .get(11)
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let stime = fields
+                    .get(12)
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                self.process_cpu_ns = utime
+                    .saturating_add(stime)
+                    .saturating_mul(1_000_000_000 / ticks_per_sec);
+            }
+        }
     }
 
     pub fn summary(&self) -> String {
         format!(
-            "requests={} errors={} disk_read={} disk_write={} net_rx={} net_tx={} zstd_compress={} zstd_decompress={} envelope_rebuilds={} json={} hex={} allocs={} frames={} syscalls={} cpu_us={}",
+            "requests={} errors={} disk_read={} disk_write={} net_rx={} net_tx={} zstd_compress={} zstd_decompress={} envelope_rebuilds={} json={} hex={} allocs={} frames={} syscalls={} cpu_us={} process_cpu_us={} rss_bytes={} peak_rss_bytes={}",
             self.requests,
             self.errors,
             self.disk_read_bytes,
@@ -70,7 +107,10 @@ impl CostCounter {
             self.allocations,
             self.frames,
             self.syscalls,
-            self.cpu_ns / 1000
+            self.cpu_ns / 1000,
+            self.process_cpu_ns / 1000,
+            self.rss_bytes,
+            self.peak_rss_bytes
         )
     }
 }
@@ -93,10 +133,20 @@ impl Metrics {
     }
 
     pub fn snapshot(&self) -> CostCounter {
-        *self
+        let mut counter = *self
             .counter
             .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        counter.sample_process();
+        self.update(|current| {
+            current.rss_bytes = counter.rss_bytes;
+            current.peak_rss_bytes = current.peak_rss_bytes.max(counter.peak_rss_bytes);
+            current.process_cpu_ns = counter.process_cpu_ns;
+        });
+        self.counter
+            .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn reset(&self) {

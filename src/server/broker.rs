@@ -98,6 +98,11 @@ enum StorageCommand {
         request: RoomChunkRequest,
         reply: SyncSender<Result<Option<RawChunkStream>, BrokerError>>,
     },
+    Network {
+        rx_bytes: u64,
+        tx_bytes: u64,
+        frames: u64,
+    },
     Shutdown {
         reply: SyncSender<()>,
     },
@@ -302,6 +307,15 @@ impl StorageBrokerHandle {
             .send(StorageCommand::Metrics { reply: reply_tx })
             .map_err(|_| BrokerError::Stopped)?;
         reply_rx.recv().map_err(|_| BrokerError::Stopped)
+    }
+
+    /// Record network-level byte/frame counters without blocking workers.
+    pub fn record_network(&self, rx_bytes: u64, tx_bytes: u64, frames: u64) {
+        let _ = self.tx.try_send(StorageCommand::Network {
+            rx_bytes,
+            tx_bytes,
+            frames,
+        });
     }
 
     /// Stream raw compressed archive chunk frames without decompression.

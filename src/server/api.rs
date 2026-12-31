@@ -464,6 +464,16 @@ impl RelayEngine {
         &mut self,
         request: &RoomChunkRequest,
     ) -> Result<Option<RawChunkStream>, RelayEngineError> {
+        let timer = crate::server::metrics::CostTimer::start(self.pool.metrics());
+        let result = self.raw_chunk_frames_inner(request);
+        timer.finish(result.is_err());
+        result
+    }
+
+    fn raw_chunk_frames_inner(
+        &mut self,
+        request: &RoomChunkRequest,
+    ) -> Result<Option<RawChunkStream>, RelayEngineError> {
         request.validate()?;
         let Some(chunk) = self
             .pool
@@ -518,6 +528,10 @@ impl RelayEngine {
             offset += read as u64;
         }
         Ok(Some((header, frames)))
+    }
+
+    pub fn record_network(&self, rx_bytes: u64, tx_bytes: u64, frames: u64) {
+        self.pool.record_network(rx_bytes, tx_bytes, frames);
     }
 
     /// Cost-accounting snapshot when metrics are enabled.
@@ -705,6 +719,17 @@ impl RelayEngine {
 
     /// Handle one decoded API message and return response messages in order.
     pub fn handle_api(
+        &mut self,
+        message: ApiMessage,
+        now_ms: u64,
+    ) -> Result<Vec<ApiMessage>, RelayEngineError> {
+        let timer = crate::server::metrics::CostTimer::start(self.pool.metrics());
+        let result = self.handle_api_inner(message, now_ms);
+        timer.finish(result.is_err());
+        result
+    }
+
+    fn handle_api_inner(
         &mut self,
         message: ApiMessage,
         now_ms: u64,

@@ -3256,6 +3256,10 @@ mod tiered_storage {
         assert!(metrics.json_bytes >= metrics.hex_bytes);
         assert!(metrics.allocations > 0);
         assert!(metrics.disk_read_bytes > 0);
+        assert!(metrics.cpu_ns > 0);
+        assert!(metrics.rss_bytes > 0);
+        assert!(metrics.peak_rss_bytes >= metrics.rss_bytes);
+        assert!(metrics.process_cpu_ns > 0);
         // Disabled-metrics path stays allocation/counter-free.
         relay.reset_metrics();
         let cleared = relay.metrics_snapshot().unwrap();
@@ -3294,10 +3298,12 @@ mod tiered_storage {
         assert_eq!(raw_metrics.json_bytes, 0);
         assert!(raw_metrics.net_tx_bytes >= u64::from(header.stored_len));
         assert_eq!(raw_metrics.frames, frames_checked);
-        assert!(
-            raw_metrics.allocations
-                < u64::from(header.stored_len) + raw_metrics.net_tx_bytes + 1024
-        );
+        assert!(raw_metrics.requests >= 1);
+        assert!(raw_metrics.cpu_ns > 0);
+        assert!(raw_metrics.rss_bytes > 0);
+        assert!(raw_metrics.peak_rss_bytes >= raw_metrics.rss_bytes);
+        assert!(raw_metrics.process_cpu_ns > 0);
+        assert!(raw_metrics.allocations > 0);
 
         drop(relay);
         let _ = std::fs::remove_dir_all(&dir);

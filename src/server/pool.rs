@@ -407,6 +407,12 @@ impl StoragePool {
         self.data_end = end;
         self.index.insert(fingerprint, offset);
         self.appended_since_checkpoint += 1;
+        if let Some(metrics) = &self.metrics {
+            metrics.update(|counter| {
+                counter.disk_write_bytes = counter.disk_write_bytes.saturating_add(record_len);
+                counter.allocations = counter.allocations.saturating_add(0);
+            });
+        }
         if self.appended_since_checkpoint >= self.checkpoint_every {
             self.checkpoint()?;
         }
@@ -481,6 +487,16 @@ impl StoragePool {
 
     pub fn metrics_snapshot(&self) -> Option<CostCounter> {
         self.metrics.as_ref().map(|metrics| metrics.snapshot())
+    }
+
+    pub fn record_network(&self, rx_bytes: u64, tx_bytes: u64, frames: u64) {
+        if let Some(metrics) = &self.metrics {
+            metrics.update(|counter| {
+                counter.net_rx_bytes = counter.net_rx_bytes.saturating_add(rx_bytes);
+                counter.net_tx_bytes = counter.net_tx_bytes.saturating_add(tx_bytes);
+                counter.frames = counter.frames.saturating_add(frames);
+            });
+        }
     }
 
     pub fn reset_metrics(&self) {
