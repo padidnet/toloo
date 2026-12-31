@@ -35,7 +35,7 @@ Usage: scripts/build-android.sh [--debug|--release] [--abi <abi>] [--api <level>
 
 Builds the Toloo Android arm64 release APK using cargo-ndk and Gradle.
 Requires Rust (aarch64-linux-android), cargo-ndk, Android SDK, NDK, and JDK 17.
-The release APK is test-signed with the Android debug keystore and written to mobile/android/app/build/outputs/apk/release/app-release.apk.
+The release APK is test-signed with the committed stable test-signing.p12 keystore and written to mobile/android/app/build/outputs/apk/release/app-release.apk.
 USAGE
       exit 0
       ;;

@@ -45,8 +45,8 @@ android {
         applicationId = "dev.toloo.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 6
-        versionName = "0.5.1"
+        versionCode = 7
+        versionName = "0.5.2"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -56,15 +56,21 @@ android {
     }
 
     signingConfigs {
-        getByName("debug") {
-            // Use the standard Android debug keystore so unsigned release
-            // test APKs are directly installable with `adb install`.
+        create("releaseTest") {
+            // Stable committed test keystore so every release APK has the same
+            // signing certificate and can be installed as an in-place update.
+            // This is public test-only material, not a production signing key.
+            storeFile = rootProject.file("test-signing.p12")
+            storeType = "PKCS12"
+            storePassword = "toloo-test-signing-2026"
+            keyAlias = "toloo-test"
+            keyPassword = "toloo-test-signing-2026"
         }
     }
 
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("releaseTest")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

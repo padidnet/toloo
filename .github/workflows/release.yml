@@ -285,6 +285,9 @@ jobs:
           done
           cp "$apk" "toloo-${TAG}-android-arm64.apk"
 
+      - name: Verify stable test signing certificate
+        run: ./scripts/verify-android-signing.sh "toloo-${TAG}-android-arm64.apk"
+
       - name: Upload Android release asset
         uses: actions/upload-artifact@v4
         with:

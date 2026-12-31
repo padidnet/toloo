@@ -261,8 +261,11 @@ jobs:
           key: gradle-${{ runner.os }}-${{ hashFiles('mobile/android/**/*.kts', 'mobile/android/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: gradle-${{ runner.os }}-
 
-      - name: Build unsigned Android APK
+      - name: Build test-signed Android APK
         run: ./scripts/build-android.sh --release
+
+      - name: Verify stable test signing certificate
+        run: ./scripts/verify-android-signing.sh mobile/android/app/build/outputs/apk/release/app-release.apk
 
       - name: Verify APK contents
         run: |
