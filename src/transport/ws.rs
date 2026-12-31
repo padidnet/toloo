@@ -214,6 +214,7 @@ impl WebSocket {
                 "no trusted TLS roots available",
             ));
         }
+        #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
