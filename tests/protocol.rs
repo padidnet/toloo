@@ -2317,7 +2317,6 @@ mod final_hardening_protocol {
     use toloo::protocol::asset::*;
     use toloo::protocol::envelope::*;
     use toloo::protocol::interactions::*;
-    use toloo::protocol::payload::*;
     use toloo::protocol::primitives::*;
     use toloo::protocol::private::*;
     use toloo::protocol::report::*;
