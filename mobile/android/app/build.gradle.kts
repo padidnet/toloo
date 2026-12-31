@@ -45,8 +45,8 @@ android {
         applicationId = "dev.toloo.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.4.0"
+        versionCode = 3
+        versionName = "0.4.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -55,8 +55,16 @@ android {
         manifestPlaceholders["nativeLibraryName"] = "toloo"
     }
 
+    signingConfigs {
+        getByName("debug") {
+            // Use the standard Android debug keystore so unsigned release
+            // test APKs are directly installable with `adb install`.
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
