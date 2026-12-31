@@ -62,6 +62,7 @@ pub struct BrokerStats {
     pub registry_hash: [u8; 32],
 }
 
+#[allow(clippy::large_enum_variant)]
 enum StorageCommand {
     AcceptBatch {
         envelopes: Vec<Vec<u8>>,
