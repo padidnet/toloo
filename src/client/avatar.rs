@@ -54,7 +54,7 @@ pub fn identicon(public_key: &[u8; 32]) -> Identicon {
         }
     }
     let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 5 5" fill="#fff">{cells}</svg>"#
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 5 5" fill="#fff">{cells}</svg>"##
     );
     Identicon {
         svg: SharedString::from(svg),

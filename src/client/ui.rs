@@ -2668,7 +2668,7 @@ impl ChatView {
             )
     }
 
-    fn render_send_button(&self, cx: &mut Context<Self>) -> Div {
+    fn render_send_button(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .id("send-button")
             .test_support()
@@ -2690,6 +2690,7 @@ impl ChatView {
                     .size(px(22.))
                     .text_color(theme::accent()),
             )
+            .into_any_element()
     }
 
     fn render_budget_indicator(&self) -> AnyElement {
@@ -3179,10 +3180,9 @@ impl Render for ChatView {
     }
 }
 
-fn back_icon_button(id: &'static str) -> Div {
+fn back_icon_button(id: &'static str) -> gpui_kit::Stateful<Div> {
     div()
         .id(id)
-        .test_support()
         .w(px(34.))
         .h(px(34.))
         .flex_shrink_0()
