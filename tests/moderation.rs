@@ -150,11 +150,12 @@ fn moderation_action_roundtrips_and_enforces_tier_and_country_rules() {
         (2, ModerationTargetKind::RoomId),
         (3, ModerationTargetKind::Pubkey),
         (4, ModerationTargetKind::AssetHash),
+        (5, ModerationTargetKind::Custom),
     ] {
         assert_eq!(ModerationTargetKind::from_u8(raw), Some(kind));
         assert_eq!(kind.as_u8(), raw);
     }
-    assert_eq!(ModerationTargetKind::from_u8(5), None);
+    assert_eq!(ModerationTargetKind::from_u8(6), None);
 
     let hard = ModerationAction {
         target_kind: ModerationTargetKind::AssetHash,
