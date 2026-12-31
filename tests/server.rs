@@ -4137,14 +4137,19 @@ mod hardening_guards {
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
                 let mut echoed = false;
-                for _ in 0..8 {
-                    if let Some(frame) = client.recv_frame().unwrap() {
-                        if frame.frame_type == toloo::transport::tunnel::TUNNEL_FRAME_STREAM_DATA
-                            && frame.payload == b"echo-me"
-                        {
-                            echoed = true;
-                            break;
+                for _ in 0..64 {
+                    match client.recv_frame() {
+                        Ok(Some(frame)) => {
+                            if frame.frame_type
+                                == toloo::transport::tunnel::TUNNEL_FRAME_STREAM_DATA
+                                && frame.payload == b"echo-me"
+                            {
+                                echoed = true;
+                                break;
+                            }
                         }
+                        Ok(None) => break,
+                        Err(_) => break,
                     }
                 }
                 assert!(echoed, "winner stream did not echo data");
