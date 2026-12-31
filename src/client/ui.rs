@@ -564,7 +564,6 @@ impl ChatView {
         };
         div()
             .id("mobile-sidebar-toggle")
-            .test_support()
             .w(px(36.))
             .h(px(36.))
             .flex_shrink_0()
