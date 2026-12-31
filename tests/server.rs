@@ -3827,7 +3827,7 @@ mod hardening_guards {
     use toloo::api::{ApiMessage, encode_message, parse_idempotent_flight1_payload};
     use toloo::protocol::envelope::{EventHeader, build_depth1_envelope};
     use toloo::protocol::types::TYPE_MESSAGE;
-    use toloo::server::proxy::serve_proxy_websocket_at;
+    use toloo::server::proxy::{serve_proxy_native_tcp_at, serve_proxy_websocket_at};
     use toloo::server::{PoolError, ProxyPolicy, ProxyUdpRouter, StoragePool, TieredConfig};
     use toloo::transport::proxy_dial::{
         PROXY_TARGET_STEALTH_TCP, PROXY_TARGET_STEALTH_UDP, ProxyDialHeader, ProxyReplayGuard,
@@ -4194,6 +4194,79 @@ mod hardening_guards {
             resolve_target_spec(3, "localhost", 80, false),
             Err(toloo::transport::ProxyDialError::PrivateTarget)
         ));
+    }
+
+    #[test]
+    fn mode1_mux_works_over_native_stealth_tcp_with_chachapoly_cipher() {
+        let target = spawn_probe_target();
+        let proxy_cfg = RelayConfig::generate("127.0.0.1", 9443).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let proxy_cfg_thread = proxy_cfg.clone();
+        let mut native_policy = policy(128);
+        native_policy.cipher = CipherMode::ChaChaPoly;
+        let proxy_thread = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut replay = ProxyReplayGuard::new();
+            let _ = serve_proxy_native_tcp_at(
+                stream,
+                &proxy_cfg_thread,
+                &native_policy,
+                &mut replay,
+                now_ms(),
+            );
+        });
+        let stream = TcpStream::connect(proxy_addr).unwrap();
+        let mut client = ProxyTunnelClient::connect_native_tcp(
+            stream,
+            &proxy_cfg,
+            CipherMode::ChaChaPoly,
+            &[0x42; 32],
+            7,
+            &[],
+        )
+        .unwrap();
+        let opens: Vec<(u16, ProxyDialOpen)> = (1..=4u16)
+            .map(|stream_id| {
+                (
+                    stream_id,
+                    ProxyDialOpen::new(
+                        PROXY_TARGET_STEALTH_TCP,
+                        [0x55; 32],
+                        target.addr.port(),
+                        "127.0.0.1",
+                        b"probe-flight-one".to_vec(),
+                    ),
+                )
+            })
+            .collect();
+        let winners = race_proxy_probes(&mut client, opens, 1, 5000).unwrap();
+        assert_eq!(winners.len(), 1);
+        assert_eq!(winners[0].first_flight2.len(), 32);
+        client
+            .send_stream_data(winners[0].stream_id, b"native-echo".to_vec())
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut echoed = false;
+        for _ in 0..32 {
+            match client.recv_frame() {
+                Ok(Some(frame)) => {
+                    if frame.frame_type == toloo::transport::tunnel::TUNNEL_FRAME_STREAM_DATA
+                        && frame.payload == b"native-echo"
+                    {
+                        echoed = true;
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(echoed, "native mode1 stream did not echo");
+        drop(client);
+        let _ = proxy_thread.join();
+        let _ = target;
     }
 
     #[test]

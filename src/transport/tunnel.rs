@@ -397,11 +397,11 @@ impl TunnelWriter {
                 client,
                 cipher,
             } => {
-                let sealed = cipher.seal(&plain)?;
-                let encoded = encode_ws_frame(*client, 0x2, &sealed)?;
                 let mut stream = stream
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let sealed = cipher.seal(&plain)?;
+                let encoded = encode_ws_frame(*client, 0x2, &sealed)?;
                 stream.write_all(&encoded)?;
                 stream.flush()?;
             }
@@ -411,13 +411,13 @@ impl TunnelWriter {
                 magic,
                 cipher,
             } => {
+                let mut stream = stream
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let sealed = cipher.seal(&plain)?;
                 let mut packet = Vec::with_capacity(4 + sealed.len());
                 packet.extend_from_slice(&magic[MAGIC_DATA].to_le_bytes());
                 packet.extend_from_slice(&sealed);
-                let mut stream = stream
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 write_tcp_packet(&mut stream, &packet, *mask)?;
             }
         }
