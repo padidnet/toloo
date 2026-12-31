@@ -121,10 +121,10 @@ simulator builds remain available locally.
 
 Android release APKs are signed with the committed test-only keystore
 `mobile/android/test-signing.p12` (PKCS#12 alias `toloo-test`), so every
-v0.5.3+ release uses the same certificate and installs as an in-place update.
+v0.5.4+ release uses the same certificate and installs as an in-place update.
 Earlier v0.4.x/v0.5.0/v0.5.1 APKs were signed with a fresh per-runner debug key;
 devices with one of those installed must uninstall it once before installing
-v0.5.3 or newer. This key is public test material, not a production signing key.
+v0.5.4 or newer. This key is public test material, not a production signing key.
 
 ## Hard-coded DE test relay bootstrap
 
@@ -347,18 +347,18 @@ Release gates in `tests/performance.rs` fail if average scroll frames exceed 4 m
 Pushing a `v*` tag runs `.github/workflows/release.yml`. The workflow builds and packages release binaries for Linux x86_64, Android arm64 (test-signed APK), iOS arm64 (unsigned IPA), macOS x86_64 (runs on Apple Silicon via Rosetta 2), and Windows x86_64. As soon as the Linux build finishes, `publish-linux` creates (or updates) the GitHub release with the Linux archive and generated release notes, and the `sync-arch-package` job immediately updates the Arch package. Android publishes its unsigned APK to the same release; iOS, macOS, and Windows run in parallel as best-effort extras. If an extra fails or gets cancelled due to runner pressure, the Linux release and Arch package still complete:
 
 ```bash
-git tag v0.5.3
-git push origin v0.5.3
+git tag v0.5.4
+git push origin v0.5.4
 ```
 
-Expected assets for `v0.5.3`: `toloo-v0.5.3-linux-x86_64.tar.gz`, `toloo-v0.5.3-android-arm64.apk`, `toloo-v0.5.3-ios-arm64-unsigned.ipa`, `toloo-v0.5.3-macos-x86_64.tar.gz`, `toloo-v0.5.3-windows-x86_64.zip`, and the static `toloo-server-v0.5.3-linux-x86_64-musl.tar.gz`.
+Expected assets for `v0.5.4`: `toloo-v0.5.4-linux-x86_64.tar.gz`, `toloo-v0.5.4-android-arm64.apk`, `toloo-v0.5.4-ios-arm64-unsigned.ipa`, `toloo-v0.5.4-macos-x86_64.tar.gz`, `toloo-v0.5.4-windows-x86_64.zip`, and the static `toloo-server-v0.5.4-linux-x86_64-musl.tar.gz`.
 
 Manual releases can be started from the Actions tab (`Release` → `Run workflow`) or with `gh`. The `tag` input is created automatically by GitHub if it does not exist, and individual targets can be enabled or disabled:
 
 ```bash
-# Linux + Android test release: creates v0.5.3, publishes both artifacts and updates Arch package
+# Linux + Android test release: creates v0.5.4, publishes both artifacts and updates Arch package
 gh workflow run release.yml \
-  -f tag=v0.5.3 -f linux=true -f android=true -f ios=true \
+  -f tag=v0.5.4 -f linux=true -f android=true -f ios=true \
   -f macos=false -f windows=false -f server=true
 ```
 

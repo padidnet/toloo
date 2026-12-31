@@ -5,7 +5,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1157,28 +1157,11 @@ fn run_udp_loop(shared: Arc<Shared>, socket: UdpSocket) {
 }
 
 fn run_tcp_loop(shared: Arc<Shared>, listener: TcpListener, workers: usize) {
-    let workers = workers.clamp(1, 32);
-    let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(256);
-    let rx = Arc::new(Mutex::new(rx));
-    for index in 0..workers {
-        let shared = shared.clone();
-        let rx = rx.clone();
-        let _ = thread::Builder::new()
-            .name(format!("toloo-tcp-{index}"))
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                loop {
-                    let stream = {
-                        let receiver = rx.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        receiver.recv()
-                    };
-                    match stream {
-                        Ok(stream) => handle_tcp_connection(shared.clone(), stream),
-                        Err(_) => break,
-                    }
-                }
-            });
-    }
+    // Long-lived chat sessions each need a blocking reader, so spawn a
+    // lightweight connection thread instead of pinning them to the small
+    // handshake worker pool. Keep a generous cap to bound resource use.
+    let max_connections = workers.clamp(1, 32).saturating_mul(64).max(64);
+    let active_connections = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming().flatten() {
         {
             let mut stats = shared
@@ -1187,14 +1170,30 @@ fn run_tcp_loop(shared: Arc<Shared>, listener: TcpListener, workers: usize) {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             stats.tcp_connections += 1;
         }
-        if tx.send(stream).is_err() {
-            break;
+        if active_connections.load(Ordering::Relaxed) >= max_connections {
+            increment_dropped(&shared);
+            continue;
+        }
+        active_connections.fetch_add(1, Ordering::Relaxed);
+        let shared = shared.clone();
+        let active_connections = active_connections.clone();
+        let spawned = thread::Builder::new()
+            .name("toloo-tcp-conn".to_owned())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                handle_tcp_connection(shared, stream);
+                active_connections.fetch_sub(1, Ordering::Relaxed);
+            });
+        if let Err(error) = spawned {
+            eprintln!("toloo-server: cannot spawn TCP connection worker: {error}");
+            active_connections.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
 
 fn handle_tcp_connection(shared: Arc<Shared>, mut stream: TcpStream) {
     let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let mut session: Option<TcpSession> = None;
     while let Ok(Some(packet)) = read_tcp_packet(&mut stream, shared.tcp_mask) {
         record_network(&shared, packet.len() as u64, 0, 1);

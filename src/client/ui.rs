@@ -1508,7 +1508,7 @@ impl ChatView {
                     } else {
                         theme::text_soft()
                     })
-                    .child(format!("# {}", summary.thread_name)),
+                    .child(summary.thread_name.clone()),
             )
             .child(
                 div()
@@ -2170,7 +2170,7 @@ impl ChatView {
                     meta,
                     avatar,
                     room_index,
-                    format!("# {}", channel.name),
+                    channel.name.to_owned(),
                     ProfileTarget::Room { room_index },
                     None,
                 )
@@ -2662,8 +2662,15 @@ impl ChatView {
                             ),
                     )
                     .when(has_text, |row| {
-                        row.child(self.render_budget_indicator())
-                            .child(self.render_send_button(cx))
+                        let row = if self.budget.ratio >= 0.80
+                            || self.budget.is_warning()
+                            || self.budget.is_exceeded()
+                        {
+                            row.child(self.render_budget_indicator())
+                        } else {
+                            row
+                        };
+                        row.child(self.render_send_button(cx))
                     }),
             )
     }
