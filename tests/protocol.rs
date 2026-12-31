@@ -2807,9 +2807,10 @@ mod final_hardening_protocol {
 }
 
 mod ws_outbound_client {
-    use toloo::transport::CipherMode as _;
     use toloo::transport::noise::*;
-    use toloo::transport::stealth::CipherMode;
+    use toloo::transport::stealth::{
+        CipherMode, FRAME_TYPE_DATA, FrameHeader, RelayConfig, RelayUri,
+    };
     use toloo::transport::ws_client::{WsNoiseClient, relay_ws_url};
     use toloo::transport::ws_codec::{encode_ws_frame_batch, ws_path_for};
 

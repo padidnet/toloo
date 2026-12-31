@@ -134,6 +134,7 @@ pub fn decode_ws_frame_batch(message: &[u8]) -> io::Result<Option<Vec<Vec<u8>>>>
     Ok(Some(frames))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn ws_client_key() -> Result<String, TransportError> {
     let mut nonce = [0u8; 16];
     getrandom::getrandom(&mut nonce)

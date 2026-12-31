@@ -8,6 +8,7 @@ mkdir -p web/src/generated
 cargo build \
   --locked \
   --release \
+  --lib \
   --target wasm32-unknown-unknown \
   --no-default-features \
   --features wasm
