@@ -133,6 +133,60 @@ jobs:
           target/x86_64-unknown-linux-musl/release/toloo-server --version > /tmp/server-musl-version.txt
           grep -q 'toloo-server ' /tmp/server-musl-version.txt
 
+  web:
+    name: WASM and SolidJS web build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm-web
+
+      - name: Cache wasm-bindgen CLI
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/wasm-bindgen
+          key: wasm-bindgen-cli-0.2.131-${{ runner.os }}
+
+      - name: Install wasm-bindgen CLI
+        run: |
+          if ! command -v wasm-bindgen >/dev/null 2>&1; then
+            cargo install wasm-bindgen-cli --version 0.2.131 --locked
+          fi
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build wasm bridge
+        run: ./scripts/build-wasm.sh
+
+      - name: Install web dependencies
+        run: npm ci --prefix web
+
+      - name: Build static SolidJS web app
+        run: npm run build --prefix web
+
+      - name: Upload web dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: toloo-web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 7
+
   performance:
     name: Release performance gate
     needs: quality

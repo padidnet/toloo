@@ -5,3 +5,6 @@
 *.swo
 .idea/
 .vscode/
+web/node_modules
+web/dist
+web/src/generated

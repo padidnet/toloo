@@ -2805,3 +2805,119 @@ mod final_hardening_protocol {
         );
     }
 }
+
+mod ws_outbound_client {
+    use toloo::transport::CipherMode as _;
+    use toloo::transport::noise::*;
+    use toloo::transport::stealth::CipherMode;
+    use toloo::transport::ws_client::{WsNoiseClient, relay_ws_url};
+    use toloo::transport::ws_codec::{encode_ws_frame_batch, ws_path_for};
+
+    #[test]
+    fn outbound_noise_ikpsk2_over_ws_handshake_and_frames_roundtrip() {
+        let cfg = RelayConfig::generate("relay.example", 443).unwrap();
+        let uri = cfg.invite_uri();
+        let relay_uri = RelayUri::parse(&uri).unwrap();
+        let path = ws_path_for(&cfg.public_key, &cfg.psk);
+        assert_eq!(
+            relay_ws_url(&relay_uri, None).unwrap(),
+            format!("wss://relay.example{path}")
+        );
+        assert_eq!(
+            relay_ws_url(&relay_uri, Some("ws://127.0.0.1:8080/")).unwrap(),
+            format!("ws://127.0.0.1:8080{path}")
+        );
+
+        let local_private = [0x33u8; 32];
+        let (mut client, first) =
+            WsNoiseClient::connect(&uri, None, &local_private, 42, b"hello").unwrap();
+        assert_eq!(client.ws_path(), path);
+        assert_eq!(client.cipher(), CipherMode::ChaChaPoly);
+        assert!(!client.is_established());
+
+        let mut responder =
+            build_responder_with_cipher(&cfg.private_key, &cfg.psk, CipherMode::ChaChaPoly)
+                .unwrap();
+        let (device_id, initial) =
+            read_ws_handshake_init_with_payload(&mut responder, &first).unwrap();
+        assert_eq!(device_id, 42);
+        assert_eq!(initial, b"hello");
+        let response = write_ws_handshake_response(&mut responder, 1_800_000_000).unwrap();
+        assert_eq!(
+            client.accept_handshake_response(&response).unwrap(),
+            1_800_000_000
+        );
+        assert!(client.is_established());
+        assert!(client.accept_handshake_response(&response).is_err());
+        let mut server_transport = responder.into_transport_mode().unwrap();
+
+        let client_frame = client.seal_frame(FRAME_TYPE_DATA, 0, b"api-hello").unwrap();
+        let (header, payload) = read_ws_data_frame_with_cipher(
+            CipherMode::ChaChaPoly,
+            &mut server_transport,
+            &client_frame,
+        )
+        .unwrap();
+        assert_eq!(header.frame_type, FRAME_TYPE_DATA);
+        assert_eq!(header.stream_id, 0);
+        assert_eq!(payload, b"api-hello");
+
+        let header1 = FrameHeader {
+            frame_type: FRAME_TYPE_DATA,
+            stream_id: 0,
+            payload_len: 3,
+            flags: 0,
+            reserved: 0,
+        };
+        let header2 = FrameHeader {
+            frame_type: FRAME_TYPE_DATA,
+            stream_id: 0,
+            payload_len: 4,
+            flags: 0,
+            reserved: 0,
+        };
+        let f1 = write_ws_data_frame_with_cipher(
+            CipherMode::ChaChaPoly,
+            &mut server_transport,
+            &header1,
+            b"one",
+        )
+        .unwrap();
+        let f2 = write_ws_data_frame_with_cipher(
+            CipherMode::ChaChaPoly,
+            &mut server_transport,
+            &header2,
+            b"two!",
+        )
+        .unwrap();
+        let batch = encode_ws_frame_batch(&[&f1, &f2]).unwrap().unwrap();
+        let frames = client.open_message(&batch).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].1, b"one");
+        assert_eq!(frames[1].1, b"two!");
+
+        // A second handshake instance exercises CipherMode::None and ws URL
+        // override validation.
+        let none_cfg = RelayConfig::generate("relay.example", 8443).unwrap();
+        let none_uri = none_cfg.invite_uri_with_cipher(CipherMode::None);
+        let parsed_none = RelayUri::parse(&none_uri).unwrap();
+        assert_eq!(
+            relay_ws_url(&parsed_none, None).unwrap(),
+            format!(
+                "wss://relay.example:8443{}",
+                ws_path_for(&none_cfg.public_key, &none_cfg.psk)
+            )
+        );
+        assert!(relay_ws_url(&parsed_none, Some("https://bad.example")).is_err());
+        let (mut none_client, _) = WsNoiseClient::connect(
+            &none_uri,
+            Some("ws://localhost:9000"),
+            &local_private,
+            7,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(none_client.cipher(), CipherMode::None);
+        assert!(none_client.seal_frame(FRAME_TYPE_DATA, 0, b"x").is_err());
+    }
+}

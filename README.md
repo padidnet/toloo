@@ -27,6 +27,46 @@ The client starts with no data by default; pass `--mock` to launch the standalon
 - **RTL-aware bubbles.** First-strong-character detection decides message direction; RTL bodies are right-aligned inside bubbles and shaped by GPUI's text system.
 - **IME-safe composition.** Composer composition text is handled by `InputState`; preedit remains local to the composer and only a committed message on `Enter` or **Send** appends to the room.
 
+## WebAssembly + SolidJS web client
+
+The static web client lives in `web/` and mirrors the GPUI desktop style and
+interaction model one-to-one: the same dark palette, 312 px sidebar, 78 px
+room rows, 76 px header, bubble treatment, selection toolbar, context menu,
+composer byte-budget ring, Spark wallet strip, badges, and virtualized-feeling
+150-room / 30-language deterministic mock corpus. Responsive breakpoints adapt
+the same layout for desktop (`>= 1200 px`), tablet (`768–1199 px`), and phone
+(`<= 767 px`) with a slide-in room drawer and compact single-column chat.
+
+Outbound relay connectivity uses the Rust/wasm32 **Noise_IKpsk2-over-WebSocket**
+transport bridge:
+
+- `src/transport/ws_client.rs` is a sans-IO outbound state machine shared by
+  native and wasm32 targets. It derives the canonical `/ws/<blake3(pk||psk)>`
+  path, sends Noise_IKpsk2 Flight 1 in the first WS binary message, validates
+  Flight 2, and seals/opens multiplexed `FrameHeader` frames (including server
+  `0xFE` coalesced batches).
+- `src/wasm.rs` exports a wasm-bindgen `WasmNoiseWsSession` bridge plus seed/
+  identity helpers, canonical API `Hello`/message encoding, and ThumbHash
+  preview decoding.
+- `web/src/lib/relay.ts` owns the browser `WebSocket` and drives the Rust
+  session; the web app's Relay panel opens the socket, performs the handshake,
+  sends the canonical API `Hello`, logs encrypted API traffic, and exposes the
+  viewer identity/budget controls used by the mock UI.
+
+The wasm feature is target-isolated from native update/TCP/UDP/proxy and
+server-only dependencies; `protocol` and `transport` remain free of GPUI/OS
+dependencies and the server-only builds remain unchanged.
+
+```bash
+# One-shot static web build (requires wasm-bindgen CLI 0.2.131 + Node 22)
+./scripts/build-web.sh
+
+# Individual steps
+./scripts/build-wasm.sh
+cd web && npm ci && npm run build
+# Static output: web/dist/
+```
+
 ## Run
 
 Requirements: a recent stable Rust toolchain and the GPUI native dependencies for your platform (on Debian/Ubuntu: `build-essential`, `pkg-config`, `libfontconfig-dev`, `libwayland-dev`, `libx11-xcb-dev`, `libxcb-randr0-dev`, `libxcb-xfixes0-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`).
@@ -132,6 +172,7 @@ src/
 ├── bin/
 │   ├── toloo.rs            # GPUI client binary (required-features = ["client"])
 │   └── toloo-server.rs     # Relay daemon with keygen/uri subcommands and --tui
+├── wasm.rs                 # wasm-bindgen bridge for outbound Noise WS + protocol helpers
 ├── client/                 # Feature-gated GPUI client
 │   ├── mod.rs
 │   ├── theme.rs
@@ -162,6 +203,9 @@ src/
 | `tests/server.rs` | Storage pool/index/snapshot, monotonic lifecycle/HardBan wipe, room rotation/channel/scope/pin state machine, trust/status/report/moderation, and session router/device-slot/alias tests. |
 | `tests/chat_view.rs` | Headless GPUI interaction, selection, budget, empty-state, standalone/captioned media, badge-expiry projection, IME, virtualization, and scroll tests. |
 | `tests/performance.rs` | Headless frame-budget benchmarks for scroll, room switch, and send. |
+| `web/` | Static SolidJS + Vite web client (responsive desktop/tablet/phone copy of GPUI). |
+| `scripts/build-wasm.sh` | Builds the wasm32 `wasm` feature and runs `wasm-bindgen --target web`. |
+| `scripts/build-web.sh` | Builds wasm + static web bundle into `web/dist/`. |
 
 ## Design notes
 

@@ -15,10 +15,14 @@ pub mod api;
 pub mod config;
 pub mod protocol;
 pub mod transport;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod update;
 
-#[cfg(feature = "client")]
+#[cfg(all(feature = "client", not(target_arch = "wasm32")))]
 pub mod client;
 
-#[cfg(feature = "server")]
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod server;
+
+#[cfg(all(feature = "wasm", target_arch = "wasm32"))]
+pub mod wasm;

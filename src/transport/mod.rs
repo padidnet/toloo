@@ -6,8 +6,9 @@
 //! opaque payloads and does not depend on the data protocol (`protocol`) or
 //! the relay API (`api`).
 //!
-//! Transport upgrades are versioned independently from Toloo Protocol data
-//! upgrades.
+//! The sans-IO Noise-over-WebSocket outbound client (`ws_client`) compiles on
+//! both native and wasm32 targets. Native TCP/UDP/proxy modules are gated off
+//! on wasm32.
 
 /// Branded name of the transport layer.
 pub const TOLOO_TRANSPORT_NAME: &str = "Toloo Stealth Transport";
@@ -16,12 +17,19 @@ pub const TOLOO_TRANSPORT_VERSION: u16 = 1;
 
 pub mod noise;
 pub mod path;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod proxy;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod proxy_dial;
 pub mod stealth;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod tcp;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod tunnel;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod ws;
+pub mod ws_client;
+pub mod ws_codec;
 
 pub use noise::{
     DataPacketBuffer, MAX_FLIGHT1_PAYLOAD_BYTES, NOISE_PATTERN, NOISE_TAG_LEN, TransportError,
@@ -39,10 +47,12 @@ pub use path::{
     PATH_COOLDOWN_BACKOFF_SECS, PATH_ENTRY_LEN, PATH_HOT_RESUME_SECS, PATH_KEY_LEN,
     PATH_PRUNE_AGE_SECS, PathKey, PathScoreEntry, PathScoreError, PathScoreTable,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use proxy::{
     ProxyEndpoint, ProxyError, ProxyList, ProxyScheme, connect_proxy_target,
     encode_http_connect_request, encode_socks5_ip_request, encode_socks5_remote_request,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use proxy_dial::{
     MAX_PROXY_DIAL_INNER_BYTES, MAX_PROXY_DIAL_PAD_BYTES, PROXY_ADDR_DOMAIN, PROXY_ADDR_IPV4,
     PROXY_ADDR_IPV6, PROXY_CLOCK_SKEW_MS, PROXY_DIAL_VERSION, PROXY_NOISE_PATTERN,
@@ -59,14 +69,19 @@ pub use stealth::{
     RelayUri, ReplayFilter, ResumeBody, SYNC_SLICE_LEN, StealthConfig, StealthError, SyncSlice,
     TolooUri, UriTransport, decode_b64url, encode_b64url,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use tcp::{MAX_TCP_PACKET_BYTES, read_tcp_packet, tcp_length_mask, write_tcp_packet};
+#[cfg(not(target_arch = "wasm32"))]
 pub use tunnel::{
     MAX_TUNNEL_DIAL_INNER_BYTES, PROXY_WS_MODE_SPLICE, PROXY_WS_MODE_TUNNEL, ProbeWinner,
     ProxyDialOpen, ProxyTunnelClient, TUNNEL_FRAME_PROXY_DIAL, TUNNEL_FRAME_STREAM_CLOSE,
     TUNNEL_FRAME_STREAM_DATA, TunnelCipher, TunnelError, TunnelFrame, TunnelWriter,
     proxy_dial_header_from_open, race_proxy_probes, read_native_tunnel_frame, read_ws_tunnel_frame,
 };
-pub use ws::{
-    MAX_WS_COALESCED_FRAMES, WS_PING_INTERVAL_SECS, WebSocket, decode_ws_frame_batch,
-    encode_ws_frame, encode_ws_frame_batch, ws_accept_key, ws_path_for,
+#[cfg(not(target_arch = "wasm32"))]
+pub use ws::{WS_PING_INTERVAL_SECS, WebSocket};
+pub use ws_client::{WsClientError, WsNoiseClient, relay_ws_url};
+pub use ws_codec::{
+    MAX_WS_COALESCED_FRAMES, decode_ws_frame_batch, encode_ws_frame, encode_ws_frame_batch,
+    ws_accept_key, ws_path_for,
 };

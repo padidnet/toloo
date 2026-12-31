@@ -145,16 +145,39 @@ pub const ZSTD_DICTIONARY_SIZE: usize = 4096;
 pub static ZSTD_DICTIONARY: &[u8; ZSTD_DICTIONARY_SIZE] = include_bytes!("zstd_dict.bin");
 
 /// Compress bytes with the compiled-in 4 KiB zstd dictionary.
+#[cfg(feature = "compression")]
 pub fn compress_with_dictionary(input: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut compressor = zstd::bulk::Compressor::with_dictionary(3, ZSTD_DICTIONARY)?;
     compressor.compress(input)
 }
 
+/// Compression stub when the native `compression` feature is disabled.
+#[cfg(not(feature = "compression"))]
+pub fn compress_with_dictionary(_input: &[u8]) -> std::io::Result<Vec<u8>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "zstd compression is disabled in this build",
+    ))
+}
+
 /// Decompress bytes produced with [`compress_with_dictionary`].
+#[cfg(feature = "compression")]
 pub fn decompress_with_dictionary(
     input: &[u8],
     max_plaintext_bytes: usize,
 ) -> std::io::Result<Vec<u8>> {
     let mut decompressor = zstd::bulk::Decompressor::with_dictionary(ZSTD_DICTIONARY)?;
     decompressor.decompress(input, max_plaintext_bytes)
+}
+
+/// Decompression stub when the native `compression` feature is disabled.
+#[cfg(not(feature = "compression"))]
+pub fn decompress_with_dictionary(
+    _input: &[u8],
+    _max_plaintext_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "zstd decompression is disabled in this build",
+    ))
 }
