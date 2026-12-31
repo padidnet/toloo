@@ -858,7 +858,7 @@ fn standalone_sticker_message_with_empty_body_renders_media_without_empty_captio
     };
     cx.update(|cx| {
         view.update(cx, |view, cx| {
-            view.set_message_media(room_index, message_id, Some(media), Some(""), cx);
+            view.set_message_media(room_index, message_id, Some(media.clone()), Some(""), cx);
         });
     });
     cx.update_window(handle.into(), |_, window, cx| {
@@ -867,4 +867,49 @@ fn standalone_sticker_message_with_empty_body_renders_media_without_empty_captio
         assert!(window.try_find(("message-text", message_index)).is_none());
     })
     .unwrap();
+    // With a caption, both media and Text render in the same bubble.
+    cx.update(|cx| {
+        view.update(cx, |view, cx| {
+            view.set_message_media(
+                room_index,
+                message_id,
+                Some(media),
+                Some("caption text"),
+                cx,
+            );
+        });
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("message-media", message_index)).is_some());
+        assert!(window.try_find(("message-text", message_index)).is_some());
+    })
+    .unwrap();
+}
+
+#[test]
+fn profile_badge_projection_expires_gracefully_to_standard() {
+    use toloo::client::ui::effective_profile_badge;
+    use toloo::protocol::identity::IdentityKind;
+    use toloo::protocol::primitives::VerificationBadge;
+
+    let mut badge = VerificationBadge::default();
+    badge.has_issuer_sig = true;
+    badge.issued_at_ms = 100;
+    badge.expires_at_ms = 1_000;
+    badge.has_org_sig = true;
+    badge.affiliate_issued_at_ms = 200;
+    badge.affiliate_expires_at_ms = 800;
+    assert_eq!(
+        effective_profile_badge(IdentityKind::Personal, &badge, 500),
+        (IdentityKind::Personal, "affiliated")
+    );
+    assert_eq!(
+        effective_profile_badge(IdentityKind::Personal, &badge, 900),
+        (IdentityKind::Personal, "verified")
+    );
+    assert_eq!(
+        effective_profile_badge(IdentityKind::Personal, &badge, 1_001),
+        (IdentityKind::Standard, "standard")
+    );
 }

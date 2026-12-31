@@ -154,7 +154,20 @@ fn identity_drafts_and_issuer_cosigns_verify_and_encode() {
     personal.verify_user_signature().unwrap();
     personal.verify_issuer_signature(&IDENTITY_ISSUER).unwrap();
     personal.validate_at(issued + 1_000).unwrap();
-    assert_eq!(personal.validate_at(expires), Err(IdentityError::Expired));
+    assert!(personal.is_verified_at(issued + 1_000));
+    assert_eq!(
+        personal.effective_kind_at(issued + 1_000),
+        IdentityKind::Personal
+    );
+    // Graceful badge expiry: the Identity stays valid as Standard.
+    personal.validate_at(expires).unwrap();
+    assert!(personal.is_verified_at(expires));
+    personal.validate_at(expires + 1).unwrap();
+    assert!(!personal.is_verified_at(expires + 1));
+    assert_eq!(
+        personal.effective_kind_at(expires + 1),
+        IdentityKind::Standard
+    );
 
     let bytes = personal.encode().unwrap();
     assert_eq!(&bytes[..2], &TYPE_IDENTITY.to_le_bytes());
@@ -462,4 +475,112 @@ fn ad_sponsored_flag_preserves_message_rendering_and_filters_by_bit() {
     plain_header.flags = 0;
     let plain = build_depth1_envelope(&mut plain_header, &payload, &key, 0).unwrap();
     parse_validated_envelope(&plain, None).unwrap();
+}
+
+#[test]
+fn badge_domains_affiliate_issued_timestamp_and_revocation_are_enforced() {
+    use toloo::protocol::primitives::{badge_affiliate_digest, badge_target_id};
+    use toloo::protocol::types::{TYPE_DIRECTORY_CATALOG, TYPE_ROOM_META};
+
+    let issued = 1_800_000_000_000u64;
+    let issuer = issuer_key();
+    let issuer_pk = IDENTITY_ISSUER;
+    let org = org_key();
+    let member = member_key();
+    let parent_expires = issued + 3 * IDENTITY_YEAR_MS;
+
+    let mut org_record = draft(&org, 1, issued, IdentityKind::Organization, "acme");
+    org_record
+        .cosign_issuer(&issuer, parent_expires, 2)
+        .unwrap();
+
+    let mut member_record = draft(&member, 1, issued, IdentityKind::Standard, "bob");
+    member_record
+        .cosign_affiliation_at(&org, 1, issued + 100, parent_expires - 1_000)
+        .unwrap();
+
+    // target_id is stable across revisions/content because it binds type + signer.
+    let target = badge_target_id(TYPE_IDENTITY, &member.verifying_key().to_bytes());
+    assert_eq!(
+        target,
+        badge_target_id(TYPE_IDENTITY, &member.verifying_key().to_bytes())
+    );
+    assert_ne!(
+        target,
+        badge_target_id(TYPE_ROOM_META, &member.verifying_key().to_bytes())
+    );
+    let expected_affiliate_digest = badge_affiliate_digest(
+        TYPE_IDENTITY,
+        &member.verifying_key().to_bytes(),
+        &org.verifying_key().to_bytes(),
+        1,
+        issued + 100,
+        parent_expires - 1_000,
+    );
+    assert_eq!(
+        member_record.affiliate_sig_digest(&org.verifying_key().to_bytes()),
+        expected_affiliate_digest
+    );
+
+    // Cross-envelope-type replay of the same badge signature fails.
+    assert!(
+        member_record
+            .badge
+            .verify_affiliation(
+                TYPE_ROOM_META,
+                &member.verifying_key().to_bytes(),
+                Some(&org.verifying_key().to_bytes())
+            )
+            .is_err()
+    );
+    member_record
+        .badge
+        .verify_affiliation(
+            TYPE_IDENTITY,
+            &member.verifying_key().to_bytes(),
+            Some(&org.verifying_key().to_bytes()),
+        )
+        .unwrap();
+
+    // Updating profile/revision keeps the parent org affiliation valid.
+    let mut updated = draft(&member, 2, issued + 500, IdentityKind::Standard, "bob");
+    updated.profile.name = "Bob Updated".to_owned();
+    updated.sign_user(&member).unwrap();
+    updated.badge = member_record.badge.clone();
+    updated
+        .verify_org_signature(&org.verifying_key().to_bytes())
+        .unwrap();
+
+    // Only org_pk can set affiliate_issued_at_ms; tampering invalidates org_sig.
+    let mut tampered = member_record.clone();
+    tampered.badge.affiliate_issued_at_ms += 1;
+    assert_eq!(
+        tampered.verify_org_signature(&org.verifying_key().to_bytes()),
+        Err(IdentityError::InvalidSignature)
+    );
+
+    // Directory ingest accepts expired badges as Standard, not errors, and
+    // revocation immediately drops the verified projection.
+    let mut directory = IdentityDirectory::default();
+    let mut verified = draft(&user_key(), 1, issued, IdentityKind::Personal, "alice");
+    verified
+        .cosign_issuer(&issuer, issued + IDENTITY_YEAR_MS, 0)
+        .unwrap();
+    let verdict = directory
+        .ingest(verified.clone(), &issuer_pk, issued + 10)
+        .unwrap();
+    assert!(verdict.verified);
+    assert_eq!(verdict.kind, IdentityKind::Personal);
+    let expired_verdict = directory
+        .ingest(verified.clone(), &issuer_pk, issued + IDENTITY_YEAR_MS + 1)
+        .unwrap();
+    assert!(!expired_verdict.verified);
+    assert_eq!(expired_verdict.kind, IdentityKind::Standard);
+    assert!(directory.revoke_verification(&verified.subject_pk));
+    assert_eq!(
+        directory.effective_kind_at(&verified.subject_pk, issued + 10),
+        IdentityKind::Standard
+    );
+    let _ = TYPE_DIRECTORY_CATALOG;
+    let _ = TYPE_ROOM_META;
 }

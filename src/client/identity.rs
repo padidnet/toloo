@@ -67,7 +67,7 @@ impl ClientIdentity {
         encode_hex(&self.public_key)
     }
 
-    /// Lowercase hex X25519 encryption key used in `UserMeta`.
+    /// Lowercase hex X25519 encryption key used in unified Identity (`0x0101`).
     pub fn encryption_key_hex(&self) -> String {
         encode_hex(&self.encryption_key)
     }

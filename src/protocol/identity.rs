@@ -1,7 +1,7 @@
 //! Unified USER identity envelope (`0x0101`) on the 114-byte signed statement header.
 
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
@@ -9,7 +9,9 @@ use crate::protocol::asset::{ASSET_FORMAT_GENERIC, AssetSource};
 use crate::protocol::envelope::{
     ENVELOPE_SHELL_BYTES, STATEMENT_PREFIX_BYTES, statement_signature_digest,
 };
-use crate::protocol::primitives::{EntityProfile, PrimitiveError, VerificationBadge};
+use crate::protocol::primitives::{
+    EntityProfile, PrimitiveError, VerificationBadge, badge_affiliate_digest, badge_issuer_digest,
+};
 use crate::protocol::types::{EnvelopeClass, TYPE_IDENTITY, TypeId};
 
 /// Identity signed statement prefix size.
@@ -25,9 +27,7 @@ pub const IDENTITY_MAX_TERM_MS: u64 = 5 * IDENTITY_YEAR_MS;
 /// Maximum metadata entries.
 pub const MAX_IDENTITY_META_ENTRIES: usize = 255;
 
-const DOMAIN_ISSUER: &[u8] = b"toloo-identity-issuer-v1";
 const DOMAIN_ID: &[u8] = b"toloo-identity-id-v1";
-const DOMAIN_AFFILIATE: &[u8] = b"toloo-identity-affiliate-v1";
 
 /// Identity verification badge kinds carried in `Identity.kind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -254,8 +254,24 @@ impl IdentityRecord {
     pub fn affiliate_expires_at_ms(&self) -> u64 {
         self.badge.affiliate_expires_at_ms
     }
+    pub fn affiliate_issued_at_ms(&self) -> u64 {
+        self.badge.affiliate_issued_at_ms
+    }
+    pub fn is_verified_at(&self, now_ms: u64) -> bool {
+        self.badge.issuer_active_at(now_ms)
+    }
+    pub fn effective_kind_at(&self, now_ms: u64) -> IdentityKind {
+        if self.is_verified_at(now_ms) {
+            self.kind
+        } else {
+            IdentityKind::Standard
+        }
+    }
+    pub fn affiliation_active_at(&self, now_ms: u64) -> bool {
+        self.badge.org_active_at(now_ms)
+    }
 
-    fn encode_payload(&self) -> Result<Vec<u8>, IdentityError> {
+    fn encode_header_and_meta(&self) -> Result<Vec<u8>, IdentityError> {
         if self.handle.is_empty()
             || self.handle.len() > MAX_IDENTITY_HANDLE_BYTES
             || self
@@ -271,8 +287,6 @@ impl IdentityRecord {
             return Err(IdentityError::InvalidField("meta_count"));
         }
         let mut out = Vec::with_capacity(128);
-        out.push(self.kind.as_u8());
-        out.extend_from_slice(&self.badge.encode()?);
         out.push(self.handle.len() as u8);
         out.extend_from_slice(self.handle.as_bytes());
         out.extend_from_slice(&self.profile.encode()?);
@@ -290,6 +304,31 @@ impl IdentityRecord {
             out.extend_from_slice(&(value.len() as u16).to_le_bytes());
             out.extend_from_slice(value.as_bytes());
         }
+        Ok(out)
+    }
+
+    fn encode_payload_with_badge(
+        &self,
+        badge: &VerificationBadge,
+    ) -> Result<Vec<u8>, IdentityError> {
+        let rest = self.encode_header_and_meta()?;
+        let mut out = Vec::with_capacity(1 + 230 + rest.len());
+        out.push(self.kind.as_u8());
+        out.extend_from_slice(&badge.encode()?);
+        out.extend_from_slice(&rest);
+        Ok(out)
+    }
+
+    fn encode_payload(&self) -> Result<Vec<u8>, IdentityError> {
+        self.encode_payload_with_badge(&self.badge)
+    }
+
+    /// Envelope body with the badge block omitted (universal badge issuer scope).
+    fn encode_body_without_badge(&self) -> Result<Vec<u8>, IdentityError> {
+        let rest = self.encode_header_and_meta()?;
+        let mut out = Vec::with_capacity(1 + rest.len());
+        out.push(self.kind.as_u8());
+        out.extend_from_slice(&rest);
         Ok(out)
     }
 
@@ -388,20 +427,16 @@ impl IdentityRecord {
             if !self.kind.can_affiliate() && self.badge.max_affiliates != 0 {
                 return Err(IdentityError::InvalidField("max_affiliates"));
             }
-        } else {
-            if self.badge.expires_at_ms != 0 || self.badge.max_affiliates != 0 {
-                return Err(IdentityError::InvalidField("issuer fields on draft"));
-            }
+        } else if self.badge.expires_at_ms != 0 || self.badge.max_affiliates != 0 {
+            return Err(IdentityError::InvalidField("issuer fields on draft"));
         }
         Ok(())
     }
 
-    pub fn validate_at(&self, now_ms: u64) -> Result<(), IdentityError> {
-        self.validate_static()?;
-        if self.has_issuer() && self.badge.expires_at_ms <= now_ms {
-            return Err(IdentityError::Expired);
-        }
-        Ok(())
+    /// Structural validation only; expired badges remain valid as Standard
+    /// (graceful badge expiry) and are projected by `effective_kind_at`.
+    pub fn validate_at(&self, _now_ms: u64) -> Result<(), IdentityError> {
+        self.validate_static()
     }
 
     fn content_id_with_payload(&self, payload: &[u8]) -> [u8; 32] {
@@ -416,9 +451,7 @@ impl IdentityRecord {
     }
 
     fn payload_for_user_signature(&self) -> Result<Vec<u8>, IdentityError> {
-        let mut zeroed = self.clone();
-        zeroed.badge = VerificationBadge::default();
-        zeroed.encode_payload()
+        self.encode_payload_with_badge(&VerificationBadge::default())
     }
 
     /// Digest signed by the subject (Depth 1 statement signature).
@@ -436,17 +469,14 @@ impl IdentityRecord {
     }
 
     pub fn issuer_sig_digest(&self) -> [u8; 32] {
-        let payload = self.payload_for_user_signature().unwrap_or_default();
-        let content = self.content_id_with_payload(&payload);
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(DOMAIN_ISSUER);
-        hasher.update(&content);
-        hasher.update(&self.user_sig);
-        hasher.update(&self.badge.issuer_pk);
-        hasher.update(&self.badge.issued_at_ms.to_le_bytes());
-        hasher.update(&self.badge.expires_at_ms.to_le_bytes());
-        hasher.update(&self.badge.max_affiliates.to_le_bytes());
-        *hasher.finalize().as_bytes()
+        let body = self.encode_body_without_badge().unwrap_or_default();
+        badge_issuer_digest(
+            TYPE_IDENTITY,
+            &self.subject_pk,
+            self.sequence,
+            &body,
+            &self.badge,
+        )
     }
 
     pub fn identity_id(&self) -> [u8; 32] {
@@ -466,13 +496,14 @@ impl IdentityRecord {
     }
 
     pub fn affiliate_sig_digest(&self, parent_pk: &[u8; 32]) -> [u8; 32] {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(DOMAIN_AFFILIATE);
-        hasher.update(&self.identity_id());
-        hasher.update(parent_pk);
-        hasher.update(&self.badge.affiliate_slot.to_le_bytes());
-        hasher.update(&self.badge.affiliate_expires_at_ms.to_le_bytes());
-        *hasher.finalize().as_bytes()
+        badge_affiliate_digest(
+            TYPE_IDENTITY,
+            &self.subject_pk,
+            parent_pk,
+            self.badge.affiliate_slot,
+            self.badge.affiliate_issued_at_ms,
+            self.badge.affiliate_expires_at_ms,
+        )
     }
 
     pub fn sign_user(&mut self, subject_key: &SigningKey) -> Result<(), IdentityError> {
@@ -509,13 +540,17 @@ impl IdentityRecord {
         if !self.kind.can_affiliate() && max_affiliates != 0 {
             return Err(IdentityError::InvalidField("max_affiliates"));
         }
-        self.badge.has_issuer_sig = true;
-        self.badge.issued_at_ms = self.issued_at_ms;
-        self.badge.expires_at_ms = expires_at_ms;
-        self.badge.max_affiliates = max_affiliates;
-        self.badge.issuer_pk = issuer_key.verifying_key().to_bytes();
-        let digest = self.issuer_sig_digest();
-        self.badge.issuer_sig = issuer_key.sign(&digest).to_bytes();
+        let body = self.encode_body_without_badge()?;
+        self.badge.sign_issuer(
+            TYPE_IDENTITY,
+            &self.subject_pk,
+            self.sequence,
+            &body,
+            issuer_key,
+            self.issued_at_ms,
+            expires_at_ms,
+            max_affiliates,
+        )?;
         self.validate_static()
     }
 
@@ -525,6 +560,21 @@ impl IdentityRecord {
         affiliate_slot: u16,
         affiliate_expires_at_ms: u64,
     ) -> Result<(), IdentityError> {
+        self.cosign_affiliation_at(
+            parent_key,
+            affiliate_slot,
+            self.issued_at_ms,
+            affiliate_expires_at_ms,
+        )
+    }
+
+    pub fn cosign_affiliation_at(
+        &mut self,
+        parent_key: &SigningKey,
+        affiliate_slot: u16,
+        affiliate_issued_at_ms: u64,
+        affiliate_expires_at_ms: u64,
+    ) -> Result<(), IdentityError> {
         if self.has_affiliation() || self.badge.affiliate_expires_at_ms != 0 {
             return Err(IdentityError::InvalidField("already affiliated"));
         }
@@ -532,15 +582,17 @@ impl IdentityRecord {
         if self.has_issuer() {
             self.verify_issuer_signature(&self.badge.issuer_pk)?;
         }
-        if affiliate_expires_at_ms == 0 {
-            return Err(IdentityError::InvalidField("affiliate_expires_at_ms"));
+        if affiliate_issued_at_ms == 0 || affiliate_expires_at_ms <= affiliate_issued_at_ms {
+            return Err(IdentityError::InvalidField("affiliate term"));
         }
-        self.badge.has_org_sig = true;
-        self.badge.org_pk = parent_key.verifying_key().to_bytes();
-        self.badge.affiliate_slot = affiliate_slot;
-        self.badge.affiliate_expires_at_ms = affiliate_expires_at_ms;
-        let digest = self.affiliate_sig_digest(&self.badge.org_pk);
-        self.badge.org_sig = parent_key.sign(&digest).to_bytes();
+        self.badge.sign_affiliation(
+            TYPE_IDENTITY,
+            &self.subject_pk,
+            parent_key,
+            affiliate_slot,
+            affiliate_issued_at_ms,
+            affiliate_expires_at_ms,
+        )?;
         self.validate_static()
     }
 
@@ -556,10 +608,17 @@ impl IdentityRecord {
         if !self.has_issuer() || self.badge.issuer_pk != *expected_issuer {
             return Err(IdentityError::InvalidIssuer);
         }
-        let key =
-            VerifyingKey::from_bytes(expected_issuer).map_err(|_| IdentityError::InvalidIssuer)?;
-        let signature = Signature::from_bytes(&self.badge.issuer_sig);
-        key.verify_strict(&self.issuer_sig_digest(), &signature)
+        let body = self
+            .encode_body_without_badge()
+            .map_err(|_| IdentityError::InvalidIssuer)?;
+        self.badge
+            .verify_issuer(
+                TYPE_IDENTITY,
+                &self.subject_pk,
+                self.sequence,
+                &body,
+                Some(expected_issuer),
+            )
             .map_err(|_| IdentityError::InvalidIssuer)
     }
 
@@ -567,10 +626,8 @@ impl IdentityRecord {
         if !self.has_affiliation() || self.badge.org_pk != *parent_pk {
             return Err(IdentityError::InvalidSignature);
         }
-        let key =
-            VerifyingKey::from_bytes(parent_pk).map_err(|_| IdentityError::InvalidSignature)?;
-        let signature = Signature::from_bytes(&self.badge.org_sig);
-        key.verify_strict(&self.affiliate_sig_digest(parent_pk), &signature)
+        self.badge
+            .verify_affiliation(TYPE_IDENTITY, &self.subject_pk, Some(parent_pk))
             .map_err(|_| IdentityError::InvalidSignature)
     }
 
@@ -641,6 +698,7 @@ pub struct IdentityDirectory {
     identities: BTreeMap<[u8; 32], IdentityRecord>,
     slots: BTreeMap<([u8; 32], u16), AffiliationRecord>,
     member_slot: BTreeMap<[u8; 32], ([u8; 32], u16)>,
+    revoked: BTreeSet<[u8; 32]>,
 }
 
 impl IdentityDirectory {
@@ -652,10 +710,10 @@ impl IdentityDirectory {
     ) -> Result<IdentityVerdict, IdentityError> {
         record.validate_at(now_ms)?;
         record.verify_user_signature()?;
-        let verified = record.has_issuer();
-        if verified {
+        if record.has_issuer() {
             record.verify_issuer_signature(identity_issuer)?;
         }
+        let verified = record.is_verified_at(now_ms) && !self.revoked.contains(&record.subject_pk);
         if let Some(existing) = self.identities.get(&record.subject_pk) {
             if record.sequence < existing.sequence {
                 return Err(IdentityError::StaleSequence);
@@ -673,6 +731,8 @@ impl IdentityDirectory {
             if !parent.has_issuer()
                 || parent.verify_issuer_signature(identity_issuer).is_err()
                 || !parent.kind.can_affiliate()
+                || !parent.is_verified_at(now_ms)
+                || self.revoked.contains(&parent.subject_pk)
             {
                 return Err(IdentityError::InvalidParentKind);
             }
@@ -682,15 +742,12 @@ impl IdentityDirectory {
             if record.badge.affiliate_expires_at_ms > parent.badge.expires_at_ms {
                 return Err(IdentityError::AffiliateExpiresAfterParent);
             }
-            if record.badge.affiliate_expires_at_ms <= now_ms {
-                return Err(IdentityError::AffiliateExpired);
-            }
             record.verify_org_signature(&parent.subject_pk)?;
             let slot_key = (record.badge.org_pk, record.badge.affiliate_slot);
             if let Some(existing) = self.slots.get(&slot_key)
                 && existing.member_pk != record.subject_pk
             {
-                if record.issued_at_ms <= existing.issued_at_ms {
+                if record.badge.affiliate_issued_at_ms <= existing.issued_at_ms {
                     return Err(IdentityError::SlotConflict);
                 }
                 let old_member = existing.member_pk;
@@ -712,7 +769,7 @@ impl IdentityDirectory {
                 slot: record.badge.affiliate_slot,
                 member_pk: record.subject_pk,
                 expires_at_ms: record.badge.affiliate_expires_at_ms,
-                issued_at_ms: record.issued_at_ms,
+                issued_at_ms: record.badge.affiliate_issued_at_ms,
                 identity_id: record.identity_id(),
             };
             self.slots.insert(slot_key, info.clone());
@@ -726,7 +783,11 @@ impl IdentityDirectory {
         }
         let verdict = IdentityVerdict {
             subject_pk: record.subject_pk,
-            kind: record.kind,
+            kind: if verified {
+                record.kind
+            } else {
+                IdentityKind::Standard
+            },
             verified,
             expires_at_ms: record.badge.expires_at_ms,
             max_affiliates: record.badge.max_affiliates,
@@ -746,6 +807,26 @@ impl IdentityDirectory {
         let (parent, slot) = self.member_slot.get(member_pk)?;
         self.slots.get(&(*parent, *slot))
     }
+    /// Immediately revoke a verified badge before its expiry.
+    pub fn revoke_verification(&mut self, subject_pk: &[u8; 32]) -> bool {
+        self.revoked.insert(*subject_pk)
+    }
+
+    pub fn is_verification_revoked(&self, subject_pk: &[u8; 32]) -> bool {
+        self.revoked.contains(subject_pk)
+    }
+
+    /// Effective kind projected through graceful expiry and revocation.
+    pub fn effective_kind_at(&self, subject_pk: &[u8; 32], now_ms: u64) -> IdentityKind {
+        if self.revoked.contains(subject_pk) {
+            return IdentityKind::Standard;
+        }
+        self.identities
+            .get(subject_pk)
+            .map(|record| record.effective_kind_at(now_ms))
+            .unwrap_or(IdentityKind::Standard)
+    }
+
     pub fn verify_affiliation(
         &self,
         parent_pk: &[u8; 32],
@@ -754,6 +835,7 @@ impl IdentityDirectory {
         now_ms: u64,
     ) -> bool {
         self.identities.contains_key(member_pk)
+            && !self.revoked.contains(member_pk)
             && self.slots.get(&(*parent_pk, slot)).is_some_and(|record| {
                 record.member_pk == *member_pk && record.expires_at_ms > now_ms
             })

@@ -18,10 +18,12 @@ use memmap2::{MmapMut, MmapOptions};
 use crate::protocol::Envelope;
 use crate::protocol::chunk::{AuthenticatedChunkDescriptor, RoomChunkManifest};
 use crate::protocol::envelope::{
-    EVENT_HEADER_BYTES, EventHeader, MAX_ENVELOPE_BYTES, MAX_REPORT_ENVELOPE_BYTES, compute_eid,
+    EVENT_HEADER_BYTES, EventHeader, MAX_ENVELOPE_BYTES, MAX_REPORT_ENVELOPE_BYTES,
+    REPORT_PREFIX_BYTES, STATEMENT_PREFIX_BYTES, compute_eid,
 };
+use crate::protocol::payload::parse_user_status_expires;
 use crate::protocol::registry::VerifiedRegistry;
-use crate::protocol::types::EnvelopeClass;
+use crate::protocol::types::{EnvelopeClass, TYPE_PRIVATE, TYPE_USER_STATUS};
 use crate::protocol::validation::parse_validated_envelope;
 use crate::server::archive::{
     ArchiveError, ArchiveManifest, ArchiveManifestEntry, ArchiveRawChunk, ArchiveRecord,
@@ -393,13 +395,41 @@ impl StoragePool {
         if bytes.is_empty() || bytes.len() > MAX_REPORT_ENVELOPE_BYTES {
             return Err(PoolError::InvalidEnvelope);
         }
-        let id = {
+        let (id, incoming_event) = {
             let envelope = parse_validated_envelope(bytes, registry.or(self.registry.as_ref()))
                 .map_err(|_| PoolError::InvalidEnvelope)?;
-            envelope.id()
+            let id = envelope.id();
+            let incoming_event = match &envelope {
+                Envelope::Event(event) => Some((
+                    event.depth(),
+                    event.header.commit_ts_ms,
+                    event.header.sig_depth2,
+                    event.header.sig_depth3,
+                )),
+                _ => None,
+            };
+            (id, incoming_event)
         };
         let fingerprint = FlatIndex::fingerprint(&id);
         if let Some(offset) = self.index.find(fingerprint) {
+            if let Some((depth, commit_ts_ms, sig2, sig3)) = incoming_event {
+                let stored = self.envelope_at(offset)?;
+                if stored.len() >= EVENT_HEADER_BYTES {
+                    let stored_header = EventHeader::decode(&stored[..EVENT_HEADER_BYTES])
+                        .map_err(|_| PoolError::InvalidEnvelope)?;
+                    let stored_depth = if stored_header.sig_depth3 != [0; 64] {
+                        3
+                    } else if stored_header.sig_depth2 != [0; 64] {
+                        2
+                    } else {
+                        1
+                    };
+                    if depth > stored_depth {
+                        self.upgrade_lifecycle(offset, commit_ts_ms, &sig2, &sig3)?;
+                    }
+                }
+            }
+            // Duplicate equal/lower depth is dropped without touching stored bytes.
             return Ok(offset);
         }
         let record_len = (RECORD_HEADER_LEN as u64)
@@ -475,6 +505,8 @@ impl StoragePool {
     }
 
     /// Upgrade EVENT lifecycle fields in-place through the mapping.
+    /// Strictly monotonic: equal or lower depth is rejected and never overwrites
+    /// existing `sig_depth2`, `sig_depth3`, or `commit_ts_ms`.
     pub fn upgrade_lifecycle(
         &mut self,
         offset: u64,
@@ -489,6 +521,32 @@ impl StoragePool {
         {
             return Err(PoolError::InvalidEnvelope);
         }
+        let stored_header = EventHeader::decode(&envelope[..EVENT_HEADER_BYTES])
+            .map_err(|_| PoolError::InvalidEnvelope)?;
+        let stored_depth = if stored_header.sig_depth3 != [0; 64] {
+            3
+        } else if stored_header.sig_depth2 != [0; 64] {
+            2
+        } else {
+            1
+        };
+        let new_depth = if *sig_depth3 != [0; 64] {
+            3
+        } else if *sig_depth2 != [0; 64] {
+            2
+        } else {
+            1
+        };
+        if new_depth <= stored_depth {
+            return Err(PoolError::InvalidEnvelope);
+        }
+        if stored_header.event_type == TYPE_PRIVATE {
+            if *sig_depth2 != [0; 64] {
+                return Err(PoolError::InvalidEnvelope);
+            }
+        } else if *sig_depth3 != [0; 64] {
+            return Err(PoolError::InvalidEnvelope);
+        }
         let base = offset as usize + RECORD_HEADER_LEN;
         self.mmap[base + EVENT_OFFSET_COMMIT_TS..base + EVENT_OFFSET_COMMIT_TS + 8]
             .copy_from_slice(&commit_ts_ms.to_le_bytes());
@@ -498,6 +556,113 @@ impl StoragePool {
             .copy_from_slice(sig_depth3);
         fence(Ordering::Release);
         Ok(())
+    }
+
+    fn envelope_prefix_len(bytes: &[u8]) -> Result<usize, PoolError> {
+        if bytes.len() < 2 {
+            return Err(PoolError::InvalidEnvelope);
+        }
+        let type_id = u16::from_le_bytes([bytes[0], bytes[1]]);
+        let class = EnvelopeClass::from_type_id(type_id).ok_or(PoolError::InvalidEnvelope)?;
+        let prefix = match class {
+            EnvelopeClass::Event => EVENT_HEADER_BYTES,
+            EnvelopeClass::Report => REPORT_PREFIX_BYTES,
+            EnvelopeClass::User
+            | EnvelopeClass::Trust
+            | EnvelopeClass::Room
+            | EnvelopeClass::Directory => STATEMENT_PREFIX_BYTES,
+        };
+        if bytes.len() < prefix {
+            return Err(PoolError::InvalidEnvelope);
+        }
+        Ok(prefix)
+    }
+
+    fn wipe_payload_at(&mut self, offset: u64) -> Result<bool, PoolError> {
+        let envelope = self.envelope_at(offset)?;
+        let prefix = Self::envelope_prefix_len(envelope)?;
+        let payload_len = envelope.len().saturating_sub(prefix);
+        if payload_len == 0 {
+            return Ok(false);
+        }
+        let start = offset as usize + RECORD_HEADER_LEN + prefix;
+        let end = start + payload_len;
+        if self.mmap[start..end].iter().all(|byte| *byte == 0) {
+            return Ok(false);
+        }
+        self.mmap[start..end].fill(0);
+        fence(Ordering::Release);
+        self.appended_since_checkpoint = self.appended_since_checkpoint.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Zero-overwrite an envelope's payload bytes in-place while preserving
+    /// record framing and SoA index slot alignment.
+    pub fn wipe_payload_in_place(&mut self, offset: u64) -> Result<(), PoolError> {
+        if self.wipe_payload_at(offset)? {
+            self.checkpoint()?;
+        }
+        Ok(())
+    }
+
+    /// Zero-overwrite the payload for a stored envelope id (e.g. Tier-1
+    /// HardBan targeting an EVENT or Private eid). Returns whether it existed.
+    pub fn wipe_payload_for_eid(&mut self, eid: &[u8; 32]) -> Result<bool, PoolError> {
+        let Some(offset) = self.lookup_eid(eid) else {
+            return Ok(false);
+        };
+        let wiped = self.wipe_payload_at(offset)?;
+        if wiped {
+            self.checkpoint()?;
+        }
+        Ok(true)
+    }
+
+    /// Purge expired `UserStatus` envelopes by zero-overwriting their payloads.
+    pub fn purge_expired_user_statuses(&mut self, now_ms: u64) -> Result<usize, PoolError> {
+        let mut offsets = Vec::new();
+        let mut offset = 0u64;
+        while offset
+            .checked_add(RECORD_HEADER_LEN as u64)
+            .is_some_and(|end| end <= self.data_end)
+        {
+            let start = offset as usize;
+            let len = u32::from_le_bytes(
+                self.mmap[start..start + RECORD_HEADER_LEN]
+                    .try_into()
+                    .unwrap(),
+            ) as u64;
+            if len == 0 || len > MAX_REPORT_ENVELOPE_BYTES as u64 {
+                break;
+            }
+            let data_start = offset + RECORD_HEADER_LEN as u64;
+            let end = data_start + len;
+            if end > self.data_end {
+                break;
+            }
+            let bytes = &self.mmap[data_start as usize..end as usize];
+            if bytes.len() >= 2
+                && u16::from_le_bytes([bytes[0], bytes[1]]) == TYPE_USER_STATUS
+                && let Some(parsed) = parse_validated_envelope(bytes, self.registry.as_ref()).ok()
+                && let Envelope::Statement(statement) = parsed
+                && let Ok(expires) = parse_user_status_expires(statement.payload)
+                && expires != 0
+                && now_ms > expires
+            {
+                offsets.push(offset);
+            }
+            offset = end;
+        }
+        let mut purged = 0usize;
+        for offset in offsets {
+            if self.wipe_payload_at(offset)? {
+                purged += 1;
+            }
+        }
+        if purged > 0 {
+            self.checkpoint()?;
+        }
+        Ok(purged)
     }
 
     pub fn tiered_config(&self) -> &TieredConfig {

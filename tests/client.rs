@@ -1908,6 +1908,10 @@ mod thumbhash {
             decoded.rgba.as_slice(),
             decode_thumbhash_rgba(&thumb).unwrap().as_slice()
         );
+        assert_eq!(decoded.render_image.size(0).width.0, 32);
+        assert_eq!(decoded.render_image.size(0).height.0, 32);
+        assert_eq!(decoded.render_image.frame_count(), 1);
+        assert!(cache.image(&hash).is_some());
         assert_eq!(cache.cached_count(), 1);
     }
 }

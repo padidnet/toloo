@@ -10,6 +10,14 @@ pub const MAX_ASSET_MIRRORS: usize = 4;
 pub const MAX_TABLE_ROWS: usize = 32;
 /// Maximum columns in a `Table` text entity.
 pub const MAX_TABLE_COLS: usize = 16;
+/// Maximum decompressed deep-link/URI payload bytes (256 KiB).
+pub const MAX_URI_DECOMPRESSED_BYTES: usize = 262_144;
+/// Maximum curator list JSON bytes (256 KiB).
+pub const MAX_CURATOR_LIST_BYTES: usize = 262_144;
+/// Maximum market.json bytes (256 KiB).
+pub const MAX_MARKET_JSON_BYTES: usize = 262_144;
+/// Maximum apps.json bytes (512 KiB).
+pub const MAX_APPS_JSON_BYTES: usize = 524_288;
 /// Minimum ThumbHash byte length.
 pub const MIN_THUMBHASH_BYTES: usize = 25;
 /// Maximum ThumbHash byte length.
@@ -483,6 +491,29 @@ pub fn expand_source(source: &str) -> Result<Vec<String>, AssetError> {
     Err(AssetError::InvalidSource)
 }
 
+/// Read at most `max_bytes` from a stream using bounded socket-read chunks.
+/// Exceeding the cap fails before buffering or hashing the full payload.
+pub fn read_stream_capped<R: std::io::Read>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(max_bytes.min(8192));
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = reader.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(read) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "stream exceeds protocol byte cap",
+            ));
+        }
+        out.extend_from_slice(&chunk[..read]);
+    }
+}
+
 /// Text entity kinds (`0x01..=0x0A`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -747,10 +778,12 @@ fn validate_table(text: &str, start: usize, end: usize, extra: &[u8]) -> Result<
     if extra.len() != 2 + rows * cols * 2 {
         return Err(TextError::InvalidTable);
     }
-    let mut previous = start;
+    let entity_len = end - start;
+    let mut previous = 0usize;
     for chunk in extra[2..].chunks_exact(2) {
         let cell_end = u16::from_le_bytes([chunk[0], chunk[1]]) as usize;
-        if cell_end < previous || cell_end > end || !text.is_char_boundary(cell_end) {
+        if cell_end < previous || cell_end > entity_len || !text.is_char_boundary(start + cell_end)
+        {
             return Err(TextError::InvalidTable);
         }
         previous = cell_end;

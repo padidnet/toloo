@@ -17,6 +17,13 @@ fn key(seed: u8) -> SigningKey {
 fn moderation_categories_and_tiers_are_frozen() {
     let cases = [
         (
+            0x0000,
+            ModerationCategory::ClearLabel,
+            "ClearLabel",
+            ModerationTier::PolicyLabel,
+            false,
+        ),
+        (
             0x0001,
             ModerationCategory::Csam,
             "Csam",
@@ -121,6 +128,13 @@ fn moderation_categories_and_tiers_are_frozen() {
             ModerationTier::PolicyLabel,
             false,
         ),
+        (
+            0x0010,
+            ModerationCategory::RevokeVerification,
+            "RevokeVerification",
+            ModerationTier::LegalTakedown,
+            false,
+        ),
     ];
     for (raw, category, name, tier, hard_ban) in cases {
         assert_eq!(ModerationCategory::from_u16(raw), Some(category));
@@ -137,7 +151,7 @@ fn moderation_categories_and_tiers_are_frozen() {
             }
         );
     }
-    assert_eq!(ModerationCategory::from_u16(0x0010), None);
+    assert_eq!(ModerationCategory::from_u16(0x0011), None);
     assert_eq!(ModerationTier::EmergencyPurge.as_u8(), 1);
     assert_eq!(ModerationTier::LegalTakedown.as_u8(), 2);
     assert_eq!(ModerationTier::PolicyLabel.as_u8(), 3);
@@ -463,4 +477,52 @@ fn authority_sets_are_role_scoped_and_directory_curator_issues_sponsored() {
 
 fn toloo_hex(bytes: [u8; 32]) -> String {
     toloo::api::encode_hex(&bytes)
+}
+
+#[test]
+fn clear_label_revoke_verification_and_asset_hash_targets_are_validated() {
+    let clear = ModerationAction {
+        target_kind: ModerationTargetKind::Pubkey,
+        target: [0x11; 32],
+        action: ModerationActionHint::Label,
+        category: ModerationCategory::ClearLabel,
+        country_code: [0, 0],
+    };
+    let clear_bytes = clear.encode().unwrap();
+    assert_eq!(ModerationAction::parse(&clear_bytes).unwrap(), clear);
+
+    let revoke = ModerationAction {
+        target_kind: ModerationTargetKind::Pubkey,
+        target: [0x22; 32],
+        action: ModerationActionHint::Label,
+        category: ModerationCategory::RevokeVerification,
+        country_code: [0, 0],
+    };
+    let revoke_bytes = revoke.encode().unwrap();
+    assert_eq!(ModerationAction::parse(&revoke_bytes).unwrap(), revoke);
+
+    let wrong_target = ModerationAction {
+        target_kind: ModerationTargetKind::Eid,
+        ..revoke.clone()
+    };
+    assert!(wrong_target.encode().is_err());
+
+    // country_code MUST be [0,0] unless CourtOrder with uppercase ASCII.
+    let mut bad_global = revoke_bytes.clone();
+    bad_global[36..38].copy_from_slice(b"US");
+    assert!(ModerationAction::parse(&bad_global).is_err());
+
+    let court = ModerationAction {
+        target_kind: ModerationTargetKind::AssetHash,
+        target: [0x33; 32],
+        action: ModerationActionHint::Label,
+        category: ModerationCategory::CourtOrder,
+        country_code: *b"DE",
+    };
+    court.encode().unwrap();
+    let mut bad_court = court.clone();
+    bad_court.country_code = *b"d3";
+    assert!(bad_court.encode().is_err());
+    bad_court.country_code = [b'A', 0x7f];
+    assert!(bad_court.encode().is_err());
 }

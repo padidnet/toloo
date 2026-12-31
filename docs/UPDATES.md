@@ -104,3 +104,16 @@ artifact chunks to a relay; the relay verifies `verify_release_head` against
 the compiled developer identity and BLAKE3/size before caching, then serves
 verified chunks to other peers on request. Carriers remain untrusted; every
 receiving client/server re-verifies signatures and hashes.
+
+## Protocol 1.0 data-layer hardening notes
+
+The data protocol in `src/protocol/` is independent of release update
+transport. Clients and servers share the exact Protocol 1.0 envelope rules
+documented in `ENVELOPES.md`: strict Ed25519 verification, domain-separated
+`VerificationBadge` signatures and graceful expiry, sender/recipient/timestamp
+bound Private KDFs, strictly monotonic EVENT depth upgrades, dual-signed
+RoomRotate current-authority verification, REPORT AEAD AAD/replay/Fault
+validation, and streaming byte caps for external JSON/URI payloads. Updating
+either binary must preserve these protocol invariants; signed release heads
+and registry documents remain separate trust domains with their own domain
+strings.

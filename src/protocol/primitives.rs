@@ -3,6 +3,10 @@
 
 use core::fmt;
 
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+
 use crate::protocol::asset::{
     ASSET_FORMAT_JSON, ASSET_FORMAT_TGS, ASSET_FORMAT_WEBP, AssetSource, ParsedText,
 };
@@ -59,6 +63,9 @@ impl std::error::Error for PrimitiveError {}
 fn put_u16(out: &mut Vec<u8>, value: u16) {
     out.extend_from_slice(&value.to_le_bytes());
 }
+fn put_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
 fn put_u64(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&value.to_le_bytes());
 }
@@ -89,6 +96,9 @@ impl<'a> Cursor<'a> {
     }
     fn u16(&mut self) -> Result<u16, PrimitiveError> {
         Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> Result<u32, PrimitiveError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
     fn i32(&mut self) -> Result<i32, PrimitiveError> {
         Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
@@ -223,6 +233,13 @@ impl EntityProfile {
     }
 }
 
+/// Domain prefix for Depth-2 badge issuer signatures.
+pub const BADGE_ISSUER_DOMAIN: &[u8] = b"toloo-badge-issuer-v1";
+/// Domain prefix for stable badge target IDs.
+pub const BADGE_TARGET_DOMAIN: &[u8] = b"toloo-badge-target-v1";
+/// Domain prefix for Depth-3 badge affiliation signatures.
+pub const BADGE_AFFILIATE_DOMAIN: &[u8] = b"toloo-badge-affiliate-v1";
+
 /// Shared issuer/org verification badge block (Section 6.5).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerificationBadge {
@@ -235,6 +252,7 @@ pub struct VerificationBadge {
     pub has_org_sig: bool,
     pub org_pk: [u8; 32],
     pub affiliate_slot: u16,
+    pub affiliate_issued_at_ms: u64,
     pub affiliate_expires_at_ms: u64,
     pub org_sig: [u8; 64],
 }
@@ -251,10 +269,61 @@ impl Default for VerificationBadge {
             has_org_sig: false,
             org_pk: [0u8; 32],
             affiliate_slot: 0,
+            affiliate_issued_at_ms: 0,
             affiliate_expires_at_ms: 0,
             org_sig: [0u8; 64],
         }
     }
+}
+
+/// Universal domain-separated Depth-2 badge issuer digest.
+pub fn badge_issuer_digest(
+    type_id: u16,
+    signer_pk: &[u8; 32],
+    revision: u64,
+    body_without_badge: &[u8],
+    badge: &VerificationBadge,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(BADGE_ISSUER_DOMAIN);
+    hasher.update(&type_id.to_le_bytes());
+    hasher.update(signer_pk);
+    hasher.update(&revision.to_le_bytes());
+    hasher.update(body_without_badge);
+    hasher.update(&badge.issued_at_ms.to_le_bytes());
+    hasher.update(&badge.expires_at_ms.to_le_bytes());
+    hasher.update(&badge.max_affiliates.to_le_bytes());
+    hasher.update(&badge.issuer_pk);
+    *hasher.finalize().as_bytes()
+}
+
+/// Stable badge target ID independent of profile revision/content.
+pub fn badge_target_id(type_id: u16, signer_pk: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(BADGE_TARGET_DOMAIN);
+    hasher.update(&type_id.to_le_bytes());
+    hasher.update(signer_pk);
+    *hasher.finalize().as_bytes()
+}
+
+/// Domain-separated Depth-3 badge affiliation digest.
+pub fn badge_affiliate_digest(
+    type_id: u16,
+    signer_pk: &[u8; 32],
+    org_pk: &[u8; 32],
+    affiliate_slot: u16,
+    affiliate_issued_at_ms: u64,
+    affiliate_expires_at_ms: u64,
+) -> [u8; 32] {
+    let target_id = badge_target_id(type_id, signer_pk);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(BADGE_AFFILIATE_DOMAIN);
+    hasher.update(&target_id);
+    hasher.update(org_pk);
+    hasher.update(&affiliate_slot.to_le_bytes());
+    hasher.update(&affiliate_issued_at_ms.to_le_bytes());
+    hasher.update(&affiliate_expires_at_ms.to_le_bytes());
+    *hasher.finalize().as_bytes()
 }
 
 impl VerificationBadge {
@@ -271,20 +340,33 @@ impl VerificationBadge {
         if !self.has_org_sig
             && (self.org_pk != [0; 32]
                 || self.affiliate_slot != 0
+                || self.affiliate_issued_at_ms != 0
                 || self.affiliate_expires_at_ms != 0
                 || self.org_sig != [0; 64])
         {
             return Err(PrimitiveError::Invalid("badge org fields"));
         }
-        if self.has_org_sig && self.affiliate_expires_at_ms == 0 {
-            return Err(PrimitiveError::Invalid("badge affiliate expiry"));
+        if self.has_issuer_sig && self.expires_at_ms <= self.issued_at_ms {
+            return Err(PrimitiveError::Invalid("badge issuer term"));
+        }
+        if self.has_org_sig
+            && (self.affiliate_issued_at_ms == 0
+                || self.affiliate_expires_at_ms <= self.affiliate_issued_at_ms)
+        {
+            return Err(PrimitiveError::Invalid("badge affiliate term"));
+        }
+        if self.has_issuer_sig
+            && self.has_org_sig
+            && self.affiliate_expires_at_ms > self.expires_at_ms
+        {
+            return Err(PrimitiveError::Invalid("badge affiliate exceeds issuer"));
         }
         Ok(())
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, PrimitiveError> {
         self.validate()?;
-        let mut out = Vec::with_capacity(2 + 146 + 114);
+        let mut out = Vec::with_capacity(2 + 146 + 115);
         out.push(u8::from(self.has_issuer_sig));
         if self.has_issuer_sig {
             out.extend_from_slice(&self.issued_at_ms.to_le_bytes());
@@ -297,6 +379,7 @@ impl VerificationBadge {
         if self.has_org_sig {
             out.extend_from_slice(&self.org_pk);
             out.extend_from_slice(&self.affiliate_slot.to_le_bytes());
+            out.extend_from_slice(&self.affiliate_issued_at_ms.to_le_bytes());
             out.extend_from_slice(&self.affiliate_expires_at_ms.to_le_bytes());
             out.extend_from_slice(&self.org_sig);
         }
@@ -326,6 +409,7 @@ impl VerificationBadge {
             [0; 32]
         };
         let affiliate_slot = if has_org_sig { cursor.u16()? } else { 0 };
+        let affiliate_issued_at_ms = if has_org_sig { cursor.u64()? } else { 0 };
         let affiliate_expires_at_ms = if has_org_sig { cursor.u64()? } else { 0 };
         let org_sig: [u8; 64] = if has_org_sig {
             cursor.take(64)?.try_into().unwrap()
@@ -342,6 +426,7 @@ impl VerificationBadge {
             has_org_sig,
             org_pk,
             affiliate_slot,
+            affiliate_issued_at_ms,
             affiliate_expires_at_ms,
             org_sig,
         };
@@ -366,6 +451,121 @@ impl VerificationBadge {
             1
         }
     }
+
+    /// Graceful expiry: expired badges remain structurally valid but render as
+    /// Standard/unverified.
+    pub fn issuer_active_at(&self, now_ms: u64) -> bool {
+        self.has_issuer_sig && now_ms <= self.expires_at_ms
+    }
+
+    pub fn org_active_at(&self, now_ms: u64) -> bool {
+        self.has_org_sig && self.issuer_active_at(now_ms) && now_ms <= self.affiliate_expires_at_ms
+    }
+
+    /// Sign the Depth-2 issuer attestation over the universal digest.
+    pub fn sign_issuer(
+        &mut self,
+        type_id: u16,
+        signer_pk: &[u8; 32],
+        revision: u64,
+        body_without_badge: &[u8],
+        issuer_key: &SigningKey,
+        issued_at_ms: u64,
+        expires_at_ms: u64,
+        max_affiliates: u16,
+    ) -> Result<(), PrimitiveError> {
+        self.has_issuer_sig = true;
+        self.issued_at_ms = issued_at_ms;
+        self.expires_at_ms = expires_at_ms;
+        self.max_affiliates = max_affiliates;
+        self.issuer_pk = issuer_key.verifying_key().to_bytes();
+        self.issuer_sig = [0u8; 64];
+        let digest = badge_issuer_digest(type_id, signer_pk, revision, body_without_badge, self);
+        self.issuer_sig = issuer_key.sign(&digest).to_bytes();
+        self.validate()
+    }
+
+    /// Verify the Depth-2 issuer signature and optional expected issuer role key.
+    pub fn verify_issuer(
+        &self,
+        type_id: u16,
+        signer_pk: &[u8; 32],
+        revision: u64,
+        body_without_badge: &[u8],
+        expected_issuer: Option<&[u8; 32]>,
+    ) -> Result<(), PrimitiveError> {
+        if !self.has_issuer_sig {
+            return Err(PrimitiveError::Invalid("missing badge issuer signature"));
+        }
+        if let Some(expected) = expected_issuer
+            && self.issuer_pk != *expected
+        {
+            return Err(PrimitiveError::Invalid("badge issuer mismatch"));
+        }
+        let key = VerifyingKey::from_bytes(&self.issuer_pk)
+            .map_err(|_| PrimitiveError::Invalid("badge issuer key"))?;
+        let signature = Signature::from_bytes(&self.issuer_sig);
+        let digest = badge_issuer_digest(type_id, signer_pk, revision, body_without_badge, self);
+        key.verify_strict(&digest, &signature)
+            .map_err(|_| PrimitiveError::Invalid("badge issuer signature"))
+    }
+
+    /// Sign the stable-target Depth-3 affiliation attestation.
+    pub fn sign_affiliation(
+        &mut self,
+        type_id: u16,
+        signer_pk: &[u8; 32],
+        org_key: &SigningKey,
+        affiliate_slot: u16,
+        affiliate_issued_at_ms: u64,
+        affiliate_expires_at_ms: u64,
+    ) -> Result<(), PrimitiveError> {
+        self.has_org_sig = true;
+        self.org_pk = org_key.verifying_key().to_bytes();
+        self.affiliate_slot = affiliate_slot;
+        self.affiliate_issued_at_ms = affiliate_issued_at_ms;
+        self.affiliate_expires_at_ms = affiliate_expires_at_ms;
+        self.org_sig = [0u8; 64];
+        let digest = badge_affiliate_digest(
+            type_id,
+            signer_pk,
+            &self.org_pk,
+            self.affiliate_slot,
+            self.affiliate_issued_at_ms,
+            self.affiliate_expires_at_ms,
+        );
+        self.org_sig = org_key.sign(&digest).to_bytes();
+        self.validate()
+    }
+
+    pub fn verify_affiliation(
+        &self,
+        type_id: u16,
+        signer_pk: &[u8; 32],
+        expected_org: Option<&[u8; 32]>,
+    ) -> Result<(), PrimitiveError> {
+        if !self.has_org_sig {
+            return Err(PrimitiveError::Invalid("missing badge org signature"));
+        }
+        if let Some(expected) = expected_org
+            && self.org_pk != *expected
+        {
+            return Err(PrimitiveError::Invalid("badge org mismatch"));
+        }
+        let key = VerifyingKey::from_bytes(&self.org_pk)
+            .map_err(|_| PrimitiveError::Invalid("badge org key"))?;
+        let signature = Signature::from_bytes(&self.org_sig);
+        let digest = badge_affiliate_digest(
+            type_id,
+            signer_pk,
+            &self.org_pk,
+            self.affiliate_slot,
+            self.affiliate_issued_at_ms,
+            self.affiliate_expires_at_ms,
+        );
+        key.verify_strict(&digest, &signature)
+            .map_err(|_| PrimitiveError::Invalid("badge org signature"))
+    }
 }
 
 /// Shared rich media attachment (Section 6.6).
@@ -374,6 +574,7 @@ pub struct MediaAttachment {
     pub media_kind: u8,
     pub group_index: u8,
     pub group_total: u8,
+    pub group_id: u32,
     pub width: u16,
     pub height: u16,
     pub duration_sec: u16,
@@ -389,6 +590,15 @@ impl MediaAttachment {
         }
         if self.group_total == 0 || self.group_total > 10 || self.group_index >= self.group_total {
             return Err(PrimitiveError::Invalid("media group"));
+        }
+        if self.group_total == 1 && (self.group_index != 0 || self.group_id != 0) {
+            return Err(PrimitiveError::Invalid("single-item media group"));
+        }
+        if self.group_total > 1 && self.group_id == 0 {
+            return Err(PrimitiveError::Invalid("album group_id"));
+        }
+        if self.group_total > 1 && !matches!(self.media_kind, 1 | 2) {
+            return Err(PrimitiveError::Invalid("album media_kind"));
         }
         if self.byte_size == 0 {
             return Err(PrimitiveError::Invalid("media byte_size"));
@@ -420,12 +630,33 @@ impl MediaAttachment {
         Ok(())
     }
 
+    pub fn is_encrypted(&self) -> bool {
+        self.media_key != [0u8; 32]
+    }
+
+    /// Encrypt attachment plaintext with `media_key` and zero nonce.
+    pub fn encrypt_bytes(&self, plaintext: &[u8]) -> Result<Vec<u8>, PrimitiveError> {
+        if !self.is_encrypted() {
+            return Err(PrimitiveError::Invalid("media key is zero"));
+        }
+        encrypt_media_bytes(&self.media_key, plaintext)
+    }
+
+    /// Decrypt attachment ciphertext with `media_key` and zero nonce.
+    pub fn decrypt_bytes(&self, ciphertext: &[u8]) -> Result<Vec<u8>, PrimitiveError> {
+        if !self.is_encrypted() {
+            return Err(PrimitiveError::Invalid("media key is zero"));
+        }
+        decrypt_media_bytes(&self.media_key, ciphertext)
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, PrimitiveError> {
         self.validate()?;
-        let mut out = Vec::with_capacity(54 + 80);
+        let mut out = Vec::with_capacity(59 + 80);
         out.push(self.media_kind);
         out.push(self.group_index);
         out.push(self.group_total);
+        put_u32(&mut out, self.group_id);
         put_u16(&mut out, self.width);
         put_u16(&mut out, self.height);
         put_u16(&mut out, self.duration_sec);
@@ -445,6 +676,7 @@ impl MediaAttachment {
         let media_kind = cursor.u8()?;
         let group_index = cursor.u8()?;
         let group_total = cursor.u8()?;
+        let group_id = cursor.u32()?;
         let width = cursor.u16()?;
         let height = cursor.u16()?;
         let duration_sec = cursor.u16()?;
@@ -457,6 +689,7 @@ impl MediaAttachment {
             media_kind,
             group_index,
             group_total,
+            group_id,
             width,
             height,
             duration_sec,
@@ -475,6 +708,35 @@ impl MediaAttachment {
         }
         Ok(media)
     }
+}
+
+/// Encrypt media attachment bytes with ChaCha20-Poly1305 key `media_key` and
+/// all-zero 12-byte nonce, returning ciphertext followed by the 16-byte tag.
+pub fn encrypt_media_bytes(
+    media_key: &[u8; 32],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, PrimitiveError> {
+    if *media_key == [0u8; 32] {
+        return Err(PrimitiveError::Invalid("media key is zero"));
+    }
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(media_key));
+    cipher
+        .encrypt(Nonce::from_slice(&[0u8; 12]), plaintext)
+        .map_err(|_| PrimitiveError::Invalid("media encryption"))
+}
+
+/// Decrypt media attachment bytes produced by [`encrypt_media_bytes`].
+pub fn decrypt_media_bytes(
+    media_key: &[u8; 32],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, PrimitiveError> {
+    if *media_key == [0u8; 32] {
+        return Err(PrimitiveError::Invalid("media key is zero"));
+    }
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(media_key));
+    cipher
+        .decrypt(Nonce::from_slice(&[0u8; 12]), ciphertext)
+        .map_err(|_| PrimitiveError::Invalid("media decryption"))
 }
 
 /// Location branch of unified Message attachment union.
@@ -717,47 +979,4 @@ impl DirectoryCatalog {
         catalog.validate()?;
         Ok(catalog)
     }
-}
-
-/// Minimal PollVote tally helper for deterministic test/UI aggregation.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PollTally {
-    pub counts: Vec<u32>,
-    pub voters: Vec<Vec<[u8; 32]>>,
-}
-
-pub fn aggregate_poll_votes(
-    option_count: usize,
-    allow_multiple: bool,
-    votes: &[([u8; 32], u8)],
-) -> Result<PollTally, PrimitiveError> {
-    if !(2..=10).contains(&option_count) {
-        return Err(PrimitiveError::Invalid("poll option count"));
-    }
-    let mut tally = PollTally {
-        counts: vec![0; option_count],
-        voters: vec![Vec::new(); option_count],
-    };
-    let mut seen: Vec<([u8; 32], u8)> = Vec::new();
-    for (voter, option_byte) in votes {
-        let option = *option_byte as usize;
-        if option >= option_count {
-            return Err(PrimitiveError::Invalid("poll vote option"));
-        }
-        if !allow_multiple && seen.iter().any(|(v, _)| v == voter && *v != [0; 32]) {
-            // Latest vote replaces earlier choice for single-choice polls.
-            for (index, voters) in tally.voters.iter_mut().enumerate() {
-                if let Some(position) = voters.iter().position(|existing| existing == voter) {
-                    voters.remove(position);
-                    tally.counts[index] = tally.counts[index].saturating_sub(1);
-                }
-            }
-        }
-        if !tally.voters[option].contains(voter) {
-            tally.voters[option].push(*voter);
-            tally.counts[option] += 1;
-        }
-        seen.push((*voter, *option_byte));
-    }
-    Ok(tally)
 }

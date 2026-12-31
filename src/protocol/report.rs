@@ -2,10 +2,16 @@
 
 use core::fmt;
 
+use crate::protocol::envelope::{Envelope, parse_envelope};
 use crate::protocol::types::{
-    TYPE_REPORT_ABUSE, TYPE_REPORT_BUG, TYPE_REPORT_FAULT, TYPE_REPORT_MANUAL,
+    TYPE_IDENTITY, TYPE_REPORT_ABUSE, TYPE_REPORT_BUG, TYPE_REPORT_FAULT, TYPE_REPORT_MANUAL,
     TYPE_REPORT_TELEMETRY,
 };
+
+/// Maximum age of a REPORT envelope accepted from an issuer clock (24 hours).
+pub const MAX_REPORT_AGE_MS: u64 = 86_400_000;
+/// Fault rule `0x0001`: two valid conflicting statements by the same signer.
+pub const FAULT_RULE_STATEMENT_EQUIVOCATION: u16 = 0x0001;
 
 /// Report target kind: EVENT eid.
 pub const REPORT_TARGET_EID: u8 = 0x01;
@@ -169,6 +175,37 @@ impl ReportPayload {
         }
         validate_report_tail(type_id, &self.type_tail)
     }
+
+    /// Verify the objective `0x0504 Fault` rule `0x0001`
+    /// (StatementEquivocation). Non-Fault reports contain no proof to verify.
+    pub fn verify_fault_proof(&self, type_id: u16) -> Result<(), ReportPayloadError> {
+        if type_id != TYPE_REPORT_FAULT {
+            return Ok(());
+        }
+        validate_report_tail(type_id, &self.type_tail)?;
+        let rule_id = u16::from_le_bytes(
+            self.type_tail[..2]
+                .try_into()
+                .map_err(|_| ReportPayloadError::Truncated)?,
+        );
+        if rule_id != FAULT_RULE_STATEMENT_EQUIVOCATION {
+            return Err(ReportPayloadError::Invalid("fault rule id"));
+        }
+        if self.evidence.len() != 2 {
+            return Err(ReportPayloadError::Invalid("fault evidence count"));
+        }
+        let first = decode_signed_statement(&self.evidence[0])?;
+        let second = decode_signed_statement(&self.evidence[1])?;
+        if first.0 != second.0 || first.1 != second.1 || first.2 != second.2 {
+            return Err(ReportPayloadError::Invalid(
+                "fault statements not equivocal",
+            ));
+        }
+        if first.3 == second.3 {
+            return Err(ReportPayloadError::Invalid("fault statements identical"));
+        }
+        Ok(())
+    }
 }
 
 /// Validate the type-specific tail of a ReportPayload.
@@ -215,7 +252,10 @@ pub fn validate_report_tail(type_id: u16, tail: &[u8]) -> Result<(), ReportPaylo
                 .map_err(|_| ReportPayloadError::Invalid("utf8"))?;
         }
         TYPE_REPORT_FAULT => {
-            let _rule_id = u16::from_le_bytes(take(2)?.try_into().unwrap());
+            let rule_id = u16::from_le_bytes(take(2)?.try_into().unwrap());
+            if rule_id != FAULT_RULE_STATEMENT_EQUIVOCATION {
+                return Err(ReportPayloadError::Invalid("fault rule id"));
+            }
             let _proof_kind = take(1)?[0];
         }
         TYPE_REPORT_MANUAL => {
@@ -232,4 +272,39 @@ pub fn validate_report_tail(type_id: u16, tail: &[u8]) -> Result<(), ReportPaylo
         return Err(ReportPayloadError::TrailingBytes);
     }
     Ok(())
+}
+
+fn decode_signed_statement(
+    bytes: &[u8],
+) -> Result<(u16, [u8; 32], u64, [u8; 32]), ReportPayloadError> {
+    let envelope =
+        parse_envelope(bytes).map_err(|_| ReportPayloadError::Invalid("fault envelope"))?;
+    match envelope {
+        Envelope::Statement(statement) => {
+            statement
+                .verify()
+                .map_err(|_| ReportPayloadError::Invalid("fault statement signature"))?;
+            Ok((
+                statement.type_id,
+                statement.header.signer_pk,
+                statement.header.revision,
+                statement.content_id(),
+            ))
+        }
+        Envelope::Identity(identity) => {
+            identity
+                .validate_static()
+                .map_err(|_| ReportPayloadError::Invalid("fault identity"))?;
+            identity
+                .verify_user_signature()
+                .map_err(|_| ReportPayloadError::Invalid("fault identity signature"))?;
+            Ok((
+                TYPE_IDENTITY,
+                identity.subject_pk,
+                identity.sequence,
+                identity.content_id(),
+            ))
+        }
+        _ => Err(ReportPayloadError::Invalid("fault evidence not statement")),
+    }
 }

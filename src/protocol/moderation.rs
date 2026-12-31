@@ -45,6 +45,8 @@ impl ModerationTargetKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum ModerationCategory {
+    /// ClearLabel: allowed only with action Label (0x00) to lift a label.
+    ClearLabel = 0x0000,
     Csam = 0x0001,
     Terrorism = 0x0002,
     Ncii = 0x0003,
@@ -60,6 +62,8 @@ pub enum ModerationCategory {
     GraphicViolence = 0x000D,
     Gambling = 0x000E,
     Spam = 0x000F,
+    /// Tier-2 revocation of a verified Identity badge before expiry.
+    RevokeVerification = 0x0010,
 }
 
 /// Enforcement tier for a moderation category.
@@ -162,6 +166,7 @@ impl std::error::Error for ModerationError {}
 impl ModerationCategory {
     pub const fn from_u16(value: u16) -> Option<Self> {
         match value {
+            0x0000 => Some(Self::ClearLabel),
             0x0001 => Some(Self::Csam),
             0x0002 => Some(Self::Terrorism),
             0x0003 => Some(Self::Ncii),
@@ -177,6 +182,7 @@ impl ModerationCategory {
             0x000D => Some(Self::GraphicViolence),
             0x000E => Some(Self::Gambling),
             0x000F => Some(Self::Spam),
+            0x0010 => Some(Self::RevokeVerification),
             _ => None,
         }
     }
@@ -187,6 +193,7 @@ impl ModerationCategory {
 
     pub const fn name(self) -> &'static str {
         match self {
+            Self::ClearLabel => "ClearLabel",
             Self::Csam => "Csam",
             Self::Terrorism => "Terrorism",
             Self::Ncii => "Ncii",
@@ -202,6 +209,7 @@ impl ModerationCategory {
             Self::GraphicViolence => "GraphicViolence",
             Self::Gambling => "Gambling",
             Self::Spam => "Spam",
+            Self::RevokeVerification => "RevokeVerification",
         }
     }
 
@@ -214,10 +222,11 @@ impl ModerationCategory {
             | Self::Malware
             | Self::SelfHarm
             | Self::Doxxing => ModerationTier::EmergencyPurge,
-            Self::Copyright | Self::CourtOrder | Self::Impersonation => {
+            Self::Copyright | Self::CourtOrder | Self::Impersonation | Self::RevokeVerification => {
                 ModerationTier::LegalTakedown
             }
-            Self::HateSpeech
+            Self::ClearLabel
+            | Self::HateSpeech
             | Self::UnconstitutionalSymbol
             | Self::Nsfw
             | Self::GraphicViolence
@@ -287,17 +296,7 @@ impl ModerationAction {
                 "action hint does not match category tier",
             ));
         }
-        if country_code == [0, 0] {
-            // global action
-        } else if category == ModerationCategory::CourtOrder {
-            if !country_code[0].is_ascii_uppercase() || !country_code[1].is_ascii_uppercase() {
-                return Err(ModerationError::InvalidField("country code"));
-            }
-        } else {
-            return Err(ModerationError::InvalidField(
-                "country code only permitted on CourtOrder",
-            ));
-        }
+        validate_moderation_scope(target_kind, action, category, country_code)?;
         Ok(Self {
             target_kind,
             target,
@@ -314,13 +313,12 @@ impl ModerationAction {
                 "action hint does not match category tier",
             ));
         }
-        if self.country_code != [0, 0]
-            && (self.category != ModerationCategory::CourtOrder
-                || !self.country_code[0].is_ascii_uppercase()
-                || !self.country_code[1].is_ascii_uppercase())
-        {
-            return Err(ModerationError::InvalidField("country code"));
-        }
+        validate_moderation_scope(
+            self.target_kind,
+            self.action,
+            self.category,
+            self.country_code,
+        )?;
         let mut out = Vec::with_capacity(38);
         out.push(self.target_kind.as_u8());
         out.extend_from_slice(&self.target);
@@ -329,6 +327,33 @@ impl ModerationAction {
         out.extend_from_slice(&self.country_code);
         Ok(out)
     }
+}
+
+fn validate_moderation_scope(
+    target_kind: ModerationTargetKind,
+    action: ModerationActionHint,
+    category: ModerationCategory,
+    country_code: [u8; 2],
+) -> Result<(), ModerationError> {
+    if category == ModerationCategory::RevokeVerification
+        && (target_kind != ModerationTargetKind::Pubkey || action != ModerationActionHint::Label)
+    {
+        return Err(ModerationError::InvalidField(
+            "RevokeVerification requires pubkey target and Label action",
+        ));
+    }
+    if country_code == [0, 0] {
+        return Ok(());
+    }
+    if category != ModerationCategory::CourtOrder {
+        return Err(ModerationError::InvalidField(
+            "country code only permitted on CourtOrder",
+        ));
+    }
+    if !country_code[0].is_ascii_uppercase() || !country_code[1].is_ascii_uppercase() {
+        return Err(ModerationError::InvalidField("country code"));
+    }
+    Ok(())
 }
 
 /// Default client/relay enforcement for a category in a region.

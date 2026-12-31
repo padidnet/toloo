@@ -56,13 +56,13 @@ mod pool {
             assert_eq!(pool.envelope_at(first_offset).unwrap(), first.as_slice());
 
             let sig2 = [0x22u8; 64];
-            let sig3 = [0x33u8; 64];
+            let sig3 = [0x00u8; 64];
             pool.upgrade_lifecycle(first_offset, 42, &sig2, &sig3)
                 .unwrap();
             let stored = pool.envelope_at(first_offset).unwrap();
             assert_eq!(&stored[0x96..0x9e], &42u64.to_le_bytes());
             assert_eq!(&stored[0x9e..0xde], &sig2);
-            assert_eq!(&stored[0xde..0x11e], &sig3);
+            assert_eq!(&stored[0xde..0x11e], &[0u8; 64]);
             pool.flush().unwrap();
             (first_offset, second_offset)
         };
@@ -74,7 +74,7 @@ mod pool {
             let mut expected = first.clone();
             expected[0x96..0x9e].copy_from_slice(&42u64.to_le_bytes());
             expected[0x9e..0xde].copy_from_slice(&[0x22; 64]);
-            expected[0xde..0x11e].copy_from_slice(&[0x33; 64]);
+            expected[0xde..0x11e].copy_from_slice(&[0x00; 64]);
             expected
         });
         assert_eq!(pool.envelope_at(offset_second).unwrap(), second.as_slice());
@@ -4320,5 +4320,628 @@ mod hardening_guards {
         );
         assert!(result.is_err(), "no target reply must not create a flow");
         sink.join().unwrap();
+    }
+}
+
+mod final_hardening_server {
+    use std::path::PathBuf;
+
+    use ed25519_dalek::{Signer, SigningKey};
+    use toloo::api::encode_hex;
+    use toloo::protocol::authority::{AuthorityRole, AuthoritySet};
+    use toloo::protocol::envelope::{
+        EventHeader, REPORT_FLAG_ANONYMOUS, build_depth1_envelope, build_statement_envelope,
+        parse_envelope, parse_event_envelope, seal_report_body, sign_depth2,
+    };
+    use toloo::protocol::identity::{IDENTITY_YEAR_MS, IdentityKind, IdentityRecord};
+    use toloo::protocol::interactions::{REACTION_ADD, ReactionPayload};
+    use toloo::protocol::moderation::{
+        ModerationAction, ModerationActionHint, ModerationCategory, ModerationTargetKind,
+    };
+    use toloo::protocol::payload::{
+        TRUST_STANCE_FLAG, TRUST_STANCE_VOUCH, room_rotate_signing_digest,
+    };
+    use toloo::protocol::primitives::{EntityProfile, VerificationBadge};
+    use toloo::protocol::report::MAX_REPORT_AGE_MS;
+    use toloo::protocol::types::*;
+    use toloo::server::pool::{PoolError, StoragePool};
+    use toloo::server::{EnvelopeDisposition, RelayEngine};
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn temp_base(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "toloo-final-{label}-{}-{}.dat",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn open_relay(
+        label: &str,
+        extra_roles: &[(AuthorityRole, [u8; 32])],
+        identity_issuer: [u8; 32],
+    ) -> (RelayEngine, PathBuf) {
+        let base = temp_base(label);
+        let pool_path = base.clone();
+        let registry_dir = base.with_extension("registry");
+        let quarantine_path = base.with_extension("quarantine");
+        let mut authorities = AuthoritySet::with_builtin_hq();
+        for (role, public_key) in extra_roles {
+            authorities
+                .add_custom(*role, *public_key, &encode_hex(public_key))
+                .unwrap();
+        }
+        let relay = RelayEngine::open_with_authorities(
+            &pool_path,
+            2 * 1024 * 1024,
+            &registry_dir,
+            &quarantine_path,
+            crate::TEST_IDENTITY,
+            identity_issuer,
+            authorities,
+        )
+        .unwrap();
+        (relay, pool_path)
+    }
+
+    fn cleanup_relay(pool_path: &PathBuf) {
+        let _ = std::fs::remove_file(pool_path);
+        let _ = std::fs::remove_file(pool_path.with_extension("dat"));
+        let _ = std::fs::remove_file(pool_path.with_extension("snap"));
+        let _ = std::fs::remove_dir_all(pool_path.with_extension("registry"));
+        let _ = std::fs::remove_file(pool_path.with_extension("quarantine"));
+    }
+
+    fn text_bytes(value: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(value.len() as u16).to_le_bytes());
+        out.extend_from_slice(value.as_bytes());
+        out.push(0);
+        out
+    }
+
+    fn message_payload(text: &str) -> Vec<u8> {
+        let mut out = text_bytes(text);
+        out.push(0);
+        out
+    }
+
+    fn poll_payload(question: &str, flags: u8, options: &[&str]) -> Vec<u8> {
+        let mut out = text_bytes(question);
+        out.push(4);
+        out.push(flags);
+        out.push(options.len() as u8);
+        for option in options {
+            out.push(option.len() as u8);
+            out.extend_from_slice(option.as_bytes());
+        }
+        out
+    }
+
+    fn depth1_event(
+        event_type: u16,
+        room_or_tag: [u8; 32],
+        channel_id: u16,
+        timestamp_ms: u64,
+        author: &SigningKey,
+        payload: &[u8],
+    ) -> (Vec<u8>, [u8; 32]) {
+        let mut header = EventHeader {
+            event_type,
+            channel_id,
+            timestamp_ms,
+            room_or_tag,
+            ..Default::default()
+        };
+        let bytes = build_depth1_envelope(&mut header, payload, author, 0).unwrap();
+        let eid = parse_event_envelope(&bytes).unwrap().eid();
+        (bytes, eid)
+    }
+
+    fn depth2_event(
+        event_type: u16,
+        room_or_tag: [u8; 32],
+        channel_id: u16,
+        timestamp_ms: u64,
+        author: &SigningKey,
+        payload: &[u8],
+        room_key: &SigningKey,
+    ) -> (Vec<u8>, [u8; 32]) {
+        let mut header = EventHeader {
+            event_type,
+            channel_id,
+            timestamp_ms,
+            room_or_tag,
+            ..Default::default()
+        };
+        let _ = build_depth1_envelope(&mut header, payload, author, 0).unwrap();
+        let header_bytes = header.encode();
+        let eid = toloo::protocol::envelope::compute_eid(&header_bytes, payload);
+        header.commit_ts_ms = timestamp_ms + 10;
+        sign_depth2(&mut header, &eid, room_key);
+        let mut bytes = header.encode().to_vec();
+        bytes.extend_from_slice(payload);
+        (bytes, eid)
+    }
+
+    #[test]
+    fn pool_depth_upgrades_are_monotonic_and_reject_downgrades() {
+        let path = temp_base("depth");
+        let author = key(1);
+        let room = key(2);
+        let payload = message_payload("depth upgrade");
+        let mut header = EventHeader {
+            event_type: TYPE_MESSAGE,
+            timestamp_ms: 1_800_000_000_000,
+            room_or_tag: room.verifying_key().to_bytes(),
+            ..Default::default()
+        };
+        let depth1 = build_depth1_envelope(&mut header, &payload, &author, 0).unwrap();
+        let parsed = parse_event_envelope(&depth1).unwrap();
+        let eid = parsed.eid();
+        let mut lifecycle = parsed.header;
+        lifecycle.commit_ts_ms = 1_800_000_000_123;
+        sign_depth2(&mut lifecycle, &eid, &room);
+        let mut depth2 = lifecycle.encode().to_vec();
+        depth2.extend_from_slice(&payload);
+
+        let mut pool = StoragePool::open_with_capacity(&path, 64 * 1024).unwrap();
+        let offset = pool.append_envelope(&depth1).unwrap();
+        assert_eq!(offset, pool.append_envelope(&depth2).unwrap());
+        let stored = pool.envelope_at(offset).unwrap();
+        assert_eq!(&stored[0x96..0x9e], &1_800_000_000_123u64.to_le_bytes());
+        assert_eq!(&stored[0x9e..0xde], &lifecycle.sig_depth2);
+        let after_upgrade = stored.to_vec();
+
+        // Depth-2 -> Depth-1 duplicate downgrade is dropped immediately.
+        assert_eq!(offset, pool.append_envelope(&depth1).unwrap());
+        assert_eq!(pool.envelope_at(offset).unwrap(), after_upgrade.as_slice());
+        // Equal/lower lifecycle upgrades are rejected and never overwrite.
+        assert!(matches!(
+            pool.upgrade_lifecycle(offset, 7, &[0u8; 64], &[0u8; 64]),
+            Err(PoolError::InvalidEnvelope)
+        ));
+        assert_eq!(pool.envelope_at(offset).unwrap(), after_upgrade.as_slice());
+        drop(pool);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("snap"));
+    }
+
+    #[test]
+    fn dual_signed_room_rotate_updates_depth2_authority_and_rejects_old_key() {
+        let (mut relay, pool_path) = open_relay("rotate", &[], toloo::config::IDENTITY_ISSUER);
+        let old = key(41);
+        let new = key(42);
+        let author = key(43);
+        let ts = 1_800_000_000_000u64;
+        let now = ts + 10_000;
+        let old_pub = old.verifying_key().to_bytes();
+        let new_pub = new.verifying_key().to_bytes();
+
+        let digest = room_rotate_signing_digest(&old_pub, &new_pub, 0);
+        let mut payload = new_pub.to_vec();
+        payload.extend_from_slice(&new.sign(&digest).to_bytes());
+        // sign_depth? Use ed25519 Signer trait via SigningKey method.
+        payload.extend_from_slice(&text_bytes("rotate"));
+        let rotate = build_statement_envelope(TYPE_ROOM_ROTATE, 0, ts, &payload, &old).unwrap();
+        assert!(matches!(
+            relay.accept_envelope(&rotate, now).unwrap(),
+            EnvelopeDisposition::Authoritative { .. }
+        ));
+        assert_eq!(relay.current_room_authority(&old_pub), Some(new_pub));
+
+        let (ok_event, _) = depth2_event(
+            TYPE_MESSAGE,
+            old_pub,
+            0,
+            ts + 20,
+            &author,
+            &message_payload("new authority"),
+            &new,
+        );
+        assert!(relay.accept_envelope(&ok_event, now).is_ok());
+
+        let (old_event, _) = depth2_event(
+            TYPE_MESSAGE,
+            old_pub,
+            0,
+            ts + 21,
+            &author,
+            &message_payload("old authority"),
+            &old,
+        );
+        assert!(relay.accept_envelope(&old_event, now).is_err());
+
+        // Wrong new_room_sig must not rotate authority.
+        let mut bad_payload = old_pub.to_vec();
+        let wrong_sig = author
+            .sign(&room_rotate_signing_digest(&old_pub, &old_pub, 1))
+            .to_bytes();
+        bad_payload.extend_from_slice(&wrong_sig);
+        bad_payload.extend_from_slice(&text_bytes("bad"));
+        let bad_rotate =
+            build_statement_envelope(TYPE_ROOM_ROTATE, 1, ts + 1, &bad_payload, &new).unwrap();
+        assert!(relay.accept_envelope(&bad_rotate, now).is_err());
+        drop(relay);
+        cleanup_relay(&pool_path);
+    }
+
+    #[test]
+    fn channel_scope_tombstone_unpin_poll_vote_and_pin_rules() {
+        let (mut relay, pool_path) = open_relay("scope", &[], toloo::config::IDENTITY_ISSUER);
+        let room = key(51);
+        let author = key(52);
+        let room_pub = room.verifying_key().to_bytes();
+        let ts = 1_800_000_000_000u64;
+        let now = ts + 10_000;
+
+        let mut meta = VerificationBadge::default().encode().unwrap();
+        meta.extend_from_slice(&EntityProfile::new("Room", "topic").encode().unwrap());
+        meta.push(1);
+        meta.extend_from_slice(&5u16.to_le_bytes());
+        meta.push(1);
+        meta.push(b'g');
+        let meta_env = build_statement_envelope(TYPE_ROOM_META, 0, ts, &meta, &room).unwrap();
+        assert!(relay.accept_envelope(&meta_env, now).is_ok());
+        assert!(relay.room_channels(&room_pub).unwrap().contains(&5));
+        assert!(relay.room_channels(&room_pub).unwrap().contains(&0));
+
+        let (target_bytes, target_eid) = depth1_event(
+            TYPE_MESSAGE,
+            room_pub,
+            0,
+            ts + 10,
+            &author,
+            &message_payload("target"),
+        );
+        assert!(relay.accept_envelope(&target_bytes, now).is_ok());
+
+        // Pin then tombstone implicitly unpins.
+        let mut pin_payload = target_eid.to_vec();
+        pin_payload.push(1);
+        let pin_env =
+            build_statement_envelope(TYPE_ROOM_PIN, 0, ts + 11, &pin_payload, &room).unwrap();
+        assert!(relay.accept_envelope(&pin_env, now).is_ok());
+        assert!(relay.is_pinned(&room_pub, &target_eid));
+
+        let tomb_payload = target_eid;
+        let (tomb_bytes, tomb_eid) =
+            depth1_event(TYPE_TOMBSTONE, room_pub, 0, ts + 12, &author, &tomb_payload);
+        assert!(relay.accept_envelope(&tomb_bytes, now).is_ok());
+        assert!(relay.is_tombstoned(&target_eid));
+        assert!(!relay.is_pinned(&room_pub, &target_eid));
+
+        let pin_again =
+            build_statement_envelope(TYPE_ROOM_PIN, 1, ts + 13, &pin_payload, &room).unwrap();
+        assert!(relay.accept_envelope(&pin_again, now).is_err());
+
+        // Tombstone cannot target another Tombstone.
+        let (tomb2, _) = depth1_event(TYPE_TOMBSTONE, room_pub, 0, ts + 14, &author, &tomb_eid);
+        assert!(relay.accept_envelope(&tomb2, now).is_err());
+
+        // Multi-choice poll and PollVote option_mask validation.
+        let (poll_bytes, poll_eid) = depth1_event(
+            TYPE_MESSAGE,
+            room_pub,
+            0,
+            ts + 20,
+            &author,
+            &poll_payload("question", 1, &["a", "b"]),
+        );
+        assert!(relay.accept_envelope(&poll_bytes, now).is_ok());
+        let mut vote_payload = poll_eid.to_vec();
+        vote_payload.extend_from_slice(&0b11u16.to_le_bytes());
+        let (vote_bytes, _) =
+            depth1_event(TYPE_POLL_VOTE, room_pub, 0, ts + 21, &author, &vote_payload);
+        assert!(relay.accept_envelope(&vote_bytes, now).is_ok());
+        let mut bad_vote = poll_eid.to_vec();
+        bad_vote.extend_from_slice(&0b100u16.to_le_bytes());
+        let (bad_vote_bytes, _) =
+            depth1_event(TYPE_POLL_VOTE, room_pub, 0, ts + 22, &author, &bad_vote);
+        assert!(relay.accept_envelope(&bad_vote_bytes, now).is_err());
+
+        let (single_poll, single_poll_eid) = depth1_event(
+            TYPE_MESSAGE,
+            room_pub,
+            0,
+            ts + 23,
+            &author,
+            &poll_payload("single", 0, &["a", "b"]),
+        );
+        assert!(relay.accept_envelope(&single_poll, now).is_ok());
+        let mut single_bad = single_poll_eid.to_vec();
+        single_bad.extend_from_slice(&0b11u16.to_le_bytes());
+        let (single_bad_bytes, _) =
+            depth1_event(TYPE_POLL_VOTE, room_pub, 0, ts + 24, &author, &single_bad);
+        assert!(relay.accept_envelope(&single_bad_bytes, now).is_err());
+        let mut retract = single_poll_eid.to_vec();
+        retract.extend_from_slice(&0u16.to_le_bytes());
+        let (retract_bytes, _) =
+            depth1_event(TYPE_POLL_VOTE, room_pub, 0, ts + 25, &author, &retract);
+        assert!(relay.accept_envelope(&retract_bytes, now).is_ok());
+
+        // Cross-channel Reaction/Tombstone references are rejected.
+        let (channel_target, channel_target_eid) = depth1_event(
+            TYPE_MESSAGE,
+            room_pub,
+            5,
+            ts + 30,
+            &author,
+            &message_payload("channel five"),
+        );
+        assert!(relay.accept_envelope(&channel_target, now).is_ok());
+        let reaction = ReactionPayload {
+            action: REACTION_ADD,
+            target_eid: channel_target_eid,
+            fallback: "ok".to_owned(),
+            custom: None,
+        }
+        .encode()
+        .unwrap();
+        let (wrong_scope_reaction, _) =
+            depth1_event(TYPE_REACTION, room_pub, 0, ts + 31, &author, &reaction);
+        assert!(relay.accept_envelope(&wrong_scope_reaction, now).is_err());
+        let (wrong_scope_tombstone, _) = depth1_event(
+            TYPE_TOMBSTONE,
+            room_pub,
+            0,
+            ts + 32,
+            &author,
+            &channel_target_eid,
+        );
+        assert!(relay.accept_envelope(&wrong_scope_tombstone, now).is_err());
+
+        // Unknown channel > 0 rejected even for committed Depth 2.
+        let (bad_channel, _) = depth2_event(
+            TYPE_MESSAGE,
+            room_pub,
+            6,
+            ts + 33,
+            &author,
+            &message_payload("unknown channel"),
+            &room,
+        );
+        assert!(relay.accept_envelope(&bad_channel, now).is_err());
+        let (good_channel, _) = depth2_event(
+            TYPE_MESSAGE,
+            room_pub,
+            5,
+            ts + 34,
+            &author,
+            &message_payload("known channel"),
+            &room,
+        );
+        assert!(relay.accept_envelope(&good_channel, now).is_ok());
+
+        drop(relay);
+        cleanup_relay(&pool_path);
+    }
+
+    #[test]
+    fn trust_status_report_moderation_hardban_and_revoke_verification() {
+        let moderator = key(62);
+        let custom_issuer = key(61);
+        let mod_pub = moderator.verifying_key().to_bytes();
+        let issuer_pub = custom_issuer.verifying_key().to_bytes();
+        let (mut relay, pool_path) = open_relay(
+            "governance",
+            &[
+                (AuthorityRole::Moderator, mod_pub),
+                (AuthorityRole::IdentityIssuer, issuer_pub),
+            ],
+            issuer_pub,
+        );
+        let ts = 1_800_000_000_000u64;
+        let now = ts + 10_000;
+
+        // TrustStatement latest-revision-wins and stale rejection.
+        let signer = key(63);
+        let target = key(64).verifying_key().to_bytes();
+        let mut trust0 = target.to_vec();
+        trust0.push(TRUST_STANCE_VOUCH);
+        trust0.extend_from_slice(&text_bytes("vouch"));
+        let trust0_env =
+            build_statement_envelope(TYPE_TRUST_STATEMENT, 0, ts, &trust0, &signer).unwrap();
+        assert!(relay.accept_envelope(&trust0_env, now).is_ok());
+        assert_eq!(
+            relay.trust_stance(&signer.verifying_key().to_bytes(), &target),
+            Some(TRUST_STANCE_VOUCH)
+        );
+        let mut trust1 = target.to_vec();
+        trust1.push(TRUST_STANCE_FLAG);
+        trust1.extend_from_slice(&text_bytes("flag"));
+        let trust1_env =
+            build_statement_envelope(TYPE_TRUST_STATEMENT, 1, ts + 1, &trust1, &signer).unwrap();
+        assert!(relay.accept_envelope(&trust1_env, now).is_ok());
+        assert_eq!(
+            relay.trust_stance(&signer.verifying_key().to_bytes(), &target),
+            Some(TRUST_STANCE_FLAG)
+        );
+        assert!(relay.accept_envelope(&trust0_env, now).is_err());
+
+        // UserStatus expiry rejection and purge zero-overwrite.
+        let status_user = key(65);
+        let status_subject = status_user.verifying_key().to_bytes();
+        let mut status_payload = (now + 1_000).to_le_bytes().to_vec();
+        status_payload.extend_from_slice(&text_bytes("alive"));
+        status_payload.push(0);
+        let status_env =
+            build_statement_envelope(TYPE_USER_STATUS, 0, ts, &status_payload, &status_user)
+                .unwrap();
+        let status_id = parse_envelope(&status_env).unwrap().id();
+        assert!(relay.accept_envelope(&status_env, now).is_ok());
+        assert_eq!(relay.user_status_expiry(&status_subject), Some(now + 1_000));
+        let mut expired_payload = (now - 1).to_le_bytes().to_vec();
+        expired_payload.extend_from_slice(&text_bytes("old"));
+        expired_payload.push(0);
+        let expired_env =
+            build_statement_envelope(TYPE_USER_STATUS, 1, ts + 2, &expired_payload, &status_user)
+                .unwrap();
+        assert!(relay.accept_envelope(&expired_env, now).is_err());
+        assert!(relay.purge_expired_user_statuses(now + 2_000).unwrap() >= 1);
+        assert_eq!(relay.user_status_expiry(&status_subject), None);
+        let status_offset = relay.pool().lookup_eid(&status_id).unwrap();
+        let status_stored = relay.pool().envelope_at(status_offset).unwrap();
+        assert!(status_stored[114..].iter().all(|byte| *byte == 0));
+
+        // REPORT AEAD shell AAD, 24h age bound, and report_id dedupe.
+        let report_issuer_private = [0x44u8; 32];
+        let report_issuer = toloo::protocol::private::public_key_for(&report_issuer_private);
+        let sealed = seal_report_body(TYPE_REPORT_BUG, &report_issuer, b"bug").unwrap();
+        let mut report = Vec::new();
+        report.extend_from_slice(&TYPE_REPORT_BUG.to_le_bytes());
+        report.extend_from_slice(&report_issuer);
+        report.extend_from_slice(&[0x11; 16]);
+        report.extend_from_slice(&now.to_le_bytes());
+        report.extend_from_slice(&REPORT_FLAG_ANONYMOUS.to_le_bytes());
+        report.extend_from_slice(&[0; 32]);
+        report.extend_from_slice(&[0; 64]);
+        report.extend_from_slice(&sealed);
+        assert!(relay.accept_envelope(&report, now).is_ok());
+        let sealed2 = seal_report_body(TYPE_REPORT_BUG, &report_issuer, b"bug2").unwrap();
+        let mut duplicate_id = Vec::new();
+        duplicate_id.extend_from_slice(&TYPE_REPORT_BUG.to_le_bytes());
+        duplicate_id.extend_from_slice(&report_issuer);
+        duplicate_id.extend_from_slice(&[0x11; 16]);
+        duplicate_id.extend_from_slice(&(now + 1).to_le_bytes());
+        duplicate_id.extend_from_slice(&REPORT_FLAG_ANONYMOUS.to_le_bytes());
+        duplicate_id.extend_from_slice(&[0; 32]);
+        duplicate_id.extend_from_slice(&[0; 64]);
+        duplicate_id.extend_from_slice(&sealed2);
+        assert!(relay.accept_envelope(&duplicate_id, now).is_err());
+        let sealed_old = seal_report_body(TYPE_REPORT_BUG, &report_issuer, b"old").unwrap();
+        let mut old_report = Vec::new();
+        old_report.extend_from_slice(&TYPE_REPORT_BUG.to_le_bytes());
+        old_report.extend_from_slice(&report_issuer);
+        old_report.extend_from_slice(&[0x22; 16]);
+        old_report.extend_from_slice(&(now - MAX_REPORT_AGE_MS - 1).to_le_bytes());
+        old_report.extend_from_slice(&REPORT_FLAG_ANONYMOUS.to_le_bytes());
+        old_report.extend_from_slice(&[0; 32]);
+        old_report.extend_from_slice(&[0; 64]);
+        old_report.extend_from_slice(&sealed_old);
+        assert!(relay.accept_envelope(&old_report, now).is_err());
+
+        // HardBan zero-overwrites target payload in-place preserving header/index.
+        let author = key(66);
+        let target_room = [0x55; 32];
+        let (target_event, target_eid) = depth1_event(
+            TYPE_MESSAGE,
+            target_room,
+            0,
+            ts + 100,
+            &author,
+            &message_payload("hardban me"),
+        );
+        assert!(relay.accept_envelope(&target_event, now).is_ok());
+        let target_offset = relay.pool().lookup_eid(&target_eid).unwrap();
+        let hard_ban = ModerationAction {
+            target_kind: ModerationTargetKind::Eid,
+            target: target_eid,
+            action: ModerationActionHint::HardBan,
+            category: ModerationCategory::Malware,
+            country_code: [0, 0],
+        };
+        let hard_env = build_statement_envelope(
+            TYPE_MODERATION_ACTION,
+            0,
+            ts + 101,
+            &hard_ban.encode().unwrap(),
+            &moderator,
+        )
+        .unwrap();
+        assert!(relay.accept_envelope(&hard_env, now).is_ok());
+        assert!(relay.purged_eids().contains(&target_eid));
+        let stored = relay.pool().envelope_at(target_offset).unwrap();
+        assert_eq!(&stored[..2], &TYPE_MESSAGE.to_le_bytes());
+        assert!(stored[286..].iter().all(|byte| *byte == 0));
+        // RoomPin control envelopes remain intact (not wiped).
+        let mut pin_payload = target_eid.to_vec();
+        pin_payload.push(1);
+        let pin_room = key(67);
+        let pin_env =
+            build_statement_envelope(TYPE_ROOM_PIN, 0, ts + 102, &pin_payload, &pin_room).unwrap();
+        let pin_id = parse_envelope(&pin_env).unwrap().id();
+        assert!(relay.accept_envelope(&pin_env, now).is_ok());
+        let pin_offset = relay.pool().lookup_eid(&pin_id).unwrap();
+        assert!(
+            !relay.pool().envelope_at(pin_offset).unwrap()[114..]
+                .iter()
+                .all(|byte| *byte == 0)
+        );
+
+        // ClearLabel action is accepted.
+        let clear = ModerationAction {
+            target_kind: ModerationTargetKind::Pubkey,
+            target: [0x99; 32],
+            action: ModerationActionHint::Label,
+            category: ModerationCategory::ClearLabel,
+            country_code: [0, 0],
+        };
+        let clear_env = build_statement_envelope(
+            TYPE_MODERATION_ACTION,
+            1,
+            ts + 103,
+            &clear.encode().unwrap(),
+            &moderator,
+        )
+        .unwrap();
+        assert!(relay.accept_envelope(&clear_env, now).is_ok());
+        assert_eq!(
+            relay.moderation_actions().last().unwrap().category,
+            ModerationCategory::ClearLabel
+        );
+
+        // RevokeVerification immediately drops a verified Identity to Standard.
+        let subject = key(68);
+        let subject_pk = subject.verifying_key().to_bytes();
+        let mut identity = IdentityRecord::new_draft(
+            subject_pk,
+            0,
+            ts,
+            IdentityKind::Personal,
+            "alice",
+            "Alice",
+            [0; 32],
+        );
+        identity.sign_user(&subject).unwrap();
+        identity
+            .cosign_issuer(&custom_issuer, ts + IDENTITY_YEAR_MS, 0)
+            .unwrap();
+        let identity_bytes = identity.encode().unwrap();
+        assert!(relay.accept_envelope(&identity_bytes, now).is_ok());
+        assert_eq!(
+            relay.identities().effective_kind_at(&subject_pk, now),
+            IdentityKind::Personal
+        );
+        let revoke = ModerationAction {
+            target_kind: ModerationTargetKind::Pubkey,
+            target: subject_pk,
+            action: ModerationActionHint::Label,
+            category: ModerationCategory::RevokeVerification,
+            country_code: [0, 0],
+        };
+        let revoke_env = build_statement_envelope(
+            TYPE_MODERATION_ACTION,
+            2,
+            ts + 104,
+            &revoke.encode().unwrap(),
+            &moderator,
+        )
+        .unwrap();
+        assert!(relay.accept_envelope(&revoke_env, now).is_ok());
+        assert!(relay.revoked_pubkeys().contains(&subject_pk));
+        assert_eq!(
+            relay.identities().effective_kind_at(&subject_pk, now),
+            IdentityKind::Standard
+        );
+
+        drop(relay);
+        cleanup_relay(&pool_path);
     }
 }

@@ -197,6 +197,20 @@ Before building update machinery, align `src/protocol/` with `ENVELOPES.md`:
   combinations.
 - Regenerate golden vectors and test fixtures.
 - Keep transport and API modules independent of these changes.
+- Final Protocol 1.0 hardening: mandatory `verify_strict` everywhere,
+  0-indexed monotonic revisions, domain-separated `VerificationBadge`
+  issuer/affiliate signatures with `affiliate_issued_at_ms` and graceful
+  expiry, public Depth <= 2 vs Private recipient-ack Depth 3, strict monotonic
+  EVENT lifecycle upgrades, Private outer flag hygiene with inner whitelist and
+  strict inner parsing, sender/recipient/timestamp-bound DM KDF with
+  domain-separated rotating tags and 7-day X25519 key-rotation grace, unified
+  `EntityProfile`/`VerificationBadge`/`MediaAttachment` primitives, REPORT AEAD
+  shell AAD/age/replay/Fault proofs, toggleable Reactions and masked
+  multi-choice PollVote, Tombstone Message-only/scope rules, dual-signed
+  RoomRotate and current-authority Depth-2 verification, unified
+  `TrustStatement`, Trust/HardBan/ClearLabel/RevokeVerification moderation
+  state, in-place payload zero-overwrite for HardBan and expired UserStatus,
+  relative Table offsets, and streaming/decompression byte caps.
 
 ### 4.2 Bundled signed type registry
 
@@ -215,7 +229,7 @@ Schema restrictions for data-only registry updates:
 
 - declarative field grammar only: fixed integers, bounded byte strings/UTF-8,
   fixed arrays, bounded arrays, optional/required fields, enums/bitfields,
-  built-in primitives (`Text`, `AssetSource`, `ReplyHeader`, hashes);
+  built-in primitives (`Text`, `AssetSource`, `EntityProfile`, `VerificationBadge`, `MediaAttachment`, `ReplyHeader`, hashes);
 - no recursion, no dynamic code, no arbitrary URL fetching, no new authority
   rules;
 - every field has explicit bounds and total payload validation is bounded;
@@ -307,7 +321,7 @@ Add to `src/api/` before freeze:
 Split storage into two logical spaces while retaining the compact mmap design:
 
 1. **Authoritative pool**: fully validated envelopes and state; existing
-   zero-copy `StoragePool` semantics and in-place Depth 2/3 upgrades.
+   zero-copy `StoragePool` semantics, strictly monotonic in-place EVENT depth upgrades (public max Depth 2, Private recipient-ack Depth 3), and in-place payload zero-overwrite for HardBan/expired status while preserving slot alignment.
 2. **Opaque/quarantine pool**: raw envelope records with bounded metadata
    (type ID, size, hash, sender/room if verifiable, arrival time, TTL).
    Separate quotas and eviction; not included in authoritative room state.

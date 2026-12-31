@@ -19,22 +19,39 @@ use crate::api::{
     RegistryApplyResult, RegistryGetRequest, RegistryTransfer, ValidationStatus, decode_hash32,
     decode_hex, encode_hex, local_hello,
 };
+use ed25519_dalek::{Signature, VerifyingKey};
+
 use crate::protocol::authority::{AuthorityError, AuthorityRole, AuthoritySet, TrustedKey};
 use crate::protocol::directory::{DirectoryError, DirectoryListing, verify_directory_listing};
 use crate::protocol::envelope::{
     Envelope, EnvelopeError, FLAG_EPHEMERAL_NO_STORE, parse_event_envelope_any, verify_depth1_batch,
 };
 use crate::protocol::identity::{IdentityDirectory, IdentityError};
+use crate::protocol::interactions::{
+    PollVotePayload, ReactionPayload, same_event_scope, validate_poll_vote_mask,
+};
 use crate::protocol::moderation::{
-    ModerationAction, ModerationActionHint, ModerationError, ModerationTargetKind, ModerationTier,
+    ModerationAction, ModerationActionHint, ModerationCategory, ModerationError,
+    ModerationTargetKind, ModerationTier,
+};
+use crate::protocol::payload::{
+    parse_room_meta, parse_room_pin, parse_room_rotate, parse_room_rules_min_pow,
+    parse_trust_statement, parse_user_status_expires, room_rotate_signing_digest,
+};
+use crate::protocol::primitives::{
+    DirectoryCatalog, MessageAttachment, POLL_FLAG_MULTIPLE_CHOICE, VerificationBadge,
+    parse_message_payload,
 };
 use crate::protocol::registry::verify_registry;
 use crate::protocol::sequencing::{
     MergeEnvelope, RoomGenesis, RoomSequence, RoomSequencerCert, SequenceError,
 };
 use crate::protocol::types::{
-    EnvelopeClass, TYPE_DIRECTORY_LISTING, TYPE_MODERATION_ACTION, TYPE_ROOM_GENESIS,
-    TYPE_ROOM_MERGE, TYPE_ROOM_SEQUENCER_CERT, TypeId,
+    EnvelopeClass, TYPE_CALL_SIGNAL, TYPE_DIRECTORY_CATALOG, TYPE_DIRECTORY_LISTING, TYPE_IDENTITY,
+    TYPE_MESSAGE, TYPE_MODERATION_ACTION, TYPE_POLL_VOTE, TYPE_PRIVATE, TYPE_REACTION,
+    TYPE_ROOM_ANNOUNCE, TYPE_ROOM_FORK, TYPE_ROOM_GENESIS, TYPE_ROOM_MEMBER, TYPE_ROOM_MERGE,
+    TYPE_ROOM_META, TYPE_ROOM_PIN, TYPE_ROOM_ROTATE, TYPE_ROOM_RULES, TYPE_ROOM_SEQUENCER_CERT,
+    TYPE_ROOM_STATE_CHECKPOINT, TYPE_TOMBSTONE, TYPE_TRUST_STATEMENT, TYPE_USER_STATUS, TypeId,
 };
 use crate::protocol::validation::{ValidationError, parse_validated_envelope};
 use crate::server::archive::{RoomHistoryCursor, TieredConfig};
@@ -75,6 +92,7 @@ pub enum RelayEngineError {
     Sequence(SequenceError),
     Sync(SyncStoreError),
     Push(PushError),
+    Rejected(&'static str),
 }
 
 impl fmt::Display for RelayEngineError {
@@ -94,6 +112,7 @@ impl fmt::Display for RelayEngineError {
             Self::Sequence(error) => write!(f, "room sequencing error: {error}"),
             Self::Sync(error) => write!(f, "sync store error: {error}"),
             Self::Push(error) => write!(f, "push error: {error}"),
+            Self::Rejected(reason) => write!(f, "protocol policy violation: {reason}"),
         }
     }
 }
@@ -208,6 +227,15 @@ struct CachedHeadParts {
     proof: Option<Vec<u8>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KnownEvent {
+    event_type: u16,
+    room_or_tag: [u8; 32],
+    channel_id: u16,
+    attach_kind: u8,
+    poll: Option<(usize, bool)>,
+}
+
 /// Relay server state owning the registry, authoritative pool, and quarantine.
 pub struct RelayEngine {
     registry: RegistryStore,
@@ -234,6 +262,17 @@ pub struct RelayEngine {
     banned_pubkeys: BTreeSet<[u8; 32]>,
     blocked_hashes: BTreeSet<[u8; 32]>,
     purged_eids: BTreeSet<[u8; 32]>,
+    revoked_pubkeys: BTreeSet<[u8; 32]>,
+    report_ids: BTreeSet<[u8; 16]>,
+    trust_statements: BTreeMap<([u8; 32], [u8; 32]), (u64, u8)>,
+    user_status_expiry: BTreeMap<[u8; 32], u64>,
+    room_authorities: BTreeMap<[u8; 32], [u8; 32]>,
+    room_authority_roots: BTreeMap<[u8; 32], [u8; 32]>,
+    room_channels: BTreeMap<[u8; 32], BTreeSet<u16>>,
+    room_rules_min_pow: BTreeMap<[u8; 32], u8>,
+    known_events: BTreeMap<[u8; 32], KnownEvent>,
+    tombstoned_eids: BTreeSet<[u8; 32]>,
+    room_pins: BTreeSet<([u8; 32], [u8; 32])>,
 }
 
 impl RelayEngine {
@@ -378,6 +417,17 @@ impl RelayEngine {
             banned_pubkeys: BTreeSet::new(),
             blocked_hashes: BTreeSet::new(),
             purged_eids: BTreeSet::new(),
+            revoked_pubkeys: BTreeSet::new(),
+            report_ids: BTreeSet::new(),
+            trust_statements: BTreeMap::new(),
+            user_status_expiry: BTreeMap::new(),
+            room_authorities: BTreeMap::new(),
+            room_authority_roots: BTreeMap::new(),
+            room_channels: BTreeMap::new(),
+            room_rules_min_pow: BTreeMap::new(),
+            known_events: BTreeMap::new(),
+            tombstoned_eids: BTreeSet::new(),
+            room_pins: BTreeSet::new(),
         })
     }
 
@@ -698,6 +748,62 @@ impl RelayEngine {
         &self.purged_eids
     }
 
+    pub fn revoked_pubkeys(&self) -> &BTreeSet<[u8; 32]> {
+        &self.revoked_pubkeys
+    }
+
+    pub fn report_ids(&self) -> &BTreeSet<[u8; 16]> {
+        &self.report_ids
+    }
+
+    pub fn trust_stance(&self, signer_pk: &[u8; 32], target_pk: &[u8; 32]) -> Option<u8> {
+        self.trust_statements
+            .get(&(*signer_pk, *target_pk))
+            .map(|(_, stance)| *stance)
+    }
+
+    pub fn current_room_authority(&self, genesis_room_pk: &[u8; 32]) -> Option<[u8; 32]> {
+        self.room_authorities.get(genesis_room_pk).copied()
+    }
+
+    pub fn room_channels(&self, genesis_room_pk: &[u8; 32]) -> Option<&BTreeSet<u16>> {
+        self.room_channels.get(genesis_room_pk)
+    }
+
+    pub fn room_min_pow_bits(&self, genesis_room_pk: &[u8; 32]) -> u8 {
+        self.room_rules_min_pow
+            .get(genesis_room_pk)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn is_tombstoned(&self, eid: &[u8; 32]) -> bool {
+        self.tombstoned_eids.contains(eid)
+    }
+
+    pub fn is_pinned(&self, genesis_room_pk: &[u8; 32], eid: &[u8; 32]) -> bool {
+        self.room_pins.contains(&(*genesis_room_pk, *eid))
+    }
+
+    pub fn user_status_expiry(&self, subject_pk: &[u8; 32]) -> Option<u64> {
+        self.user_status_expiry.get(subject_pk).copied()
+    }
+
+    /// Purge expired UserStatus entries from relay state and pool payloads.
+    pub fn purge_expired_user_statuses(&mut self, now_ms: u64) -> Result<usize, RelayEngineError> {
+        let expired: Vec<[u8; 32]> = self
+            .user_status_expiry
+            .iter()
+            .filter(|(_, expires)| **expires != 0 && now_ms > **expires)
+            .map(|(subject, _)| *subject)
+            .collect();
+        for subject in &expired {
+            self.user_status_expiry.remove(subject);
+        }
+        let purged = self.pool.purge_expired_user_statuses(now_ms)?;
+        Ok(purged.max(expired.len()))
+    }
+
     /// Build this relay's `Hello` message for the current registry state.
     pub fn local_hello(&self) -> Result<Hello, ApiError> {
         local_hello(
@@ -753,6 +859,74 @@ impl RelayEngine {
             .collect()
     }
 
+    fn resolve_room_signer(&mut self, signer: &[u8; 32]) -> Result<[u8; 32], RelayEngineError> {
+        if let Some(&genesis) = self.room_authority_roots.get(signer) {
+            if self.room_authorities.get(&genesis).copied() == Some(*signer) {
+                return Ok(genesis);
+            }
+            return Err(RelayEngineError::Rejected("obsolete room authority"));
+        }
+        if let Some(&current) = self.room_authorities.get(signer) {
+            if current == *signer {
+                return Ok(*signer);
+            }
+            return Err(RelayEngineError::Rejected("obsolete room authority"));
+        }
+        self.room_authorities.insert(*signer, *signer);
+        self.room_authority_roots.insert(*signer, *signer);
+        Ok(*signer)
+    }
+
+    fn current_room_authority_or_self(&self, genesis: &[u8; 32]) -> [u8; 32] {
+        self.room_authorities
+            .get(genesis)
+            .copied()
+            .unwrap_or(*genesis)
+    }
+
+    fn verify_badge(
+        &self,
+        type_id: u16,
+        signer_pk: &[u8; 32],
+        revision: u64,
+        body_without_badge: &[u8],
+        badge: &VerificationBadge,
+        now_ms: u64,
+    ) -> Result<(), RelayEngineError> {
+        if badge.has_issuer_sig {
+            self.authorities
+                .verify_role(AuthorityRole::IdentityIssuer, &badge.issuer_pk)?;
+            badge
+                .verify_issuer(
+                    type_id,
+                    signer_pk,
+                    revision,
+                    body_without_badge,
+                    Some(&badge.issuer_pk),
+                )
+                .map_err(|_| RelayEngineError::Rejected("invalid badge issuer signature"))?;
+        }
+        if badge.has_org_sig {
+            badge
+                .verify_affiliation(type_id, signer_pk, Some(&badge.org_pk))
+                .map_err(|_| RelayEngineError::Rejected("invalid badge org signature"))?;
+            let parent_ok = self
+                .identities
+                .identity(&badge.org_pk)
+                .is_some_and(|parent| {
+                    parent.kind.can_affiliate()
+                        && parent.is_verified_at(now_ms)
+                        && !self.identities.is_verification_revoked(&badge.org_pk)
+                });
+            if !parent_ok {
+                return Err(RelayEngineError::Rejected(
+                    "badge affiliate parent is not verified",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn accept_envelope_inner(
         &mut self,
         bytes: &[u8],
@@ -784,11 +958,168 @@ impl RelayEngine {
                     if self.banned_pubkeys.contains(&event.header.sender_pk) {
                         return Err(ModerationError::InvalidField("sender pubkey is banned").into());
                     }
+                    let event_type = event.header.event_type;
+                    let is_private = event_type == TYPE_PRIVATE;
+                    let room_or_tag = event.header.room_or_tag;
+                    let channel_id = event.header.channel_id;
+
                     if event.header.sig_depth2 != [0; 64] {
-                        event.verify_depth2()?;
+                        if let Some(&genesis) = self.room_authority_roots.get(&room_or_tag)
+                            && genesis != room_or_tag
+                            && !self.room_authorities.contains_key(&room_or_tag)
+                        {
+                            return Err(RelayEngineError::Rejected(
+                                "EVENT room_or_tag must equal immutable genesis_room_pk",
+                            ));
+                        }
+                        let current = self.current_room_authority_or_self(&room_or_tag);
+                        event.verify_depth2_with_room_key(&current)?;
+                    }
+                    if !is_private && channel_id > 0 {
+                        let Some(channels) = self.room_channels.get(&room_or_tag) else {
+                            return Err(RelayEngineError::Rejected(
+                                "channel event before RoomMeta channel list",
+                            ));
+                        };
+                        if !channels.contains(&channel_id) {
+                            return Err(RelayEngineError::Rejected("unknown room channel_id"));
+                        }
+                    }
+                    if !is_private && event.depth() == 1 {
+                        let min_pow = self
+                            .room_rules_min_pow
+                            .get(&room_or_tag)
+                            .copied()
+                            .unwrap_or(0) as u32;
+                        if !event.verify_pow(min_pow) {
+                            return Err(EnvelopeError::PowNotMet.into());
+                        }
+                    }
+                    let eid = event.eid();
+                    let mut tombstone_target = None;
+                    match event_type {
+                        TYPE_MESSAGE => {}
+                        TYPE_REACTION => {
+                            let parsed = ReactionPayload::parse(event.payload).map_err(|_| {
+                                RelayEngineError::Rejected("invalid Reaction payload")
+                            })?;
+                            let target = *self.known_events.get(&parsed.target_eid).ok_or(
+                                RelayEngineError::Rejected("Reaction target_eid is unknown"),
+                            )?;
+                            if target.event_type != TYPE_MESSAGE
+                                || !same_event_scope(
+                                    &room_or_tag,
+                                    channel_id,
+                                    &target.room_or_tag,
+                                    target.channel_id,
+                                )
+                            {
+                                return Err(RelayEngineError::Rejected(
+                                    "Reaction target must be same-scope Message",
+                                ));
+                            }
+                        }
+                        TYPE_TOMBSTONE => {
+                            let target_eid: [u8; 32] = event
+                                .payload
+                                .get(..32)
+                                .ok_or(RelayEngineError::Rejected("truncated Tombstone"))?
+                                .try_into()
+                                .unwrap();
+                            let target = *self.known_events.get(&target_eid).ok_or(
+                                RelayEngineError::Rejected("Tombstone target_eid is unknown"),
+                            )?;
+                            if target.event_type != TYPE_MESSAGE {
+                                return Err(RelayEngineError::Rejected(
+                                    "Tombstone may target only Message",
+                                ));
+                            }
+                            if !same_event_scope(
+                                &room_or_tag,
+                                channel_id,
+                                &target.room_or_tag,
+                                target.channel_id,
+                            ) {
+                                return Err(RelayEngineError::Rejected(
+                                    "Tombstone target must be same-scope Message",
+                                ));
+                            }
+                            tombstone_target = Some(target_eid);
+                        }
+                        TYPE_POLL_VOTE => {
+                            let parsed = PollVotePayload::parse(event.payload).map_err(|_| {
+                                RelayEngineError::Rejected("invalid PollVote payload")
+                            })?;
+                            let target = *self.known_events.get(&parsed.target_eid).ok_or(
+                                RelayEngineError::Rejected("PollVote target_eid is unknown"),
+                            )?;
+                            if target.event_type != TYPE_MESSAGE
+                                || target.attach_kind != 0x04
+                                || !same_event_scope(
+                                    &room_or_tag,
+                                    channel_id,
+                                    &target.room_or_tag,
+                                    target.channel_id,
+                                )
+                            {
+                                return Err(RelayEngineError::Rejected(
+                                    "PollVote target must be same-scope Poll Message",
+                                ));
+                            }
+                            let Some((option_count, allow_multiple)) = target.poll else {
+                                return Err(RelayEngineError::Rejected(
+                                    "PollVote target has no Poll attachment",
+                                ));
+                            };
+                            validate_poll_vote_mask(
+                                option_count,
+                                allow_multiple,
+                                parsed.option_mask,
+                            )
+                            .map_err(|_| {
+                                RelayEngineError::Rejected("invalid PollVote option_mask")
+                            })?;
+                        }
+                        _ => {}
+                    }
+
+                    let (attach_kind, poll) = if event_type == TYPE_MESSAGE {
+                        match parse_message_payload(event.header.flags, event.payload) {
+                            Ok(message) => {
+                                let attach_kind = message.attachment.kind();
+                                let poll = match message.attachment {
+                                    MessageAttachment::Poll(poll) => Some((
+                                        poll.options.len(),
+                                        poll.poll_flags & POLL_FLAG_MULTIPLE_CHOICE != 0,
+                                    )),
+                                    _ => None,
+                                };
+                                (attach_kind, poll)
+                            }
+                            Err(_) => {
+                                return Err(RelayEngineError::Rejected("invalid Message payload"));
+                            }
+                        }
+                    } else {
+                        (0, None)
+                    };
+
+                    self.known_events.insert(
+                        eid,
+                        KnownEvent {
+                            event_type,
+                            room_or_tag,
+                            channel_id,
+                            attach_kind,
+                            poll,
+                        },
+                    );
+                    if let Some(target_eid) = tombstone_target {
+                        self.tombstoned_eids.insert(target_eid);
+                        self.room_pins.retain(|(_, pinned)| *pinned != target_eid);
                     }
                     if event.header.flags & FLAG_EPHEMERAL_NO_STORE != 0 {
-                        return Ok(EnvelopeDisposition::Ephemeral { id: event.eid() });
+                        return Ok(EnvelopeDisposition::Ephemeral { id: eid });
                     }
                 }
                 Envelope::Identity(identity) => {
@@ -811,35 +1142,36 @@ impl RelayEngine {
                 Envelope::Statement(statement) => {
                     statement.validate(now_ms)?;
                     statement.verify()?;
-                    if statement.type_id == TYPE_MODERATION_ACTION {
+                    let type_id = statement.type_id;
+                    let signer = statement.header.signer_pk;
+                    let revision = statement.header.revision;
+                    if type_id == TYPE_MODERATION_ACTION {
                         self.authorities
-                            .verify_role(AuthorityRole::Moderator, &statement.header.signer_pk)?;
+                            .verify_role(AuthorityRole::Moderator, &signer)?;
                         let action = ModerationAction::parse(statement.payload)?;
                         self.apply_moderation(action);
-                    } else if statement.type_id == TYPE_DIRECTORY_LISTING {
+                    } else if type_id == TYPE_DIRECTORY_LISTING {
                         let listing = verify_directory_listing(statement, &self.authorities)?;
                         self.directory_listings.push(listing);
-                    } else if statement.type_id == TYPE_ROOM_GENESIS {
+                    } else if type_id == TYPE_ROOM_GENESIS {
                         let genesis = RoomGenesis::parse(statement.payload)?;
-                        if statement.header.signer_pk != genesis.owner_pk {
+                        if signer != genesis.owner_pk {
                             return Err(SequenceError::NotAuthorized.into());
                         }
                         let kind = self
                             .identities
                             .identity(&genesis.owner_pk)
-                            .map(|record| record.kind)
+                            .map(|record| record.effective_kind_at(now_ms))
                             .unwrap_or(genesis.creator_kind);
                         self.room_seeding_policy.try_seed_room(
                             genesis.room_id,
                             genesis.owner_pk,
                             kind,
                         )?;
-                    } else if statement.type_id == TYPE_ROOM_SEQUENCER_CERT {
+                    } else if type_id == TYPE_ROOM_SEQUENCER_CERT {
                         let cert = RoomSequencerCert::parse(statement.payload)?;
                         cert.verify_at(now_ms, None, None)?;
-                        if statement.header.signer_pk != cert.owner_pk
-                            && statement.header.signer_pk != cert.sequencer_pk
-                        {
+                        if signer != cert.owner_pk && signer != cert.sequencer_pk {
                             return Err(SequenceError::NotAuthorized.into());
                         }
                         if let Some(existing) = self.sequencer_certs.get(&cert.room_id)
@@ -848,17 +1180,140 @@ impl RelayEngine {
                             return Err(SequenceError::EpochNotMonotonic.into());
                         }
                         self.sequencer_certs.insert(cert.room_id, cert);
-                    } else if statement.type_id == TYPE_ROOM_MERGE {
+                    } else if type_id == TYPE_ROOM_MERGE {
                         let merge = MergeEnvelope::parse(statement.payload)?;
-                        if statement.header.signer_pk != merge.author_pk {
+                        if signer != merge.author_pk {
                             return Err(SequenceError::NotAuthorized.into());
                         }
                         self.sync_store.record_merge(merge)?;
+                    } else if type_id == TYPE_TRUST_STATEMENT {
+                        let parsed = parse_trust_statement(statement.payload)
+                            .map_err(|_| RelayEngineError::Rejected("invalid TrustStatement"))?;
+                        if let Some(&(old_revision, _)) =
+                            self.trust_statements.get(&(signer, parsed.target_pk))
+                            && revision < old_revision
+                        {
+                            return Err(RelayEngineError::Rejected("stale TrustStatement"));
+                        }
+                        self.trust_statements
+                            .insert((signer, parsed.target_pk), (revision, parsed.stance));
+                    } else if type_id == TYPE_USER_STATUS {
+                        let expires = parse_user_status_expires(statement.payload)
+                            .map_err(|_| RelayEngineError::Rejected("invalid UserStatus"))?;
+                        if expires != 0 && now_ms > expires {
+                            return Err(RelayEngineError::Rejected("expired UserStatus"));
+                        }
+                        self.record_user_status(signer, expires);
+                    } else if type_id == TYPE_ROOM_ROTATE {
+                        let parsed = parse_room_rotate(statement.payload)
+                            .map_err(|_| RelayEngineError::Rejected("invalid RoomRotate"))?;
+                        let genesis = self.resolve_room_signer(&signer)?;
+                        let digest =
+                            room_rotate_signing_digest(&signer, &parsed.new_room_pk, revision);
+                        let key = VerifyingKey::from_bytes(&parsed.new_room_pk)
+                            .map_err(|_| RelayEngineError::Rejected("invalid new_room_pk"))?;
+                        let signature = Signature::from_bytes(&parsed.new_room_sig);
+                        key.verify_strict(&digest, &signature).map_err(|_| {
+                            RelayEngineError::Rejected("invalid RoomRotate new_room_sig")
+                        })?;
+                        self.room_authority_roots.remove(&signer);
+                        self.room_authority_roots
+                            .insert(parsed.new_room_pk, genesis);
+                        self.room_authorities.insert(genesis, parsed.new_room_pk);
+                    } else if type_id == TYPE_ROOM_META {
+                        let genesis = self.resolve_room_signer(&signer)?;
+                        let parsed = parse_room_meta(statement.payload)
+                            .map_err(|_| RelayEngineError::Rejected("invalid RoomMeta"))?;
+                        let badge_len = parsed
+                            .badge
+                            .encode()
+                            .map_err(|_| RelayEngineError::Rejected("invalid RoomMeta badge"))?
+                            .len();
+                        let body_without_badge = statement
+                            .payload
+                            .get(badge_len..)
+                            .ok_or(RelayEngineError::Rejected("invalid RoomMeta badge offset"))?;
+                        self.verify_badge(
+                            type_id,
+                            &signer,
+                            revision,
+                            body_without_badge,
+                            &parsed.badge,
+                            now_ms,
+                        )?;
+                        let mut channels = BTreeSet::new();
+                        channels.insert(0);
+                        for (channel_id, _) in parsed.channels {
+                            channels.insert(channel_id);
+                        }
+                        self.room_channels.insert(genesis, channels);
+                    } else if type_id == TYPE_DIRECTORY_CATALOG {
+                        let catalog = DirectoryCatalog::parse(statement.payload)
+                            .map_err(|_| RelayEngineError::Rejected("invalid DirectoryCatalog"))?;
+                        let badge_len = catalog
+                            .badge
+                            .encode()
+                            .map_err(|_| RelayEngineError::Rejected("invalid Catalog badge"))?
+                            .len();
+                        let rest = statement
+                            .payload
+                            .get(1 + badge_len..)
+                            .ok_or(RelayEngineError::Rejected("invalid Catalog badge offset"))?;
+                        let mut body_without_badge = Vec::with_capacity(1 + rest.len());
+                        body_without_badge.push(statement.payload[0]);
+                        body_without_badge.extend_from_slice(rest);
+                        self.verify_badge(
+                            type_id,
+                            &signer,
+                            revision,
+                            &body_without_badge,
+                            &catalog.badge,
+                            now_ms,
+                        )?;
+                    } else if type_id == TYPE_ROOM_RULES {
+                        let genesis = self.resolve_room_signer(&signer)?;
+                        let min_pow = parse_room_rules_min_pow(statement.payload)
+                            .map_err(|_| RelayEngineError::Rejected("invalid RoomRules"))?;
+                        self.room_rules_min_pow.insert(genesis, min_pow);
+                    } else if type_id == TYPE_ROOM_MEMBER {
+                        let _genesis = self.resolve_room_signer(&signer)?;
+                        crate::protocol::payload::validate_statement_payload(
+                            type_id,
+                            statement.payload,
+                        )
+                        .map_err(|_| RelayEngineError::Rejected("invalid RoomMember"))?;
+                    } else if type_id == TYPE_ROOM_PIN {
+                        let genesis = self.resolve_room_signer(&signer)?;
+                        let (target_eid, pin_action) = parse_room_pin(statement.payload)
+                            .map_err(|_| RelayEngineError::Rejected("invalid RoomPin"))?;
+                        if pin_action == 1 && self.tombstoned_eids.contains(&target_eid) {
+                            return Err(RelayEngineError::Rejected(
+                                "RoomPin may not target a tombstoned eid",
+                            ));
+                        }
+                        if pin_action == 1 {
+                            self.room_pins.insert((genesis, target_eid));
+                        } else {
+                            self.room_pins.remove(&(genesis, target_eid));
+                        }
+                    } else if matches!(
+                        type_id,
+                        TYPE_ROOM_ANNOUNCE | TYPE_ROOM_FORK | TYPE_ROOM_STATE_CHECKPOINT
+                    ) {
+                        let _genesis = self.resolve_room_signer(&signer)?;
+                        crate::protocol::payload::validate_statement_payload(
+                            type_id,
+                            statement.payload,
+                        )
+                        .map_err(|_| RelayEngineError::Rejected("invalid room statement"))?;
                     }
                 }
                 Envelope::Report(report) => {
                     report.validate(now_ms)?;
                     report.verify_reporter_signature()?;
+                    if !self.report_ids.insert(report.report_id) {
+                        return Err(RelayEngineError::Rejected("duplicate report_id"));
+                    }
                 }
             }
             envelope.id()
@@ -868,7 +1323,17 @@ impl RelayEngine {
         Ok(EnvelopeDisposition::Authoritative { id })
     }
 
+    fn record_user_status(&mut self, signer: [u8; 32], expires: u64) {
+        self.user_status_expiry.insert(signer, expires);
+    }
+
     fn apply_moderation(&mut self, action: ModerationAction) {
+        if action.category == ModerationCategory::RevokeVerification
+            && action.target_kind == ModerationTargetKind::Pubkey
+        {
+            self.revoked_pubkeys.insert(action.target);
+            self.identities.revoke_verification(&action.target);
+        }
         if action.category.tier() == ModerationTier::EmergencyPurge
             && action.action == ModerationActionHint::HardBan
         {
@@ -881,6 +1346,7 @@ impl RelayEngine {
                 }
                 ModerationTargetKind::Eid => {
                     self.purged_eids.insert(action.target);
+                    let _ = self.pool.wipe_payload_for_eid(&action.target);
                 }
                 ModerationTargetKind::RoomId | ModerationTargetKind::Custom => {}
             }

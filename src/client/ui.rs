@@ -1158,12 +1158,45 @@ pub fn render_profile_summary(
     profile: &EntityProfile,
     badge: &VerificationBadge,
 ) -> Div {
-    let badge_label = if badge.has_org_sig {
-        format!("{} · affiliated", kind.name())
-    } else if badge.has_issuer_sig {
-        format!("{} · verified", kind.name())
+    render_profile_summary_at(kind, profile, badge, 0)
+}
+
+/// Effective UI badge projection with graceful expiry.
+pub fn effective_profile_badge(
+    kind: IdentityKind,
+    badge: &VerificationBadge,
+    now_ms: u64,
+) -> (IdentityKind, &'static str) {
+    let issuer_active = badge.issuer_active_at(now_ms);
+    let org_active = badge.org_active_at(now_ms);
+    let effective_kind = if issuer_active {
+        kind
     } else {
-        kind.name().to_owned()
+        IdentityKind::Standard
+    };
+    let label = if org_active {
+        "affiliated"
+    } else if issuer_active {
+        "verified"
+    } else {
+        "standard"
+    };
+    (effective_kind, label)
+}
+
+/// Graceful badge expiry: an expired issuer or org badge renders as Standard.
+pub fn render_profile_summary_at(
+    kind: IdentityKind,
+    profile: &EntityProfile,
+    badge: &VerificationBadge,
+    now_ms: u64,
+) -> Div {
+    let (effective_kind, label) = effective_profile_badge(kind, badge, now_ms);
+    let issuer_active = label != "standard";
+    let badge_label = if label == "standard" {
+        effective_kind.name().to_owned()
+    } else {
+        format!("{} · {label}", effective_kind.name())
     };
     div().child(
         div()
@@ -1178,7 +1211,7 @@ pub fn render_profile_summary(
                     .font_weight(FontWeight::MEDIUM)
                     .child(profile.name.clone()),
             )
-            .when(kind != IdentityKind::Standard, |row| {
+            .when(issuer_active, |row| {
                 row.child(
                     div()
                         .px(px(6.))
@@ -1204,13 +1237,15 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
     let affiliate = message.affiliate;
     let media = message.media.clone();
     let has_text = !text.is_empty();
-    if let Some(media) = &media
-        && !media.thumbhash.is_empty()
-    {
-        this.thumbhash_cache
-            .borrow_mut()
-            .request(media.blake3_hash, &media.thumbhash);
-    }
+    let media_image = if let Some(media) = &media {
+        let mut cache = this.thumbhash_cache.borrow_mut();
+        if !media.thumbhash.is_empty() {
+            cache.request(media.blake3_hash, &media.thumbhash);
+        }
+        cache.image(&media.blake3_hash)
+    } else {
+        None
+    };
 
     let selected = this.selected_messages.contains(&id);
     let selection_active = !this.selected_messages.is_empty();
@@ -1325,7 +1360,7 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
                     ),
             )
         })
-        .when(!has_text && media.is_some(), |bubble| {
+        .when(media.is_some(), |bubble| {
             let media = media.as_ref().expect("media present");
             let label = match media.media_kind {
                 1 => "Photo",
@@ -1335,22 +1370,23 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
                 5 => "Sticker",
                 _ => media.alt.as_str(),
             };
-            bubble.child(
-                div()
-                    .id(("message-media", ix))
-                    .test_support()
-                    .min_w(px(180.))
-                    .min_h(px(96.))
-                    .px(px(12.))
-                    .py(px(10.))
-                    .rounded(px(10.))
-                    .bg(theme::message_hover())
-                    .border_1()
-                    .border_color(theme::border_strong())
-                    .text_xs()
-                    .text_color(theme::text_muted())
-                    .child(SharedString::from(label)),
-            )
+            let mut panel = div()
+                .id(("message-media", ix))
+                .test_support()
+                .min_w(px(180.))
+                .min_h(px(96.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(10.))
+                .bg(theme::message_hover())
+                .border_1()
+                .border_color(theme::border_strong())
+                .text_xs()
+                .text_color(theme::text_muted());
+            if let Some(image) = media_image.clone() {
+                panel = panel.child(gpui_kit::img(image).size(px(120.)));
+            }
+            bubble.child(panel.child(SharedString::from(label)))
         });
 
     let weak_checkbox = weak.clone();

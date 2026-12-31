@@ -8,12 +8,13 @@
 
 use core::fmt;
 
-use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use getrandom::getrandom;
 
 use crate::protocol::identity::IdentityRecord;
+use crate::protocol::report::MAX_REPORT_AGE_MS;
 use crate::protocol::types::{
     EnvelopeClass, FlagError, TYPE_IDENTITY, TYPE_MESSAGE, TYPE_PRIVATE, TypeId, validate_flags,
     validate_unknown_event_flags,
@@ -206,6 +207,7 @@ pub enum EnvelopeError {
     BatchVerificationFailed,
     InvalidStatement,
     InvalidReport,
+    ReportTooOld,
     InvalidReportFlags,
     InvalidReportSignature,
     InvalidIdentity,
@@ -237,6 +239,7 @@ impl fmt::Display for EnvelopeError {
             Self::BatchVerificationFailed => f.write_str("batch signature verification failed"),
             Self::InvalidStatement => f.write_str("invalid signed statement envelope"),
             Self::InvalidReport => f.write_str("invalid report envelope"),
+            Self::ReportTooOld => f.write_str("report timestamp is older than 24 hours"),
             Self::InvalidReportFlags => f.write_str("invalid report flags/reporter combination"),
             Self::InvalidReportSignature => f.write_str("invalid report reporter signature"),
             Self::InvalidIdentity => f.write_str("invalid Identity envelope"),
@@ -291,7 +294,7 @@ impl<'a> EventEnvelope<'a> {
                 return Err(EnvelopeError::InvalidCommitTimestamp);
             }
         } else {
-            if sig2_zero && !sig3_zero {
+            if !sig3_zero {
                 return Err(EnvelopeError::InvalidDepth);
             }
             if sig2_zero && self.header.commit_ts_ms != 0 {
@@ -334,14 +337,20 @@ impl<'a> EventEnvelope<'a> {
     }
 
     pub fn verify_depth2(&self) -> Result<(), EnvelopeError> {
+        self.verify_depth2_with_room_key(&self.header.room_or_tag)
+    }
+
+    /// Verify Depth-2 against the room's current authority public key. This
+    /// may differ from the immutable genesis `room_or_tag` after RoomRotate.
+    pub fn verify_depth2_with_room_key(&self, room_pk: &[u8; 32]) -> Result<(), EnvelopeError> {
         if self.header.sig_depth2 == [0; 64] {
             return Err(EnvelopeError::MissingDepth2Signature);
         }
         if self.header.event_type == TYPE_PRIVATE {
             return Err(EnvelopeError::InvalidDepth);
         }
-        let verifying_key = VerifyingKey::from_bytes(&self.header.room_or_tag)
-            .map_err(|_| EnvelopeError::InvalidPublicKey)?;
+        let verifying_key =
+            VerifyingKey::from_bytes(room_pk).map_err(|_| EnvelopeError::InvalidPublicKey)?;
         let signature = Signature::from_bytes(&self.header.sig_depth2);
         let digest = depth2_digest(&self.eid(), self.header.commit_ts_ms);
         verifying_key
@@ -350,6 +359,9 @@ impl<'a> EventEnvelope<'a> {
     }
 
     pub fn verify_depth3(&self, signer_pk: &[u8; 32]) -> Result<(), EnvelopeError> {
+        if self.header.event_type != TYPE_PRIVATE {
+            return Err(EnvelopeError::InvalidDepth);
+        }
         if self.header.sig_depth3 == [0; 64] {
             return Err(EnvelopeError::MissingDepth3Signature);
         }
@@ -484,6 +496,9 @@ impl<'a> ReportEnvelope<'a> {
         if self.created_at_ms > now_ms.saturating_add(MAX_FUTURE_SKEW_MS) {
             return Err(EnvelopeError::TimestampTooFarInFuture);
         }
+        if self.created_at_ms < now_ms.saturating_sub(MAX_REPORT_AGE_MS) {
+            return Err(EnvelopeError::ReportTooOld);
+        }
         Ok(())
     }
 
@@ -579,13 +594,7 @@ impl<'a> Envelope<'a> {
                 .validate_at(now_ms)
                 .map_err(|_| EnvelopeError::InvalidIdentity),
             Self::Statement(envelope) => envelope.validate(now_ms),
-            Self::Report(envelope) => {
-                envelope.validate_static()?;
-                if envelope.created_at_ms > now_ms.saturating_add(MAX_FUTURE_SKEW_MS) {
-                    return Err(EnvelopeError::TimestampTooFarInFuture);
-                }
-                Ok(())
-            }
+            Self::Report(envelope) => envelope.validate(now_ms),
         }
     }
 
@@ -667,7 +676,7 @@ pub fn parse_event_envelope_any(bytes: &[u8]) -> Result<EventEnvelope<'_>, Envel
     Ok(EventEnvelope { header, payload })
 }
 
-/// Parse a signed/cosigned Identity envelope (`USER` type `0x0103`).
+/// Parse a unified Identity envelope (`USER` type `0x0101`).
 pub fn parse_identity_envelope(bytes: &[u8]) -> Result<IdentityRecord, EnvelopeError> {
     IdentityRecord::parse(bytes).map_err(|_| EnvelopeError::InvalidIdentity)
 }
@@ -855,29 +864,13 @@ pub fn sign_depth3(header: &mut EventHeader, eid: &[u8; 32], signer: &SigningKey
     header.sig_depth3 = signer.sign(&digest).to_bytes();
 }
 
-/// Verify a batch of Depth 1 signatures using Ed25519 batch verification.
+/// Verify a batch of Depth 1 signatures strictly and sequentially so every
+/// check uses `verify_strict` (no malleable/small-order acceptance).
 pub fn verify_depth1_batch(envelopes: &[EventEnvelope<'_>]) -> Result<(), EnvelopeError> {
-    if envelopes.is_empty() {
-        return Ok(());
-    }
-    let digests: Vec<[u8; 32]> = envelopes
-        .iter()
-        .map(|envelope| depth1_digest(&envelope.eid()))
-        .collect();
-    let messages: Vec<&[u8]> = digests.iter().map(|digest| digest.as_slice()).collect();
-    let signatures: Vec<Signature> = envelopes
-        .iter()
-        .map(|envelope| Signature::from_bytes(&envelope.header.sig_depth1))
-        .collect();
-    let mut keys = Vec::with_capacity(envelopes.len());
     for envelope in envelopes {
-        keys.push(
-            VerifyingKey::from_bytes(&envelope.header.sender_pk)
-                .map_err(|_| EnvelopeError::InvalidPublicKey)?,
-        );
+        envelope.verify_depth1()?;
     }
-    ed25519_dalek::verify_batch(&messages, &signatures, &keys)
-        .map_err(|_| EnvelopeError::BatchVerificationFailed)
+    Ok(())
 }
 
 /// Build a signed Depth 1 EVENT envelope draft.
@@ -945,8 +938,13 @@ pub fn build_statement_envelope(
     Ok(out)
 }
 
-/// Seal a report plaintext body to an issuer X25519 public key.
-pub fn seal_report_body(issuer_pk: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, EnvelopeError> {
+/// Seal a report plaintext body to an issuer X25519 public key. The 2-byte
+/// REPORT shell (`type_id` u16 LE) is bound as AEAD AAD.
+pub fn seal_report_body(
+    type_id: u16,
+    issuer_pk: &[u8; 32],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, EnvelopeError> {
     let mut ephemeral_seed = [0u8; 32];
     getrandom(&mut ephemeral_seed).map_err(|_| EnvelopeError::InvalidReport)?;
     let ephemeral_pk = x25519_dalek::x25519(ephemeral_seed, x25519_dalek::X25519_BASEPOINT_BYTES);
@@ -959,8 +957,15 @@ pub fn seal_report_body(issuer_pk: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8
     key_hasher.update(issuer_pk);
     let key = key_hasher.finalize();
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_bytes()));
+    let aad = type_id.to_le_bytes();
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce), plaintext)
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
         .map_err(|_| EnvelopeError::InvalidReport)?;
     let mut sealed = Vec::with_capacity(32 + 12 + ciphertext.len());
     sealed.extend_from_slice(&ephemeral_pk);
@@ -969,8 +974,10 @@ pub fn seal_report_body(issuer_pk: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8
     Ok(sealed)
 }
 
-/// Open a sealed report body with the issuer X25519 private key and public key.
+/// Open a sealed report body with the issuer X25519 private key and public key,
+/// authenticating the 2-byte REPORT shell as AEAD AAD.
 pub fn open_report_body(
+    type_id: u16,
     issuer_private: &[u8; 32],
     issuer_pk: &[u8; 32],
     sealed: &[u8],
@@ -990,7 +997,14 @@ pub fn open_report_body(
     key_hasher.update(issuer_pk);
     let key = key_hasher.finalize();
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_bytes()));
+    let aad = type_id.to_le_bytes();
     cipher
-        .decrypt(Nonce::from_slice(nonce), ciphertext)
+        .decrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: ciphertext,
+                aad: &aad,
+            },
+        )
         .map_err(|_| EnvelopeError::InvalidReport)
 }

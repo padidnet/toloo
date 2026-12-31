@@ -137,7 +137,7 @@ Protocol 1.0.
 
 | Class | Type block | Signer / authority | Lifecycle model | Maximum total size |
 | --- | --- | --- | --- | --- |
-| `EVENT` | `0x0001..=0x00FF` | Author key + room authority where applicable | Append-only; Depth 1→2→3; optional ephemeral | 4,096 B |
+| `EVENT` | `0x0001..=0x00FF` | Author key + room authority where applicable | Append-only; public Depth 1→2, Private Depth 1/3 recipient ack; optional ephemeral | 4,096 B |
 | `USER` | `0x0100..=0x01FF` | User identity key | Monotonic revision, latest-wins | 4,096 B |
 | `TRUST` | `0x0200..=0x02FF` | Issuer / attester / curator key | Revisioned statements and list pointers | 4,096 B |
 | `ROOM` | `0x0300..=0x03FF` | Room authority key (`room_pk`) | Revisioned room state and room actions | 4,096 B |
@@ -174,8 +174,8 @@ Offset  Size  Field          Type        Description
 ──────────────────────────────────────────────────────────────────────────────
 [ Common shell at 0x0000..0x0002: type u16 LE ]
 0x0002  32 B  signer_pk      [u8; 32]    Ed25519 public key
-0x0022  8 B   revision       u64 (LE)    Monotonic revision for
-                                         (type, signer_pk)
+0x0022  8 B   revision       u64 (LE)    0-indexed monotonic revision for
+                                         (type, signer_pk); 0 = initial
 0x002A  8 B   timestamp_ms   u64 (LE)    Author Unix timestamp in ms
 0x0032  64 B  signature      [u8; 64]    Ed25519 signature (Section 4.1.1)
 0x0072  ...   payload        [u8]        Type-defined payload to end of
@@ -192,6 +192,13 @@ A receiver MUST reject envelopes where:
 - total size > 4096 or payload does not exactly match the type schema.
 - `signer_pk` is not a valid Ed25519 public key or is not permitted for the
   class/type.
+- Any Ed25519 signature fails `ed25519_dalek::VerifyingKey::verify_strict`.
+  Strict verification is mandatory for every signature check in this
+  specification (statement, EVENT Depth 1/2/3, `VerificationBadge`,
+  `RoomRotate`, and REPORT reporter signatures).
+- `revision` is 0-indexed: `revision == 0` for initial creation and every
+  update MUST use `new_revision > old_revision`. A lower or equal conflicting
+  revision is rejected (for the same `(type, signer_pk, state_key)`).
 - `revision` is lower than the highest valid revision seen for the same
   `(type, signer_pk)`.
 - Two different valid envelopes exist for the same
@@ -258,6 +265,9 @@ Flag combinations:
   MediaAttachment layout identical except for the “Ad / Sponsored” badge.
   Private/allowlisted relays may reject it with one bit test
   (`flags & 0x0020 != 0`).
+- On the outer `Private` header, ONLY `EPHEMERAL_NO_STORE` may be set; every
+  other outer bit (including `HAS_REPLY`, `IS_BOT_SENDER`, `BURN_AFTER_READ`,
+  `SPONSORED`, `AD_SPONSORED`) MUST be zero and carried in `inner_flags`.
 - `CallSignal` (`EVENT` type `0x0006`) MUST set `EPHEMERAL_NO_STORE`; when
   wrapped inside `Private`, both `inner_flags` and outer Private flags MUST set it.
 - `HAS_REPLY` on an `EVENT` media album is valid only with `group_index == 0`.
@@ -314,16 +324,36 @@ Validation rules:
 - Public events (type != Private):
   - Depth 1: `sig_depth2 == 0`, `sig_depth3 == 0`, `commit_ts_ms == 0`.
   - Depth 2: `sig_depth2 != 0`, `sig_depth3 == 0`, `commit_ts_ms != 0`.
-  - Depth 3: `sig_depth2 != 0`, `sig_depth3 != 0`, `commit_ts_ms != 0`.
+  - Maximum Depth is **2**: `sig_depth3 != [0; 64]` MUST be rejected for every
+    public event. Depth 3 is reserved exclusively for `0x0001 Private`
+    recipient acknowledgments.
   - Public room content types (`Message`, `Reaction`, `Tombstone`, `PollVote`)
-    require Depth 2 to enter committed room history. Depth 1 versions are uncommitted drafts retained
-    for at most `UNCOMMITTED_TTL_MS = 300_000` ms.
+    require Depth 2 to enter committed room history. Depth 1 versions are
+    uncommitted drafts retained for at most `UNCOMMITTED_TTL_MS = 300_000` ms.
+  - Uncommitted Depth-1 drafts MUST satisfy the room's active
+    `RoomRules.min_pow_bits` at submission and commit time; relays check PoW on
+    both drafts and committed public events.
+  - Depth-2 signatures are verified with `verify_strict` against the room's
+    **current** authority key (resolved by walking valid `RoomRotate`
+    envelopes in revision order), while `header.room_or_tag` is always the
+    immutable `genesis_room_pk`. Depth-2 signatures from rotated-out obsolete
+    keys MUST be rejected.
+  - `channel_id == 0` is the default/general channel (and official room-wide
+    channel for `RoomAnnounce`). Any public EVENT with `channel_id > 0` MUST
+    reference an active `channel_id` in the room's current `RoomMeta`; unknown
+    channels MUST be rejected before room authority commits Depth 2.
 - Private events (type Private):
   - `channel_id` MUST be 0.
   - `sig_depth2` MUST be zero and `commit_ts_ms` MUST be 0.
   - Allowed depths are Depth 1 (sender-created) and Depth 3 (recipient ack).
   - `sig_depth3` is signed by the recipient; its signer key is derived from
     the Private key exchange, not from `sender_pk`.
+- Monotonic lifecycle upgrade rule:
+  - For a given `eid`, depth upgrades are strictly monotonic (`1 → 2`, and for
+    Private `1 → 3`).
+  - Any duplicate `eid` whose incoming depth is `<= stored_depth` MUST be
+    dropped immediately without overwriting `sig_depth2`, `sig_depth3`, or
+    `commit_ts_ms`. This prevents Depth-2 → Depth-1 downgrade attacks.
 - `SPONSORED`, `HAS_REPLY`, `BURN_AFTER_READ`, `EPHEMERAL_NO_STORE`, and
   `CallSignal` flag rules from the EVENT flags table MUST be enforced before
   applying or storing the event.
@@ -343,7 +373,7 @@ eid = BLAKE3("toloo-event-id" || author_prefix || payload)
 ```
 
 `eid` excludes `sig_depth1`, `commit_ts_ms`, `sig_depth2`, and `sig_depth3`.
-It is invariant across Depth 1 → Depth 2 → Depth 3.
+It is invariant across lifecycle upgrades (public Depth 1 → 2; Private Depth 1/3 recipient ack).
 
 ```text
 sig_depth1 = Ed25519(sender_pk, BLAKE3("toloo-event-d1" || eid))
@@ -380,7 +410,8 @@ Decrypted plaintext layout (6-byte inner header):
 ```text
 Offset  Size  Field             Type        Description
 ──────────────────────────────────────────────────────────────────────────────
-+0x00   2 B   inner_event_type  u16 (LE)    EVENT type >= 0x0002; Private
++0x00   2 B   inner_event_type  u16 (LE)    Whitelisted EVENT type
+                                           (0x0002..=0x0006); Private
                                            nesting is invalid
 +0x02   2 B   inner_flags       u16 (LE)    Matches outer EVENT.flags bit-for-bit;
                                            BURN_AFTER_READ permitted here only
@@ -395,16 +426,44 @@ Limits and rules:
   inner payload. `MAX_PRIVATE_INNER_BYTES = 3,714`.
 - Plain UTF-8 `Message` text inside Private max: `3,710` bytes (4-byte minimal
   Message framing + text).
+- Outer flag hygiene: on the outer `Private` (`0x0001`) EVENT header, ONLY
+  `EPHEMERAL_NO_STORE` (`0x0004`) may be set. Every other outer flag bit
+  (`HAS_REPLY`, `IS_BOT_SENDER`, `BURN_AFTER_READ`, `SPONSORED`,
+  `AD_SPONSORED`, and reserved bits) MUST be 0 and carried inside
+  `inner_flags`.
+- Inner event whitelist: `inner_event_type` MUST be one of `0x0002 Message`,
+  `0x0003 Reaction`, `0x0004 Tombstone`, `0x0005 PollVote`, or `0x0006
+  CallSignal`. Unknown/dynamic inner types and nested `Private` are rejected.
+- Inner payload parsing is strict against `inner_flags`: for example, when
+  `inner_flags & HAS_REPLY != 0`, the 36-byte `ReplyHeader` sits at decrypted
+  offset `+0x06` immediately after the 6-byte inner header, followed by the
+  normal `Message` body.
 - `BURN_AFTER_READ` (`0x0008`) is valid only in `inner_flags` when
-  `burn_after_sec > 0`; it is invalid on the outer Private header.
-- `SPONSORED` is invalid in Private. `AD_SPONSORED` follows Message rules.
+  `burn_after_sec > 0`; it is invalid on the outer Private header. The
+  `burn_after_sec` countdown starts locally when the recipient views/renders
+  the decrypted message and then triggers local deletion from `toloo.redb`.
+- `SPONSORED` (`0x0010`) is invalid in `inner_flags` (rejected with
+  `FlagError::SponsoredInvalidInPrivate`); `AD_SPONSORED` follows Message
+  attachment rules.
 - When wrapping `0x0006 CallSignal` inside `Private`, clients MUST set
   `EPHEMERAL_NO_STORE` (`0x0004`) on BOTH `inner_flags` and the outer Private
   flags so relays forward encrypted WebRTC signaling in RAM without persisting
   SDP/ICE payloads.
-- Rotating DM tags accept the `day_epoch - 1`, `day_epoch`, and `day_epoch + 1`
+- KDF input binds sender, recipient, and timestamp:
+  `key = BLAKE3_KDF("toloo-v1-dm" || shared || sender_pk || recipient_pub ||
+  timestamp_ms_le || salt)`.
+- Rotating DM tag is domain-separated:
+  `tag = BLAKE3("toloo-v1-dm-tag" || pair_key || day_epoch_le)[0..8] ||
+  [0u8; 24]`. Lookup accepts `day_epoch - 1`, `day_epoch`, and `day_epoch + 1`
   candidates (`MAX_FUTURE_SKEW_MS = 300,000`) to prevent midnight clock-skew
   drops. Outer `room_or_tag` MUST match one candidate tag.
+- Sender multi-device self-recovery: a sender's secondary device recovers
+  `recipient_pub = recipient_hint XOR BLAKE3("toloo-v1-hint" || sender_priv ||
+  salt)`, validates it as a valid non-zero X25519 point, derives `shared`, and
+  can decrypt its own sent DM envelopes during sync.
+- Rotated-out X25519 private keys are retained locally for a seven-day grace
+  window (`KEY_ROTATION_GRACE_MS = 604,800,000`) so in-flight DMs across an
+  `enc_pk` rotation still decrypt.
 - Outer `sig_depth2` and `commit_ts_ms` MUST be zero.
 
 ### 4.4 REPORT profile
@@ -449,7 +508,11 @@ ephemeral_pk = ephemeral X25519 public key (first 32 bytes of sealed_body)
 shared       = X25519(ephemeral_priv, issuer_pk)
 key          = BLAKE3_KDF("toloo-report", shared || ephemeral_pk || issuer_pk)
 nonce        = 12 bytes following ephemeral_pk in sealed_body
-ciphertext   = ChaCha20-Poly1305(key, nonce, plaintext_report_payload)
+ciphertext   = ChaCha20-Poly1305(
+  key, nonce,
+  plaintext_report_payload,
+  AAD = shell[0x0000..0x0002]  // 2-byte global type ID, u16 LE
+)
 ```
 
 Reporter signature input, when signed:
@@ -485,6 +548,22 @@ Offset  Size  Field             Type        Description
 
 The type-specific tail fields are defined in Section 5.6.
 
+Issuer-side anti-replay and age bounds:
+
+- Reject `created_at_ms > now_ms + MAX_FUTURE_SKEW_MS` (5 minutes).
+- Reject `created_at_ms < now_ms - MAX_REPORT_AGE_MS` where
+  `MAX_REPORT_AGE_MS = 86_400_000` (24 hours).
+- Deduplicate by `report_id` (`[u8; 16]`); a second REPORT with the same
+  `report_id` MUST be rejected even if other header bytes differ.
+
+`0x0504 Fault` objective proof rule:
+
+- `rule_id == 0x0001` is `StatementEquivocation`; other rule IDs are rejected.
+- The proof is verified iff `evidence.len() == 2`, both evidence blobs decode as
+  signed statement envelopes, both signatures pass
+  `Ed25519::verify_strict`, both share identical `(type, signer_pk, revision)`,
+  and `content_id_1 != content_id_2`.
+
 ## 5. Type registry and payload schemas
 
 All variable-length payloads are packed contiguously in the listed order.
@@ -496,7 +575,7 @@ Authority: `signer_pk` is the user identity key. State is revisioned.
 
 #### `0x0101` Identity
 
-Consolidates the former UserMeta and Identity types on the 114-byte signed
+Unified self-authored Identity payload on the 114-byte signed
 statement header (Section 4.1), with `type = 0x0101` and `signature` as the
 Depth 1 user signature.
 
@@ -513,6 +592,12 @@ Payload:
                                                   value_len u16 LE, value_utf8]
 ```
 
+The embedded `VerificationBadge` is verified with the universal
+domain-separated inputs in Section 6.5. If the issuer badge or org affiliation
+is expired (`now_ms > expires_at_ms` or `now_ms > affiliate_expires_at_ms`),
+the badge/affiliation expires in the UI and the Identity is projected as
+`Standard` (unverified) while remaining structurally valid.
+
 #### `0x0102` UserStatus
 
 ```text
@@ -523,15 +608,26 @@ Payload:
 +..    ...   media            MediaAttachment present iff has_media == 1
 ```
 
+Relays and clients purge expired `UserStatus` entries once
+`expires_at_ms != 0 && now_ms > expires_at_ms`; expired statuses are rejected
+on ingest and removed from active state/storage payloads instead of gossiped.
+
 ### 5.2 TRUST (type range `0x0200..=0x02FF`)
 
-#### `0x0201` TrustVouch / `0x0202` TrustFlag
+#### `0x0201` TrustStatement
+
+Unified revocable trust statement
+keyed per `(signer_pk, target_pk)` latest-revision-wins.
 
 ```text
 Payload:
 +0x00  32 B  target_pk        [u8; 32]
-+0x20  ...   note             Text       Shared Text primitive (Section 6.1)
++0x20  1 B   stance           u8         0 = Revoke/Neutral, 1 = Vouch, 2 = Flag
++0x21  ...   note             Text       Shared Text primitive (Section 6.1)
 ```
+
+`0x0202` is unassigned in Protocol 1.0. Higher valid revisions replace older
+state for the same `(signer_pk, target_pk)`; stale revisions are rejected.
 
 #### `0x0203` CuratorList
 
@@ -542,8 +638,9 @@ Payload:
                                           thumbhash_len = 0, hash = list file hash
 ```
 
-The external curator list file is UTF-8 JSON, max 256 KiB, verified against
-`source.blake3_hash` before parsing.
+The external curator list file is UTF-8 JSON, max 256 KiB
+(`MAX_CURATOR_LIST_BYTES = 262,144`), verified against `source.blake3_hash`
+before parsing with a streaming socket-read byte cap.
 
 #### `0x0204` ModerationAction
 
@@ -555,9 +652,29 @@ Payload is exactly 38 bytes:
                                         4=asset_hash, 5=custom opaque (<=32 B)
 +0x01  32 B  target           [u8; 32]
 +0x21  1 B   action           u8        0=Label, 1=HardBan (Tier-1 only)
-+0x22  2 B   category         u16 LE    0x0001..=0x000F
-+0x24  2 B   country_code     [u8;2]    ISO alpha-2 only for CourtOrder (0,0=global)
++0x22  2 B   category         u16 LE    0x0000 ClearLabel, 0x0001..=0x000F,
+                                        0x0010 RevokeVerification
++0x24  2 B   country_code     [u8;2]    MUST be [0,0] unless category == CourtOrder;
+                                        CourtOrder accepts [0,0] or two uppercase
+                                        ASCII letters A..=Z
 ```
+
+Additional moderation rules:
+
+- `category == 0x0000 ClearLabel` is permitted only with `action == 0 Label`
+  and lifts a prior label on a higher statement revision.
+- `category == 0x0010 RevokeVerification` is Tier-2 Label, requires
+  `target_kind == 3 Pubkey`, and immediately revokes a compromised verified
+  Identity badge before its `expires_at_ms`.
+- `target_kind == 4 asset_hash` filters individual banned items referenced
+  inside `DirectoryCatalog` (`market.json` / `apps.json`) without invalidating
+  unrelated items in the same pack.
+- Tier-1 `HardBan` targeting an eid (`target_kind == 1`, including `0x0001
+  Private` eids): conforming relays zero-overwrite the target envelope's
+  payload bytes in-place in `pool.dat`, preserving record framing and SoA index
+  slot alignment, and stop gossiping/syncing it. Signed `RoomPin` control
+  envelopes remain intact so `RoomStateCheckpoint.state_root` Merkle hashes
+  never desync; clients simply hide pins that point to banned eids.
 
 ### 5.3 ROOM (type range `0x0300..=0x03FF`)
 
@@ -571,7 +688,11 @@ Payload:
 +..    ...   channels         repeated [channel_id u16 LE, name_len u8, name_utf8]
 ```
 
-Channel IDs are unique and in `1..=65535`; channel 0 is reserved.
+Channel IDs are unique and in `1..=65535`; channel 0 is the implicit default
+general channel and is not listed. Any EVENT with `channel_id > 0` must match
+an active channel in the room's current `RoomMeta`. The badge uses the
+domain-separated inputs in Section 6.5 and expires gracefully to `Standard` in
+the UI without invalidating the RoomMeta.
 
 #### `0x0302` RoomRules
 
@@ -594,15 +715,29 @@ Channel IDs are unique and in `1..=65535`; channel 0 is reserved.
 +0x21  ...   note             Text       Shared Text primitive (Section 6.1)
 ```
 
-A member may self-leave (`signer_pk == target_pk`, `member_state == 0`) unless
-banned.
+`RoomMember` is strictly single-authority: `signer_pk == current_room_pk` for
+every valid transition. A member may self-leave (`signer_pk == target_pk`,
+`member_state == 0`) unless banned.
 
 #### `0x0304` RoomRotate
 
 ```text
 +0x00  32 B  new_room_pk      [u8; 32]
-+0x20  ...   reason           Text
++0x20  64 B  new_room_sig     [u8; 64]
++0x60  ...   reason           Text
 ```
+
+Dual-signed authority rotation. The signed statement header is signed by the
+current `room_pk`; `new_room_sig` is signed by `new_room_pk` over:
+
+```text
+BLAKE3("toloo-room-rotate-v1" || signer_pk || new_room_pk || revision_le)
+```
+
+Both signatures are verified with `verify_strict`. Room authority walks valid
+`RoomRotate` envelopes in revision order. EVENT `room_or_tag` always equals the
+immutable `genesis_room_pk`, while Depth-2 signatures verify against the
+resolved `current_room_pk`; obsolete rotated-out keys are rejected.
 
 #### `0x0305` RoomPin
 
@@ -610,6 +745,9 @@ banned.
 +0x00  32 B  target_eid       [u8; 32]
 +0x20  1 B   pin_action       u8         1 = Pin, 0 = Unpin
 ```
+
+A valid `Tombstone` for `target_eid` implicitly unpins `target_eid`; any
+`RoomPin` targeting an already-tombstoned eid MUST be rejected.
 
 #### `0x0306` RoomAnnounce
 
@@ -624,11 +762,13 @@ banned.
 
 ```text
 +0x00  32 B  original_room_pk [u8; 32]
-+0x20  32 B  new_room_pk      [u8; 32]
-+0x40  8 B   fork_point_seq   u64 LE
-+0x48  32 B  fork_point_eid   [u8; 32]
-+0x68  ...   reason           Text
++0x20  8 B   fork_point_seq   u64 LE
++0x28  32 B  fork_point_eid   [u8; 32]
++0x48  ...   reason           Text
 ```
+
+The redundant `new_room_pk` field is removed: Section 4.1 `signer_pk` is
+already the forked room's authority key (`signer_pk == new_room_pk`).
 
 #### `0x0308` RoomStateCheckpoint
 
@@ -644,9 +784,9 @@ Six orthogonal core EVENT types:
 | --- | --- | --- |
 | `0x0001` | Private | Encrypted wrapper around an inner EVENT (Section 4.3) |
 | `0x0002` | Message | Text/caption plus optional unified Attachment union |
-| `0x0003` | Reaction | Target eid plus emoji/custom AssetSource |
-| `0x0004` | Tombstone | Retracted/deleted target eid |
-| `0x0005` | PollVote | Target Poll Message eid plus option index |
+| `0x0003` | Reaction | Target eid, action add/remove, emoji/custom AssetSource |
+| `0x0004` | Tombstone | Message-only target eid (irreversible) |
+| `0x0005` | PollVote | Target Poll Message eid plus u16 option bitmask |
 | `0x0006` | CallSignal | Ephemeral WebRTC signaling payload |
 
 Core types end at `0x0006`; dynamic registry types begin at `0x0007`.
@@ -686,19 +826,39 @@ Payload:
 #### `0x0003` Reaction / `0x0004` Tombstone
 
 ```text
-Reaction: [target_eid 32][fallback_len u8][fallback_utf8][has_custom u8]
+Reaction: [action u8 (1=Add, 0=Remove)][target_eid 32][fallback_len u8]
+          [fallback_utf8][has_custom u8]
           [custom_source AssetSource iff has_custom == 1]
 Tombstone: [target_eid 32]
 ```
 
+Reaction aggregation is latest-`(timestamp_ms, eid)`-wins per
+`(target_eid, sender_pk, reaction_key)`, deterministically supporting toggles
+and retractions without resolving reaction eids for `Tombstone`.
+
+`Tombstone` MAY ONLY target a `0x0002 Message` and is permanent/irreversible.
+Tombstones targeting another Tombstone, PollVote, or CallSignal MUST be
+rejected.
+
 #### `0x0005` PollVote
 
 ```text
-[target_eid 32][option_index u8 0..=9]
+[target_eid 32][option_mask u16 LE]
 ```
 
-PollVote separately mutates user poll state targeting a Message whose
-`attach_kind == 0x04`; single-choice polls replace the voter's previous choice.
+Bit `i` of `option_mask` selects option `i` (up to 10 options); `0x0000`
+retracts the vote. Validation against the target Poll rejects bits at or above
+`option_count` and, when `ALLOW_MULTIPLE_CHOICE` is clear, requires
+`option_mask.count_ones() <= 1`. Aggregation is latest-`(timestamp_ms, eid)`-
+wins per `(target_eid, sender_pk)`.
+
+`ANONYMOUS_VOTES` in a Poll is a UI presentation rule only: voter identities
+are hidden in the UI while `sender_pk` signatures on PollVote envelopes remain
+verifiable to prevent ballot stuffing.
+
+Scope rule: `Reaction`, `Tombstone`, and `PollVote` MUST reference a target_eid
+in the exact same `(room_or_tag, channel_id)` (or same DM pair); cross-room and
+cross-channel references MUST be rejected.
 
 #### `0x0006` CallSignal
 
@@ -721,7 +881,7 @@ Payload: [uri_len u16 LE][uri_utf8]
 
 #### `0x0402` DirectoryCatalog
 
-Unifies the former AssetMarket and AppMarket types.
+Unified sticker/emoji/theme/mini-app catalog pointer type.
 
 ```text
 Payload:
@@ -731,6 +891,12 @@ Payload:
 +..    ...   source           AssetSource    Section 6.3; asset_format = 0x03 Json,
                                           thumbhash_len = 0
 ```
+
+The badge uses the universal domain-separated signatures in Section 6.5 and
+expires gracefully to `Standard` in the UI. `market.json` is capped at
+`MAX_MARKET_JSON_BYTES = 262,144` and `apps.json` at
+`MAX_APPS_JSON_BYTES = 524,288`, enforced with streaming socket-read caps
+before buffering or hashing.
 
 External `market.json` and `apps.json` entries standardize on:
 
@@ -744,8 +910,12 @@ DirectoryListing is DirectoryCurator-signed listing/Sponsored placement.
 
 ### 5.6 REPORT (type range `0x0500..=0x05FF`)
 
-Type-specific ReportPayload tails are unchanged:
-`0x0501 Bug`, `0x0502 Telemetry`, `0x0503 Abuse`, `0x0504 Fault`, `0x0505 Manual`.
+`0x0501 Bug` (`[app_len u8][app][os_len u8][os][steps_len u16 LE][steps]`),
+`0x0502 Telemetry` (`[schema_len u8][schema][count u16 LE][key/value pairs]`),
+`0x0503 Abuse` (`[category u8][note_len u16 LE][note]`), `0x0504 Fault`
+(`[rule_id u16 LE][proof_kind u8]`; rule `0x0001` StatementEquivocation with two
+conflicting validly signed statement evidence blobs), and `0x0505 Manual`
+(`[subject_len u16 LE][subject][body_len u32 LE][body]`).
 ReportPayload targets accept `0x01 eid`, `0x02 pubkey`, `0x03 room_pk`,
 `0x04 asset_hash`, and `0x05 custom opaque bytes`.
 
@@ -768,6 +938,10 @@ Entity kinds: `0x01 Bold`, `0x02 Italic`, `0x03 Strikethrough`, `0x04 Spoiler`,
 `0x05 InlineCode`, `0x06 CodeBlock (language utf8)`, `0x07 Blockquote`,
 `0x08 ExplicitLink (URL <= 2048 B)`, `0x09 CustomEmoji (AssetSource)`,
 `0x0A Table ([rows 1..=32][cols 1..=16][cell_end_offsets u16 LE * rows*cols])`.
+
+For `0x0A Table`, each `cell_end_offset` is **relative to the entity's `offset`**
+(valid range `0..=len` of that entity span), monotonic non-decreasing, and MUST
+fall on a UTF-8 character boundary (`is_char_boundary` at `offset + cell_end`).
 
 ### 6.2 ReplyHeader
 
@@ -811,7 +985,8 @@ Shared across Users, Rooms, Sticker/Emoji/Theme Packs, and App Directories:
 
 ### 6.5 VerificationBadge
 
-Optional issuer/org attestation block. Unverified badges consume exactly 2 B
+Optional issuer/org attestation block shared by `0x0101 Identity`, `0x0301
+RoomMeta`, and `0x0402 DirectoryCatalog`. Unverified badges consume exactly 2 B
 (`has_issuer_sig = 0`, `has_org_sig = 0`).
 
 ```text
@@ -826,11 +1001,56 @@ Optional issuer/org attestation block. Unverified badges consume exactly 2 B
 [if 1:]
 +..    32 B  org_pk           [u8; 32]
 +..    2 B   affiliate_slot   u16 LE
++..    8 B   affiliate_issued_at_ms u64 LE
 +..    8 B   affiliate_expires_at_ms u64 LE
 +..    64 B  org_sig          [u8; 64]
 ```
 
 Unused issuer/org fields MUST be zero when their presence flag is 0.
+
+Universal domain-separated signatures (`verify_strict` mandatory):
+
+```text
+badge issuer (Depth 2):
+BLAKE3(
+  "toloo-badge-issuer-v1"
+  || type_u16_le
+  || signer_pk
+  || revision_le
+  || body_without_badge
+  || issued_at_ms_le
+  || expires_at_ms_le
+  || max_affiliates_le
+  || issuer_pk
+)
+
+target_id = BLAKE3("toloo-badge-target-v1" || type_u16_le || signer_pk)
+
+badge affiliate (Depth 3):
+BLAKE3(
+  "toloo-badge-affiliate-v1"
+  || target_id
+  || org_pk
+  || affiliate_slot_le
+  || affiliate_issued_at_ms_le
+  || affiliate_expires_at_ms_le
+)
+```
+
+`body_without_badge` is the envelope payload with the VerificationBadge block
+removed (for Identity: `kind || handle...`; for RoomMeta: `profile...`; for
+DirectoryCatalog: `catalog_kind || profile...`). This binds type, signer,
+revision, and content so a badge cannot be replayed across different envelope
+types, signers, or revisions. `target_id` deliberately omits revision/content
+so subjects can update profile revisions without breaking org affiliation, and
+only the parent `org_pk` can set `affiliate_issued_at_ms` used to resolve
+`affiliate_slot` reassignments.
+
+Graceful badge expiry: when `now_ms > expires_at_ms` or
+`now_ms > affiliate_expires_at_ms`, the verified badge / org affiliation expires
+in the UI; the underlying Identity / RoomMeta / DirectoryCatalog remains valid
+as `Standard` (unverified). Relays and clients still verify the signature
+structurally when present.
 
 ### 6.6 MediaAttachment
 
@@ -841,13 +1061,32 @@ Shared by Message media attachments, UserStatus, and RoomAnnounce.
                                0x04 Document, 0x05 Sticker
 +0x01  1 B   group_index   u8  0..=9
 +0x02  1 B   group_total   u8  1..=10, group_index < group_total
-+0x03  2 B   width         u16 LE
-+0x05  2 B   height        u16 LE
-+0x07  2 B   duration_sec  u16 LE
-+0x09  8 B   byte_size     u64 LE > 0
-+0x11  32 B  media_key     [u8; 32] (zero if public)
-+0x31  ...   source        AssetSource
++0x03  4 B   group_id      u32 LE
++0x07  2 B   width         u16 LE
++0x09  2 B   height        u16 LE
++0x0B  2 B   duration_sec  u16 LE
++0x0D  8 B   byte_size     u64 LE > 0
++0x15  32 B  media_key     [u8; 32] (zero if public)
++0x35  ...   source        AssetSource
 ```
+
+Album invariants:
+
+- Single item: `group_total == 1 && group_index == 0 && group_id == 0`.
+- Multi-item gallery album: `group_total in 2..=10`, `group_index < group_total`,
+  `group_id != 0`, and `media_kind` restricted to `0x01 Photo` or
+  `0x02 Video/GIF`. Albums for Audio (`0x03`), Document (`0x04`), and Sticker
+  (`0x05`) MUST be rejected.
+- Clients render partial albums non-blockingly as items arrive.
+
+Hash and encryption semantics:
+
+- `source.blake3_hash` is ALWAYS the BLAKE3 hash of the exact bytes served on
+  the mirror: ciphertext when `media_key != [0; 32]`, plaintext when
+  `media_key == [0; 32]`.
+- When `media_key != [0; 32]`, attachment bytes are encrypted/decrypted with
+  ChaCha20-Poly1305 using `key = media_key` and `nonce = [0u8; 12]` (ciphertext
+  followed by 16-byte tag).
 
 Media byte validation: WebP static/animated profiles enforce 512x512 max
 (stickers/photos/videos), 256x256 / 256 KiB avatars/icons, 100x100 custom
@@ -890,9 +1129,9 @@ toloo://<base64url-no-padding(zstd_compress(toloo_record_stream))>
 
 - `toloo_record_stream` is the concatenated `.toloo` record stream from
   Section 7.1.
-- Compression uses zstd. Decoders MUST impose an upper bound on decompressed
-  bytes and reject streams that exceed it, decompress to invalid record
-  framing, or contain trailing bytes.
+- Compression uses zstd. Decoders MUST enforce
+  `MAX_URI_DECOMPRESSED_BYTES = 262,144` (256 KiB) and reject streams that
+  exceed it, decompress to invalid record framing, or contain trailing bytes.
 - Base64url uses RFC 4648 URL-safe alphabet without `=` padding.
 - A decoded stream is parsed exactly as a `.toloo` file; URI encoding does not
   alter envelope validation.
@@ -946,30 +1185,49 @@ stages. Cheap checks MUST precede expensive cryptographic work.
 4. **EVENT pre-crypto checks**: depth/flags/channel/type constraints, PoW target
    where required (compute `eid` once for PoW and dedup).
 5. **Deduplication**: check `eid`/`content_id` against seen index. If exact
-   duplicate, stop after verifying the duplicate cannot be a lifecycle upgrade
-   (same id with more depth signatures MUST be merged/validated, not dropped).
-6. **Class signature checks**:
-   - USER/TRUST/ROOM/DIRECTORY: verify Ed25519 statement signature and
-     revision monotonicity, then validate payload schema.
-   - EVENT: verify `sig_depth1`; if Depth 2/3 verify `sig_depth2` (public
-     events) and `sig_depth3` where present; verify Depth 2 signer matches room
-     authority key for the room.
+   duplicate, compare incoming depth to stored depth: `new_depth > stored_depth`
+   is the only case eligible for verified in-place lifecycle merge; any
+   `new_depth <= stored_depth` MUST be dropped immediately without overwriting
+   `sig_depth2`, `sig_depth3`, or `commit_ts_ms`.
+6. **Class signature checks** (all Ed25519 checks use `verify_strict`):
+   - USER/TRUST/ROOM/DIRECTORY: verify statement signature and 0-indexed
+     monotonic revision; verify `VerificationBadge` domain-separated signatures
+     for badge-bearing USER/ROOM/DIRECTORY payloads; verify dual-signed
+     `RoomRotate.new_room_sig`; then validate payload schema.
+   - EVENT: verify `sig_depth1`; if Depth 2 verify `sig_depth2` against the
+     room's current authority (after walking valid RoomRotate revisions); public
+     events have maximum Depth 2 and Private Depth 3 is a recipient ack. Verify
+     scope/channel/target restrictions.
    - REPORT: verify optional reporter signature; issuer decrypts with issuer
-     private key and validates plaintext `ReportPayload`.
+     private key using the 2-byte shell as AEAD AAD, enforces future skew and
+     24-hour age bounds, deduplicates `report_id`, and validates plaintext
+     `ReportPayload` (including Fault rule 0x0001 proofs).
 7. **State/application checks**:
-   - Private: derive key, decrypt, validate inner header and inner EVENT payload.
-   - Room: verify room authority/version rules, apply latest revision.
-   - TRUST: evaluate/store statement or list pointer; local policy decides
-     follow/reject.
-   - DIRECTORY: store latest revision; fetch nothing during validation.
-   - REPORT: issuer-side schema/review handling.
+   - Private: check outer flag hygiene (only EPHEMERAL_NO_STORE), derive
+     sender/recipient/timestamp-bound key, decrypt, verify inner whitelist and
+     strict inner payload parsing against `inner_flags`, enforce CallSignal
+     EPHEMERAL propagation, and reject SPONSORED.
+   - USER: verify Identity badge domains and graceful expiry projection; purge
+     expired UserStatus (`expires_at_ms != 0 && now_ms > expires_at_ms`).
+   - Room: single-authority RoomMember (`signer_pk == current_room_pk`), valid
+     RoomRotate dual signatures, channel membership for `channel_id > 0`,
+     Tombstone implicit unpin, reject RoomPin of tombstoned eid, and evaluate
+     `RoomRules.min_pow_bits` on public events/drafts.
+   - TRUST: TrustStatement latest-revision-wins per `(signer_pk, target_pk)`;
+     ModerationAction rules including HardBan in-place payload zero-overwrite,
+     ClearLabel, RevokeVerification, strict country_code validation.
+   - DIRECTORY: store latest revision and verify badge domains; fetch nothing
+     during validation; cap external JSON with streaming read caps
+     (`MAX_CURATOR_LIST_BYTES`, `MAX_MARKET_JSON_BYTES`, `MAX_APPS_JSON_BYTES`).
+   - REPORT: issuer-side age/replay/dedupe and Fault proof verification.
 8. **Persistence/gossip**: append valid committed events to log, store
    latest-wins state as snapshot/revision, or deliver report locally. Never
    persist `EPHEMERAL_NO_STORE` or Report envelopes in room logs.
 
-Lifecycle merge rule for EVENT: a Depth 2 or Depth 3 envelope with the same
-`eid` as an existing Depth 1 event is an upgrade. It MUST be verified and
-merged in place; it MUST NOT be treated as a duplicate to drop.
+Lifecycle merge rule for EVENT: strictly monotonic upgrades only (`1 → 2` for
+public events, `1 → 3` recipient ack for Private). An incoming duplicate with
+`new_depth <= stored_depth` MUST be dropped immediately; it MUST NOT overwrite
+stored lifecycle fields (preventing Depth-2 → Depth-1 downgrades).
 
 ## 9. Unknown and unassigned types
 
@@ -993,7 +1251,7 @@ merged in place; it MUST NOT be treated as a duplicate to drop.
 | --- | --- |
 | EVENT | `0x0001` Private, `0x0002` Message, `0x0003` Reaction, `0x0004` Tombstone, `0x0005` PollVote, `0x0006` CallSignal |
 | USER | `0x0101` Identity, `0x0102` UserStatus |
-| TRUST | `0x0201` TrustVouch, `0x0202` TrustFlag, `0x0203` CuratorList, `0x0204` ModerationAction |
+| TRUST | `0x0201` TrustStatement, `0x0203` CuratorList, `0x0204` ModerationAction |
 | ROOM | `0x0301` RoomMeta, `0x0302` RoomRules, `0x0303` RoomMember, `0x0304` RoomRotate, `0x0305` RoomPin, `0x0306` RoomAnnounce, `0x0307` RoomFork, `0x0308` RoomStateCheckpoint, `0x0309` RoomGenesis, `0x030A` RoomSequencerCert, `0x030B` RoomMerge |
 | DIRECTORY | `0x0401` RelayAnnounce, `0x0402` DirectoryCatalog, `0x0404` DirectoryListing |
 | REPORT | `0x0501` Bug, `0x0502` Telemetry, `0x0503` Abuse, `0x0504` Fault, `0x0505` Manual |
@@ -1017,12 +1275,18 @@ Dynamic EVENT registry types occupy `0x0007..=0x00FF`. Maximum total sizes:
 | `MAX_PRIVATE_INNER_BYTES` | `3,714` | Max Private inner payload |
 | `DM_MAX_PLAINTEXT_BYTES` | `3,710` | Max plain Message text inside Private |
 | `PUBLIC_MAX_PLAINTEXT_BYTES` | `3,796` | Max plain Message text in public event |
-| `MAX_ASSET_URL_BYTES` | `2,048` | Max bytes per AssetSource entry |
+| `MAX_URL_BYTES` | `2,048` | Max bytes per AssetSource entry |
 | `MAX_ASSET_MIRRORS` | `4` | Max entries in AssetSource |
 | `MIN_THUMBHASH_BYTES` | `25` | Min ThumbHash bytes when present |
 | `MAX_THUMBHASH_BYTES` | `40` | Max ThumbHash bytes |
 | `MAX_MEDIA_GROUP_ITEMS` | `10` | Max items in media album |
 | `MAX_FUTURE_SKEW_MS` | `300,000` | Max future timestamp / DM tag skew |
+| `MAX_REPORT_AGE_MS` | `86,400,000` | Max REPORT age (24 hours) |
+| `MAX_URI_DECOMPRESSED_BYTES` | `262,144` | Max decompressed `toloo://` URI bytes |
+| `MAX_CURATOR_LIST_BYTES` | `262,144` | Max external curator list JSON bytes |
+| `MAX_MARKET_JSON_BYTES` | `262,144` | Max `market.json` bytes |
+| `MAX_APPS_JSON_BYTES` | `524,288` | Max `apps.json` bytes |
+| `KEY_ROTATION_GRACE_MS` | `604,800,000` | 7-day retained X25519 decrypt grace |
 | `MAX_POW_BITS` | `32` | Max RoomRules.min_pow_bits |
 | `DM_TAG_EPOCH_MS` | `86,400,000` | One day rotating DM tag epoch |
 

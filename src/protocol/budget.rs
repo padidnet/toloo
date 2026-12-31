@@ -30,7 +30,7 @@ const _: () = assert!(DM_MAX_PLAINTEXT_BYTES == 3710);
 pub enum ChatMode {
     /// Public room: plain UTF-8 bytes count against 3,796 bytes plus 4 B framing.
     PublicRoom,
-    /// Private DM: plain UTF-8 bytes count against 3,711 bytes plus 4 B Message
+    /// Private DM: plain UTF-8 bytes count against 3,710 bytes plus 4 B Message
     /// framing, 6 B private inner header, and 80 B crypto overhead.
     PrivateDm,
 }

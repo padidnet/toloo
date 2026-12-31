@@ -95,7 +95,7 @@ mod envelope {
     }
 
     #[test]
-    fn depth2_and_depth3_signatures_verify_with_room_and_author_keys() {
+    fn depth2_signatures_verify_and_public_depth3_is_rejected() {
         let author = test_signing_key(7);
         let room = test_signing_key(19);
         let payload = b"committed message";
@@ -124,16 +124,20 @@ mod envelope {
         parsed.validate(1_800_000_200_000).unwrap();
         parsed.verify_depth2().unwrap();
 
+        // Public room events are capped at Depth 2; Depth 3 is Private-only.
         sign_depth3(&mut lifecycle_header, &eid, &author);
         let mut depth3 = lifecycle_header.encode().to_vec();
         depth3.extend_from_slice(payload);
         let parsed = parse_event_envelope(&depth3).unwrap();
         assert_eq!(parsed.depth(), 3);
-        parsed.validate(1_800_000_200_000).unwrap();
-        parsed.verify_depth2().unwrap();
-        parsed
-            .verify_depth3(&author.verifying_key().to_bytes())
-            .unwrap();
+        assert_eq!(
+            parsed.validate(1_800_000_200_000),
+            Err(EnvelopeError::InvalidDepth)
+        );
+        assert_eq!(
+            parsed.verify_depth3(&author.verifying_key().to_bytes()),
+            Err(EnvelopeError::InvalidDepth)
+        );
     }
 
     #[test]
@@ -439,7 +443,7 @@ mod envelope {
         let issuer_private = [0x44u8; 32];
         let issuer_public = toloo::protocol::private::public_key_for(&issuer_private);
         let plaintext = b"report payload";
-        let sealed = seal_report_body(&issuer_public, plaintext).unwrap();
+        let sealed = seal_report_body(TYPE_REPORT_BUG, &issuer_public, plaintext).unwrap();
         assert!(sealed.len() >= 60);
 
         let mut bytes = Vec::new();
@@ -456,7 +460,7 @@ mod envelope {
         envelope.validate(1_800_000_001_000).unwrap();
         envelope.verify_reporter_signature().unwrap();
         assert_eq!(
-            open_report_body(&issuer_private, &issuer_public, &sealed).unwrap(),
+            open_report_body(TYPE_REPORT_BUG, &issuer_private, &issuer_public, &sealed).unwrap(),
             plaintext
         );
         assert!(matches!(
@@ -467,7 +471,15 @@ mod envelope {
         let mut tampered = bytes.clone();
         *tampered.last_mut().unwrap() ^= 1;
         let parsed = parse_report_envelope(&tampered).unwrap();
-        assert!(open_report_body(&issuer_private, &issuer_public, parsed.sealed_body).is_err());
+        assert!(
+            open_report_body(
+                TYPE_REPORT_BUG,
+                &issuer_private,
+                &issuer_public,
+                parsed.sealed_body
+            )
+            .is_err()
+        );
 
         let reporter = test_signing_key(5);
         let reporter_pk = reporter.verifying_key().to_bytes();
@@ -518,6 +530,22 @@ mod private {
     const ALICE_PRIV: [u8; 32] = [0x11; 32];
     const BOB_PRIV: [u8; 32] = [0x22; 32];
     const SALT: [u8; 32] = [0x5a; 32];
+    const TS: u64 = 1_800_000_000_000;
+
+    fn message_inner(text: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
+        out.push(0);
+        out.push(0);
+        out
+    }
+
+    fn reply_message_inner() -> Vec<u8> {
+        let mut out = vec![0x44; 36];
+        out.extend_from_slice(&message_inner("reply"));
+        out
+    }
 
     fn message_header() -> PrivateInnerHeader {
         PrivateInnerHeader {
@@ -543,8 +571,8 @@ mod private {
         let alice_pub = public_key_for(&ALICE_PRIV);
         let bob_pub = public_key_for(&BOB_PRIV);
         let header = message_header();
-        let inner = "سلام Toloo 👋".as_bytes();
-        let payload = encrypt_private(&ALICE_PRIV, &bob_pub, &SALT, header, inner).unwrap();
+        let inner = message_inner("سلام Toloo 👋");
+        let payload = encrypt_private(&ALICE_PRIV, &bob_pub, &SALT, TS, header, &inner).unwrap();
         assert_eq!(
             payload.len(),
             inner.len() + PRIVATE_OVERHEAD + PRIVATE_INNER_HEADER_LEN
@@ -558,10 +586,10 @@ mod private {
             "sender can recover a one-off recipient public key from the hint"
         );
 
-        let decoded_by_bob = decrypt_private(&BOB_PRIV, &alice_pub, &payload).unwrap();
+        let decoded_by_bob = decrypt_private(&BOB_PRIV, &alice_pub, &payload, TS).unwrap();
         assert_eq!(decoded_by_bob.header, header);
         assert_eq!(decoded_by_bob.inner_payload, inner);
-        let decoded_by_alice = decrypt_private(&ALICE_PRIV, &bob_pub, &payload).unwrap();
+        let decoded_by_alice = decrypt_private(&ALICE_PRIV, &bob_pub, &payload, TS).unwrap();
         assert_eq!(decoded_by_alice, decoded_by_bob);
     }
 
@@ -580,9 +608,10 @@ mod private {
         header.validate().unwrap();
 
         let bob_pub = public_key_for(&BOB_PRIV);
-        let payload = encrypt_private(&ALICE_PRIV, &bob_pub, &SALT, header, b"inner").unwrap();
+        let inner = reply_message_inner();
+        let payload = encrypt_private(&ALICE_PRIV, &bob_pub, &SALT, TS, header, &inner).unwrap();
         assert_eq!(
-            decrypt_private(&BOB_PRIV, &public_key_for(&ALICE_PRIV), &payload)
+            decrypt_private(&BOB_PRIV, &public_key_for(&ALICE_PRIV), &payload, TS)
                 .unwrap()
                 .header,
             header
@@ -649,26 +678,42 @@ mod private {
     #[test]
     fn rejects_tampered_ciphertext_and_oversized_inner_payload() {
         let bob_pub = public_key_for(&BOB_PRIV);
+        let secret = message_inner("secret");
         let mut payload =
-            encrypt_private(&ALICE_PRIV, &bob_pub, &SALT, message_header(), b"secret").unwrap();
+            encrypt_private(&ALICE_PRIV, &bob_pub, &SALT, TS, message_header(), &secret).unwrap();
         *payload.last_mut().unwrap() ^= 0xff;
         assert_eq!(
-            decrypt_private(&BOB_PRIV, &public_key_for(&ALICE_PRIV), &payload),
+            decrypt_private(&BOB_PRIV, &public_key_for(&ALICE_PRIV), &payload, TS),
             Err(PrivateError::DecryptionFailed)
         );
 
         let too_large = vec![b'a'; MAX_PRIVATE_INNER_BYTES + 1];
         assert_eq!(
-            encrypt_private(&ALICE_PRIV, &bob_pub, &SALT, message_header(), &too_large),
+            encrypt_private(
+                &ALICE_PRIV,
+                &bob_pub,
+                &SALT,
+                TS,
+                message_header(),
+                &too_large
+            ),
             Err(PrivateError::InnerPayloadTooLarge)
         );
 
-        let max_inner = vec![b'a'; MAX_PRIVATE_INNER_BYTES];
-        let payload =
-            encrypt_private(&ALICE_PRIV, &bob_pub, &SALT, message_header(), &max_inner).unwrap();
+        let max_inner = message_inner(&"a".repeat(3710));
+        assert_eq!(max_inner.len(), MAX_PRIVATE_INNER_BYTES);
+        let payload = encrypt_private(
+            &ALICE_PRIV,
+            &bob_pub,
+            &SALT,
+            TS,
+            message_header(),
+            &max_inner,
+        )
+        .unwrap();
         assert_eq!(payload.len(), 3800);
         assert_eq!(
-            decrypt_private(&BOB_PRIV, &public_key_for(&ALICE_PRIV), &payload)
+            decrypt_private(&BOB_PRIV, &public_key_for(&ALICE_PRIV), &payload, TS)
                 .unwrap()
                 .inner_payload,
             max_inner
@@ -678,13 +723,14 @@ mod private {
     #[test]
     fn deterministic_golden_vector_has_stable_layout() {
         let bob_pub = public_key_for(&BOB_PRIV);
+        let inner = message_inner("hello");
         let payload =
-            encrypt_private(&ALICE_PRIV, &bob_pub, &SALT, message_header(), b"hello").unwrap();
+            encrypt_private(&ALICE_PRIV, &bob_pub, &SALT, TS, message_header(), &inner).unwrap();
         assert_eq!(MAX_PRIVATE_INNER_BYTES, 3714);
         assert_eq!(MAX_PRIVATE_PLAINTEXT_BYTES, 3720);
         assert_eq!(PRIVATE_OVERHEAD, 80);
         assert_eq!(PRIVATE_INNER_HEADER_LEN, 6);
-        assert_eq!(payload.len(), 6 + PRIVATE_OVERHEAD + 5);
+        assert_eq!(payload.len(), 6 + PRIVATE_OVERHEAD + inner.len());
         assert_eq!(&payload[..PRIVATE_SALT_LEN], &SALT);
         assert_eq!(
             &payload[PRIVATE_SALT_LEN..PRIVATE_SALT_LEN + PRIVATE_HINT_LEN],
@@ -2261,5 +2307,502 @@ mod protocol_unification {
             &rotating_dm_tag(&pair_key, 20_002),
             ts
         ));
+    }
+}
+
+mod final_hardening_protocol {
+    use std::io::Cursor;
+
+    use ed25519_dalek::SigningKey;
+    use toloo::protocol::asset::*;
+    use toloo::protocol::envelope::*;
+    use toloo::protocol::interactions::*;
+    use toloo::protocol::payload::*;
+    use toloo::protocol::primitives::*;
+    use toloo::protocol::private::*;
+    use toloo::protocol::report::*;
+    use toloo::protocol::types::*;
+
+    fn key(byte: u8) -> SigningKey {
+        SigningKey::from_bytes(&[byte; 32])
+    }
+
+    fn message_payload(text: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&(text.len() as u16).to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
+        out.push(0);
+        out.push(0);
+        out
+    }
+
+    #[test]
+    fn badge_domain_separation_target_stability_and_issued_tamper() {
+        assert_eq!(BADGE_ISSUER_DOMAIN, b"toloo-badge-issuer-v1");
+        assert_eq!(BADGE_TARGET_DOMAIN, b"toloo-badge-target-v1");
+        assert_eq!(BADGE_AFFILIATE_DOMAIN, b"toloo-badge-affiliate-v1");
+        let issuer = key(1);
+        let signer = key(2);
+        let org = key(3);
+        let signer_pk = signer.verifying_key().to_bytes();
+        let org_pk = org.verifying_key().to_bytes();
+
+        let mut badge = VerificationBadge::default();
+        badge
+            .sign_issuer(
+                TYPE_ROOM_META,
+                &signer_pk,
+                0,
+                b"body-without-badge",
+                &issuer,
+                100,
+                1_000,
+                5,
+            )
+            .unwrap();
+        badge
+            .verify_issuer(
+                TYPE_ROOM_META,
+                &signer_pk,
+                0,
+                b"body-without-badge",
+                Some(&issuer.verifying_key().to_bytes()),
+            )
+            .unwrap();
+        assert!(
+            badge
+                .verify_issuer(
+                    TYPE_DIRECTORY_CATALOG,
+                    &signer_pk,
+                    0,
+                    b"body-without-badge",
+                    None
+                )
+                .is_err(),
+            "badge issuer signature cannot replay across envelope types"
+        );
+        assert!(
+            badge
+                .verify_issuer(TYPE_ROOM_META, &signer_pk, 1, b"body-without-badge", None)
+                .is_err()
+        );
+        assert!(
+            badge
+                .verify_issuer(TYPE_ROOM_META, &signer_pk, 0, b"other-body", None)
+                .is_err()
+        );
+
+        let target_id = badge_target_id(TYPE_ROOM_META, &signer_pk);
+        assert_eq!(target_id, badge_target_id(TYPE_ROOM_META, &signer_pk));
+        assert_ne!(
+            target_id,
+            badge_target_id(TYPE_IDENTITY, &signer_pk),
+            "target_id commits to type + signer"
+        );
+        badge
+            .sign_affiliation(TYPE_ROOM_META, &signer_pk, &org, 2, 500, 900)
+            .unwrap();
+        badge
+            .verify_affiliation(TYPE_ROOM_META, &signer_pk, Some(&org_pk))
+            .unwrap();
+        assert!(
+            badge
+                .verify_affiliation(TYPE_IDENTITY, &signer_pk, Some(&org_pk))
+                .is_err()
+        );
+        let mut tampered = badge.clone();
+        tampered.affiliate_issued_at_ms += 1;
+        assert!(
+            tampered
+                .verify_affiliation(TYPE_ROOM_META, &signer_pk, Some(&org_pk))
+                .is_err()
+        );
+        assert!(badge.issuer_active_at(1_000));
+        assert!(!badge.issuer_active_at(1_001));
+        assert!(badge.org_active_at(900));
+        assert!(!badge.org_active_at(901));
+    }
+
+    #[test]
+    fn report_aad_type_binding_replay_age_and_fault_proofs() {
+        let issuer_private = [0x44u8; 32];
+        let issuer_public = public_key_for(&issuer_private);
+        let sealed = seal_report_body(TYPE_REPORT_BUG, &issuer_public, b"report").unwrap();
+        assert_eq!(
+            open_report_body(TYPE_REPORT_BUG, &issuer_private, &issuer_public, &sealed).unwrap(),
+            b"report"
+        );
+        assert!(
+            open_report_body(TYPE_REPORT_ABUSE, &issuer_private, &issuer_public, &sealed).is_err(),
+            "shell type ID is AEAD AAD"
+        );
+
+        let envelope = ReportEnvelope {
+            type_id: TYPE_REPORT_BUG,
+            issuer_pk: issuer_public,
+            report_id: [0x11; 16],
+            created_at_ms: 1_800_000_000_000,
+            report_flags: REPORT_FLAG_ANONYMOUS,
+            reporter_pk: [0; 32],
+            reporter_signature: [0; 64],
+            sealed_body: &sealed,
+        };
+        let created = envelope.created_at_ms;
+        envelope.validate(created + MAX_REPORT_AGE_MS).unwrap();
+        assert_eq!(
+            envelope.validate(created + MAX_REPORT_AGE_MS + 1),
+            Err(EnvelopeError::ReportTooOld)
+        );
+        assert_eq!(
+            envelope.validate(created - MAX_FUTURE_SKEW_MS - 1),
+            Err(EnvelopeError::TimestampTooFarInFuture)
+        );
+        assert_eq!(MAX_REPORT_AGE_MS, 86_400_000);
+
+        let signer = key(9);
+        let first = build_statement_envelope(
+            TYPE_TRUST_STATEMENT,
+            0,
+            1_800_000_000_000,
+            b"stance-a",
+            &signer,
+        )
+        .unwrap();
+        let second = build_statement_envelope(
+            TYPE_TRUST_STATEMENT,
+            0,
+            1_800_000_000_000,
+            b"stance-b",
+            &signer,
+        )
+        .unwrap();
+        let fault = ReportPayload {
+            targets: vec![ReportTarget::Pubkey(signer.verifying_key().to_bytes())],
+            description: "equivocation".to_owned(),
+            evidence: vec![first.clone(), second.clone()],
+            type_tail: vec![0x01, 0x00, 0x01],
+        };
+        let encoded = fault.encode();
+        let parsed = ReportPayload::parse(TYPE_REPORT_FAULT, &encoded).unwrap();
+        assert_eq!(
+            parsed.type_tail,
+            vec![FAULT_RULE_STATEMENT_EQUIVOCATION as u8, 0x00, 0x01]
+        );
+        parsed.verify_fault_proof(TYPE_REPORT_FAULT).unwrap();
+
+        let duplicate = ReportPayload {
+            evidence: vec![first.clone(), first.clone()],
+            ..parsed.clone()
+        };
+        assert!(duplicate.verify_fault_proof(TYPE_REPORT_FAULT).is_err());
+        let mut mismatch = parsed.clone();
+        let third = build_statement_envelope(
+            TYPE_TRUST_STATEMENT,
+            1,
+            1_800_000_000_000,
+            b"stance-c",
+            &signer,
+        )
+        .unwrap();
+        mismatch.evidence = vec![first.clone(), third];
+        assert!(mismatch.verify_fault_proof(TYPE_REPORT_FAULT).is_err());
+        let mut tampered = parsed;
+        tampered.evidence[0][60] ^= 1;
+        assert!(tampered.verify_fault_proof(TYPE_REPORT_FAULT).is_err());
+    }
+
+    #[test]
+    fn private_outer_flags_whitelist_kdf_reply_and_self_recovery() {
+        let alice_priv = [0x31; 32];
+        let bob_priv = [0x32; 32];
+        let alice_pub = public_key_for(&alice_priv);
+        let bob_pub = public_key_for(&bob_priv);
+        let ts = 1_800_000_000_000u64;
+        let now = ts + 1_000;
+
+        for flags in [
+            FLAG_HAS_REPLY,
+            FLAG_IS_BOT_SENDER,
+            FLAG_BURN_AFTER_READ,
+            FLAG_SPONSORED,
+            FLAG_AD_SPONSORED,
+        ] {
+            let mut header = EventHeader {
+                event_type: TYPE_PRIVATE,
+                flags,
+                timestamp_ms: ts,
+                ..Default::default()
+            };
+            let bytes = build_depth1_envelope(&mut header, &[0u8; 86], &key(5), 0).unwrap();
+            assert!(
+                parse_event_envelope(&bytes).unwrap().validate(now).is_err(),
+                "outer Private flag {flags:#x} must be rejected"
+            );
+        }
+        let mut ok_header = EventHeader {
+            event_type: TYPE_PRIVATE,
+            flags: FLAG_EPHEMERAL_NO_STORE,
+            timestamp_ms: ts,
+            ..Default::default()
+        };
+        let ok_bytes = build_depth1_envelope(&mut ok_header, &[0u8; 86], &key(5), 0).unwrap();
+        parse_event_envelope(&ok_bytes)
+            .unwrap()
+            .validate(now)
+            .unwrap();
+
+        for inner_type in [TYPE_IDENTITY, TYPE_USER_STATUS, 0x0007] {
+            let header = PrivateInnerHeader {
+                inner_event_type: inner_type,
+                inner_flags: 0,
+                burn_after_sec: 0,
+            };
+            assert_eq!(header.validate(), Err(PrivateError::InvalidInnerEvent));
+        }
+        let sponsored = PrivateInnerHeader {
+            inner_event_type: TYPE_MESSAGE,
+            inner_flags: FLAG_SPONSORED,
+            burn_after_sec: 0,
+        };
+        assert_eq!(
+            sponsored.validate(),
+            Err(PrivateError::InvalidInnerFlags(
+                FlagError::SponsoredInvalidInPrivate
+            ))
+        );
+
+        let header = PrivateInnerHeader {
+            inner_event_type: TYPE_MESSAGE,
+            inner_flags: 0,
+            burn_after_sec: 0,
+        };
+        let salt = [0x77; 32];
+        let inner = message_payload("hello");
+        let payload = encrypt_private(&alice_priv, &bob_pub, &salt, ts, header, &inner).unwrap();
+        let payload_other_ts =
+            encrypt_private(&alice_priv, &bob_pub, &salt, ts + 1, header, &inner).unwrap();
+        assert_ne!(payload, payload_other_ts);
+        assert_eq!(
+            decrypt_private(&bob_priv, &alice_pub, &payload, ts + 1),
+            Err(PrivateError::DecryptionFailed)
+        );
+        let decoded = decrypt_private(&bob_priv, &alice_pub, &payload, ts).unwrap();
+        assert_eq!(decoded.inner_payload, inner);
+        // Sender secondary-device self-recovery from recipient_hint.
+        let recovered = decrypt_private_sent(&alice_priv, &payload, ts).unwrap();
+        assert_eq!(recovered, decoded);
+        let recovered_payload_salt: &[u8; 32] = payload[..32].try_into().unwrap();
+        let recovered_hint: &[u8; 32] = payload[32..64].try_into().unwrap();
+        assert_eq!(
+            recover_recipient_pub_checked(&alice_priv, recovered_payload_salt, recovered_hint)
+                .unwrap(),
+            bob_pub
+        );
+        assert_eq!(
+            encrypt_private(&alice_priv, &[0u8; 32], &salt, ts, header, &inner),
+            Err(PrivateError::InvalidRecipientPublicKey)
+        );
+
+        // HAS_REPLY inner flag places the 36-byte ReplyHeader at decrypted +0x06.
+        let reply_header = PrivateInnerHeader {
+            inner_event_type: TYPE_MESSAGE,
+            inner_flags: FLAG_HAS_REPLY,
+            burn_after_sec: 0,
+        };
+        let mut reply_inner = vec![0x55; 36];
+        reply_inner.extend_from_slice(&message_payload("reply"));
+        let reply_payload =
+            encrypt_private(&alice_priv, &bob_pub, &salt, ts, reply_header, &reply_inner).unwrap();
+        let decoded = decrypt_private(&bob_priv, &alice_pub, &reply_payload, ts).unwrap();
+        assert_eq!(&decoded.inner_payload[..36], &[0x55; 36]);
+        // The same bytes with HAS_REPLY unset fail strict inner parsing.
+        let wrong_flags =
+            encrypt_private(&alice_priv, &bob_pub, &salt, ts, header, &reply_inner).unwrap();
+        assert_eq!(
+            decrypt_private(&bob_priv, &alice_pub, &wrong_flags, ts),
+            Err(PrivateError::InvalidInnerPayload)
+        );
+
+        // Rotating DM tag is domain-separated.
+        let pair_key = [0x44; 32];
+        let day = 20_000u64;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"toloo-v1-dm-tag");
+        hasher.update(&pair_key);
+        hasher.update(&day.to_le_bytes());
+        let digest = hasher.finalize();
+        let mut expected = [0u8; 32];
+        expected[..8].copy_from_slice(&digest.as_bytes()[..8]);
+        assert_eq!(rotating_dm_tag(&pair_key, day), expected);
+
+        // Retired X25519 private keys remain usable for the 7-day grace window.
+        let old_priv = [0x66; 32];
+        let old_pub = public_key_for(&old_priv);
+        let new_priv = [0x67; 32];
+        let in_flight = encrypt_private(&alice_priv, &old_pub, &salt, ts, header, &inner).unwrap();
+        let mut ring = X25519KeyRing::new(old_priv);
+        ring.rotate(new_priv, ts);
+        assert_eq!(ring.retired_count(), 1);
+        let keys = ring.candidates(ts + KEY_ROTATION_GRACE_MS);
+        assert!(keys.contains(&old_priv));
+        let candidate = keys
+            .iter()
+            .find_map(|candidate| decrypt_private(candidate, &alice_pub, &in_flight, ts).ok())
+            .unwrap();
+        assert_eq!(candidate.inner_payload, inner);
+        assert_eq!(ring.purge(ts + KEY_ROTATION_GRACE_MS + 1), 1);
+        assert!(
+            !ring
+                .candidates(ts + KEY_ROTATION_GRACE_MS + 1)
+                .contains(&old_priv)
+        );
+    }
+
+    #[test]
+    fn reaction_poll_scope_table_and_stream_caps() {
+        assert_eq!(REACTION_REMOVE, 0);
+        assert_eq!(REACTION_ADD, 1);
+        let add = ReactionPayload {
+            action: REACTION_ADD,
+            target_eid: [1; 32],
+            fallback: "👍".to_owned(),
+            custom: None,
+        };
+        assert_eq!(ReactionPayload::parse(&add.encode().unwrap()).unwrap(), add);
+        let mut bad = add.clone();
+        bad.action = 2;
+        assert!(bad.validate().is_err());
+
+        let records = [
+            ReactionRecord {
+                target_eid: [1; 32],
+                sender_pk: [2; 32],
+                timestamp_ms: 10,
+                eid: [1; 32],
+                action: REACTION_ADD,
+                fallback: "👍".to_owned(),
+                custom_hash: None,
+            },
+            ReactionRecord {
+                target_eid: [1; 32],
+                sender_pk: [2; 32],
+                timestamp_ms: 20,
+                eid: [2; 32],
+                action: REACTION_REMOVE,
+                fallback: "👍".to_owned(),
+                custom_hash: None,
+            },
+            ReactionRecord {
+                target_eid: [1; 32],
+                sender_pk: [2; 32],
+                timestamp_ms: 20,
+                eid: [3; 32],
+                action: REACTION_ADD,
+                fallback: "👍".to_owned(),
+                custom_hash: None,
+            },
+        ];
+        let resolved = aggregate_reactions(&records);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(
+            resolved.values().next().unwrap().action,
+            REACTION_ADD,
+            "latest (timestamp, eid) add wins over earlier remove"
+        );
+
+        let vote = PollVotePayload {
+            target_eid: [4; 32],
+            option_mask: 0b101,
+        };
+        assert_eq!(PollVotePayload::parse(&vote.encode()).unwrap(), vote);
+        assert!(validate_poll_vote_mask(3, true, 0b101).is_ok());
+        assert!(validate_poll_vote_mask(3, false, 0b101).is_err());
+        assert!(validate_poll_vote_mask(3, true, 0b1001).is_err());
+        assert!(validate_poll_vote_mask(3, true, 0).is_ok());
+        let votes = [
+            PollVoteRecord {
+                target_eid: [4; 32],
+                sender_pk: [1; 32],
+                timestamp_ms: 10,
+                eid: [1; 32],
+                option_mask: 0b11,
+            },
+            PollVoteRecord {
+                target_eid: [4; 32],
+                sender_pk: [1; 32],
+                timestamp_ms: 20,
+                eid: [1; 32],
+                option_mask: 0b10,
+            },
+            PollVoteRecord {
+                target_eid: [4; 32],
+                sender_pk: [2; 32],
+                timestamp_ms: 15,
+                eid: [2; 32],
+                option_mask: 0b00,
+            },
+        ];
+        let tally = resolve_poll_votes(2, true, &votes).unwrap();
+        assert_eq!(tally.counts, vec![0, 1]);
+        assert!(same_event_scope(&[1; 32], 3, &[1; 32], 3));
+        assert!(!same_event_scope(&[1; 32], 3, &[1; 32], 4));
+        assert!(!same_event_scope(&[1; 32], 0, &[2; 32], 0));
+
+        // Table cell end offsets are relative to the entity span offset.
+        let relative_extra = [1u8, 1, 3, 0];
+        let table = ParsedText {
+            text: "xxxabc",
+            entities: vec![ParsedTextEntity {
+                offset: 3,
+                len: 3,
+                kind: EntityKind::Table,
+                extra: &relative_extra,
+            }],
+        };
+        table.validate().unwrap();
+        let absolute_extra = [1u8, 1, 6, 0];
+        let absolute = ParsedText {
+            text: "xxxabc",
+            entities: vec![ParsedTextEntity {
+                offset: 3,
+                len: 3,
+                kind: EntityKind::Table,
+                extra: &absolute_extra,
+            }],
+        };
+        assert_eq!(absolute.validate(), Err(TextError::InvalidTable));
+
+        assert_eq!(MAX_URI_DECOMPRESSED_BYTES, 262_144);
+        assert_eq!(MAX_CURATOR_LIST_BYTES, 262_144);
+        assert_eq!(MAX_MARKET_JSON_BYTES, 262_144);
+        assert_eq!(MAX_APPS_JSON_BYTES, 524_288);
+        let mut exact = Cursor::new(vec![0u8; MAX_CURATOR_LIST_BYTES]);
+        assert_eq!(
+            read_stream_capped(&mut exact, MAX_CURATOR_LIST_BYTES)
+                .unwrap()
+                .len(),
+            MAX_CURATOR_LIST_BYTES
+        );
+        let mut over = Cursor::new(vec![0u8; MAX_MARKET_JSON_BYTES + 1]);
+        assert!(read_stream_capped(&mut over, MAX_MARKET_JSON_BYTES).is_err());
+
+        // Strict Ed25519 check rejects a mutated non-canonical signature.
+        let author = key(8);
+        let mut header = EventHeader {
+            event_type: TYPE_MESSAGE,
+            timestamp_ms: 1_800_000_000_000,
+            room_or_tag: [0x22; 32],
+            ..Default::default()
+        };
+        let mut bytes =
+            build_depth1_envelope(&mut header, &message_payload("strict"), &author, 0).unwrap();
+        let parsed = parse_event_envelope(&bytes).unwrap();
+        parsed.verify_depth1().unwrap();
+        bytes[86] ^= 0x80;
+        let tampered = parse_event_envelope(&bytes).unwrap();
+        assert_eq!(
+            tampered.verify_depth1(),
+            Err(EnvelopeError::InvalidSignature)
+        );
     }
 }

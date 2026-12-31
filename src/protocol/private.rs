@@ -12,8 +12,12 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 
 use crate::protocol::envelope::{
     FLAG_EPHEMERAL_NO_STORE, INNER_FLAG_BURN_AFTER_READ, MAX_FUTURE_SKEW_MS, MAX_PAYLOAD_BYTES,
+    validate_flags,
 };
-use crate::protocol::types::{FlagError, TypeId, validate_flags};
+use crate::protocol::types::{
+    FlagError, TYPE_CALL_SIGNAL, TYPE_MESSAGE, TYPE_POLL_VOTE, TYPE_PRIVATE, TYPE_REACTION,
+    TYPE_TOMBSTONE, TypeId,
+};
 
 /// Random per-message salt length.
 pub const PRIVATE_SALT_LEN: usize = 32;
@@ -27,18 +31,20 @@ pub const PRIVATE_OVERHEAD: usize = PRIVATE_SALT_LEN + PRIVATE_HINT_LEN + PRIVAT
 pub const PRIVATE_INNER_HEADER_LEN: usize = 6;
 /// Maximum decrypted plaintext passed to ChaCha20-Poly1305.
 pub const MAX_PRIVATE_PLAINTEXT_BYTES: usize = MAX_PAYLOAD_BYTES - PRIVATE_OVERHEAD;
-/// Maximum `inner_payload` bytes after the 5-byte inner header.
+/// Maximum `inner_payload` bytes after the 6-byte inner header.
 pub const MAX_PRIVATE_INNER_BYTES: usize = MAX_PRIVATE_PLAINTEXT_BYTES - PRIVATE_INNER_HEADER_LEN;
 /// Minimum complete Private wrapper payload length.
 pub const MIN_PRIVATE_PAYLOAD_BYTES: usize = PRIVATE_OVERHEAD + PRIVATE_INNER_HEADER_LEN;
 /// Milliseconds in one rotating DM tag day epoch.
 pub const DM_TAG_EPOCH_MS: u64 = 86_400_000;
+/// Retired X25519 private keys remain decrypt-capable for seven days.
+pub const KEY_ROTATION_GRACE_MS: u64 = 7 * DM_TAG_EPOCH_MS;
 
 const _: () = assert!(PRIVATE_OVERHEAD == 80);
 const _: () = assert!(MAX_PRIVATE_PLAINTEXT_BYTES == 3720);
 const _: () = assert!(MAX_PRIVATE_INNER_BYTES == 3714);
 
-/// Decrypted 5-byte inner header carried inside every Private wrapper.
+/// Decrypted 6-byte inner header carried inside every Private wrapper.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PrivateInnerHeader {
     /// Inner event type (`>= 0x0002`; Private nesting is rejected).
@@ -70,12 +76,15 @@ impl PrivateInnerHeader {
         })
     }
 
-    /// Validate inner event type, flags, and burn-after-read duration rules.
+    /// Validate inner event type whitelist, flags, and burn-after-read rules.
     pub fn validate(&self) -> Result<(), PrivateError> {
-        let Some(ty) = TypeId::from_u16(self.inner_event_type) else {
+        let Some(_ty) = TypeId::from_u16(self.inner_event_type) else {
             return Err(PrivateError::InvalidInnerEvent);
         };
-        if ty.is_private() || ty.class() != crate::protocol::types::EnvelopeClass::Event {
+        if !matches!(
+            self.inner_event_type,
+            TYPE_MESSAGE | TYPE_REACTION | TYPE_TOMBSTONE | TYPE_POLL_VOTE | TYPE_CALL_SIGNAL
+        ) {
             return Err(PrivateError::InvalidInnerEvent);
         }
         validate_flags(self.inner_event_type, self.inner_flags, false, true)
@@ -94,7 +103,7 @@ impl PrivateInnerHeader {
 /// Successfully decrypted Private wrapper contents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecryptedPrivate {
-    /// Decoded and validated 5-byte inner header.
+    /// Decoded and validated 6-byte inner header.
     pub header: PrivateInnerHeader,
     /// Exact inner payload bytes for `header.inner_event_type`.
     pub inner_payload: Vec<u8>,
@@ -110,14 +119,16 @@ pub fn validate_private_flag_propagation(
     header: &PrivateInnerHeader,
 ) -> Result<(), PrivateError> {
     header.validate()?;
-    if header.inner_event_type == crate::protocol::types::TYPE_CALL_SIGNAL
+    if outer_flags & INNER_FLAG_BURN_AFTER_READ != 0 {
+        return Err(PrivateError::OuterBurnAfterRead);
+    }
+    validate_flags(TYPE_PRIVATE, outer_flags, false, false)
+        .map_err(PrivateError::InvalidOuterFlags)?;
+    if header.inner_event_type == TYPE_CALL_SIGNAL
         && (header.inner_flags & FLAG_EPHEMERAL_NO_STORE == 0
             || outer_flags & FLAG_EPHEMERAL_NO_STORE == 0)
     {
         return Err(PrivateError::InnerFlagsPropagation);
-    }
-    if outer_flags & INNER_FLAG_BURN_AFTER_READ != 0 {
-        return Err(PrivateError::OuterBurnAfterRead);
     }
     Ok(())
 }
@@ -129,7 +140,7 @@ pub enum PrivateError {
     InnerPayloadTooLarge,
     /// Payload is too short or has an invalid layout.
     InvalidPayload,
-    /// Decrypted plaintext is shorter than the 5-byte inner header.
+    /// Decrypted plaintext is shorter than the 6-byte inner header.
     InvalidInnerHeader,
     /// Inner event type is unregistered or nests Private.
     InvalidInnerEvent,
@@ -145,12 +156,18 @@ pub enum PrivateError {
     InnerFlagsPropagation,
     /// BURN_AFTER_READ must not appear on the outer Private header.
     OuterBurnAfterRead,
+    /// Outer Private header may only set EPHEMERAL_NO_STORE.
+    InvalidOuterFlags(FlagError),
+    /// Decrypted inner payload failed strict parsing against inner_flags.
+    InvalidInnerPayload,
+    /// Recovered recipient X25519 public key is not a valid non-zero point.
+    InvalidRecipientPublicKey,
 }
 
 impl fmt::Display for PrivateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InnerPayloadTooLarge => f.write_str("private inner payload exceeds 3715 bytes"),
+            Self::InnerPayloadTooLarge => f.write_str("private inner payload exceeds 3714 bytes"),
             Self::InvalidPayload => f.write_str("invalid Private wrapper payload"),
             Self::InvalidInnerHeader => f.write_str("truncated Private inner header"),
             Self::InvalidInnerEvent => {
@@ -168,6 +185,15 @@ impl fmt::Display for PrivateError {
                 f.write_str("Private CallSignal must propagate EPHEMERAL_NO_STORE to both flags")
             }
             Self::OuterBurnAfterRead => f.write_str("BURN_AFTER_READ is valid only in inner_flags"),
+            Self::InvalidOuterFlags(error) => {
+                write!(f, "invalid outer Private flags: {error}")
+            }
+            Self::InvalidInnerPayload => {
+                f.write_str("Private inner payload does not match inner_event_type/inner_flags")
+            }
+            Self::InvalidRecipientPublicKey => {
+                f.write_str("recipient_hint did not recover a valid X25519 public key")
+            }
         }
     }
 }
@@ -184,10 +210,19 @@ pub fn public_key_for(private_key: &[u8; 32]) -> [u8; 32] {
     x25519_dalek::x25519(*private_key, x25519_dalek::X25519_BASEPOINT_BYTES)
 }
 
-/// Derive the symmetric Private key from the pair key and per-message salt.
-pub fn derive_private_key(pair_key: &[u8; 32], salt: &[u8; 32]) -> [u8; 32] {
+/// Domain-separated KDF binding sender, recipient, timestamp, and salt.
+pub fn derive_private_key(
+    pair_key: &[u8; 32],
+    sender_pk: &[u8; 32],
+    recipient_pub: &[u8; 32],
+    timestamp_ms: u64,
+    salt: &[u8; 32],
+) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new_derive_key("toloo-v1-dm");
     hasher.update(pair_key);
+    hasher.update(sender_pk);
+    hasher.update(recipient_pub);
+    hasher.update(&timestamp_ms.to_le_bytes());
     hasher.update(salt);
     *hasher.finalize().as_bytes()
 }
@@ -228,6 +263,29 @@ pub fn recover_recipient_pub(
     public_key
 }
 
+/// Validate a non-zero X25519 public key (reject zero and low-order points).
+pub fn validate_x25519_public_key(public_key: &[u8; 32]) -> Result<(), PrivateError> {
+    if *public_key == [0u8; 32] {
+        return Err(PrivateError::InvalidRecipientPublicKey);
+    }
+    // X25519 with a non-zero fixed scalar maps low-order points to all-zero.
+    if x25519_dalek::x25519([0x42; 32], *public_key) == [0u8; 32] {
+        return Err(PrivateError::InvalidRecipientPublicKey);
+    }
+    Ok(())
+}
+
+/// Sender-side self-recovery with validation of the recovered recipient key.
+pub fn recover_recipient_pub_checked(
+    sender_private_key: &[u8; 32],
+    salt: &[u8; 32],
+    hint: &[u8; 32],
+) -> Result<[u8; 32], PrivateError> {
+    let public_key = recover_recipient_pub(sender_private_key, salt, hint);
+    validate_x25519_public_key(&public_key)?;
+    Ok(public_key)
+}
+
 /// Convert a Unix millisecond timestamp into its UTC day epoch.
 pub fn day_epoch(timestamp_ms: u64) -> u64 {
     timestamp_ms / DM_TAG_EPOCH_MS
@@ -235,9 +293,11 @@ pub fn day_epoch(timestamp_ms: u64) -> u64 {
 
 /// Compute the 8-byte rotating DM tag zero-padded into `room_or_tag`.
 ///
-/// The tag is `BLAKE3(pair_key || day_epoch_le)[..8]` followed by 24 zero bytes.
+/// The tag is `BLAKE3("toloo-v1-dm-tag" || pair_key || day_epoch_le)[..8]`
+/// followed by 24 zero bytes.
 pub fn rotating_dm_tag(pair_key: &[u8; 32], day: u64) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
+    hasher.update(b"toloo-v1-dm-tag");
     hasher.update(pair_key);
     hasher.update(&day.to_le_bytes());
     let digest = hasher.finalize();
@@ -281,10 +341,12 @@ pub fn encrypt_private(
     sender_private_key: &[u8; 32],
     recipient_public_key: &[u8; 32],
     salt: &[u8; 32],
+    timestamp_ms: u64,
     header: PrivateInnerHeader,
     inner_payload: &[u8],
 ) -> Result<Vec<u8>, PrivateError> {
     header.validate()?;
+    validate_x25519_public_key(recipient_public_key)?;
     if inner_payload.len() > MAX_PRIVATE_INNER_BYTES {
         return Err(PrivateError::InnerPayloadTooLarge);
     }
@@ -293,8 +355,15 @@ pub fn encrypt_private(
     plaintext.extend_from_slice(&header.encode());
     plaintext.extend_from_slice(inner_payload);
 
+    let sender_pk = public_key_for(sender_private_key);
     let pair_key = derive_pair_key(sender_private_key, recipient_public_key);
-    let key = derive_private_key(&pair_key, salt);
+    let key = derive_private_key(
+        &pair_key,
+        &sender_pk,
+        recipient_public_key,
+        timestamp_ms,
+        salt,
+    );
     let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
     let ciphertext = cipher
         .encrypt(&nonce_for_salt(salt), plaintext.as_slice())
@@ -308,11 +377,49 @@ pub fn encrypt_private(
     Ok(payload)
 }
 
-/// Decrypt a Private (`0x0001`) wrapper payload and parse its inner header.
+fn decrypt_raw_with_role(
+    pair_key: &[u8; 32],
+    sender_pk: &[u8; 32],
+    recipient_pub: &[u8; 32],
+    timestamp_ms: u64,
+    salt: &[u8; 32],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, PrivateError> {
+    let key = derive_private_key(pair_key, sender_pk, recipient_pub, timestamp_ms, salt);
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
+    cipher
+        .decrypt(&nonce_for_salt(salt), ciphertext)
+        .map_err(|_| PrivateError::DecryptionFailed)
+}
+
+fn parse_decrypted(plaintext: Vec<u8>) -> Result<DecryptedPrivate, PrivateError> {
+    if plaintext.len() < PRIVATE_INNER_HEADER_LEN {
+        return Err(PrivateError::InvalidInnerHeader);
+    }
+    let header = PrivateInnerHeader::decode(&plaintext[..PRIVATE_INNER_HEADER_LEN])?;
+    header.validate()?;
+    let inner_payload = &plaintext[PRIVATE_INNER_HEADER_LEN..];
+    crate::protocol::payload::validate_event_payload(
+        header.inner_event_type,
+        header.inner_flags,
+        inner_payload,
+    )
+    .map_err(|_| PrivateError::InvalidInnerPayload)?;
+    Ok(DecryptedPrivate {
+        header,
+        inner_payload: inner_payload.to_vec(),
+    })
+}
+
+/// Decrypt a Private (`0x0001`) wrapper payload, parse its inner header, and
+/// strictly validate the inner payload against `inner_event_type/inner_flags`.
+/// Works from either endpoint: the recipient supplies the sender public key,
+/// while the sender supplies the recipient public key.
 pub fn decrypt_private(
     my_private_key: &[u8; 32],
     other_public_key: &[u8; 32],
     payload: &[u8],
+    timestamp_ms: u64,
 ) -> Result<DecryptedPrivate, PrivateError> {
     if payload.len() < MIN_PRIVATE_PAYLOAD_BYTES {
         return Err(PrivateError::InvalidPayload);
@@ -321,20 +428,112 @@ pub fn decrypt_private(
     let salt: &[u8; 32] = payload[..PRIVATE_SALT_LEN]
         .try_into()
         .map_err(|_| PrivateError::InvalidPayload)?;
-    let pair_key = derive_pair_key(my_private_key, other_public_key);
-    let key = derive_private_key(&pair_key, salt);
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
     let ciphertext = &payload[PRIVATE_SALT_LEN + PRIVATE_HINT_LEN..];
-    let plaintext = cipher
-        .decrypt(&nonce_for_salt(salt), ciphertext)
-        .map_err(|_| PrivateError::DecryptionFailed)?;
-    if plaintext.len() < PRIVATE_INNER_HEADER_LEN {
-        return Err(PrivateError::InvalidInnerHeader);
+    let my_pub = public_key_for(my_private_key);
+    let pair_key = derive_pair_key(my_private_key, other_public_key);
+
+    // Try recipient role first (other is sender), then sender self-decrypt role.
+    let plaintext = match decrypt_raw_with_role(
+        &pair_key,
+        other_public_key,
+        &my_pub,
+        timestamp_ms,
+        salt,
+        ciphertext,
+    ) {
+        Ok(plaintext) => plaintext,
+        Err(_) => decrypt_raw_with_role(
+            &pair_key,
+            &my_pub,
+            other_public_key,
+            timestamp_ms,
+            salt,
+            ciphertext,
+        )?,
+    };
+    parse_decrypted(plaintext)
+}
+
+/// Sender multi-device self-recovery: recover `recipient_pub` from the hint,
+/// validate it as a non-zero X25519 point, derive shared, and decrypt an own
+/// sent Private envelope during sync.
+pub fn decrypt_private_sent(
+    sender_private_key: &[u8; 32],
+    payload: &[u8],
+    timestamp_ms: u64,
+) -> Result<DecryptedPrivate, PrivateError> {
+    if payload.len() < MIN_PRIVATE_PAYLOAD_BYTES {
+        return Err(PrivateError::InvalidPayload);
     }
-    let header = PrivateInnerHeader::decode(&plaintext[..PRIVATE_INNER_HEADER_LEN])?;
-    header.validate()?;
-    Ok(DecryptedPrivate {
-        header,
-        inner_payload: plaintext[PRIVATE_INNER_HEADER_LEN..].to_vec(),
-    })
+    let salt: &[u8; 32] = payload[..PRIVATE_SALT_LEN]
+        .try_into()
+        .map_err(|_| PrivateError::InvalidPayload)?;
+    let hint: &[u8; 32] = payload[PRIVATE_SALT_LEN..PRIVATE_SALT_LEN + PRIVATE_HINT_LEN]
+        .try_into()
+        .map_err(|_| PrivateError::InvalidPayload)?;
+    let recipient_pub = recover_recipient_pub_checked(sender_private_key, salt, hint)?;
+    let ciphertext = &payload[PRIVATE_SALT_LEN + PRIVATE_HINT_LEN..];
+    let sender_pk = public_key_for(sender_private_key);
+    let pair_key = derive_pair_key(sender_private_key, &recipient_pub);
+    let plaintext = decrypt_raw_with_role(
+        &pair_key,
+        &sender_pk,
+        &recipient_pub,
+        timestamp_ms,
+        salt,
+        ciphertext,
+    )?;
+    parse_decrypted(plaintext)
+}
+
+/// Local X25519 private-key ring with a seven-day grace window for keys
+/// rotated out during live DM sessions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct X25519KeyRing {
+    current: [u8; 32],
+    retired: Vec<([u8; 32], u64)>,
+}
+
+impl X25519KeyRing {
+    pub fn new(current: [u8; 32]) -> Self {
+        Self {
+            current,
+            retired: Vec::new(),
+        }
+    }
+
+    pub fn current(&self) -> &[u8; 32] {
+        &self.current
+    }
+
+    /// Rotate to a new private key, retaining the old key from `now_ms`.
+    pub fn rotate(&mut self, new_private: [u8; 32], now_ms: u64) {
+        let old = std::mem::replace(&mut self.current, new_private);
+        self.retired.push((old, now_ms));
+    }
+
+    /// Purge keys retired more than seven days ago.
+    pub fn purge(&mut self, now_ms: u64) -> usize {
+        let before = self.retired.len();
+        self.retired.retain(|(_, retired_at_ms)| {
+            now_ms.saturating_sub(*retired_at_ms) <= KEY_ROTATION_GRACE_MS
+        });
+        before - self.retired.len()
+    }
+
+    /// All decryption keys valid at `now_ms` (current first, then retained
+    /// rotated-out keys within the grace window).
+    pub fn candidates(&self, now_ms: u64) -> Vec<[u8; 32]> {
+        let mut keys = vec![self.current];
+        for (key, retired_at_ms) in &self.retired {
+            if now_ms.saturating_sub(*retired_at_ms) <= KEY_ROTATION_GRACE_MS {
+                keys.push(*key);
+            }
+        }
+        keys
+    }
+
+    pub fn retired_count(&self) -> usize {
+        self.retired.len()
+    }
 }

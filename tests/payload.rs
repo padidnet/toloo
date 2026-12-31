@@ -3,8 +3,12 @@ use toloo::protocol::asset::*;
 use toloo::protocol::envelope::{
     EventHeader, FLAG_HAS_REPLY, build_depth1_envelope, build_statement_envelope,
 };
+use toloo::protocol::interactions::*;
 use toloo::protocol::media::*;
-use toloo::protocol::payload::{PayloadError, validate_event_payload, validate_statement_payload};
+use toloo::protocol::payload::{
+    PayloadError, TRUST_STANCE_FLAG, TRUST_STANCE_VOUCH, validate_event_payload,
+    validate_statement_payload,
+};
 use toloo::protocol::primitives::*;
 use toloo::protocol::registry::{
     REGISTRY_FORMAT, RegistryPayload, TypeDefinition, TypeStatus, encode_hex, sign_registry,
@@ -52,6 +56,7 @@ fn media_bytes(kind: u8) -> Vec<u8> {
         media_kind: kind,
         group_index: 0,
         group_total: 1,
+        group_id: 0,
         width: 512,
         height: 512,
         duration_sec: 0,
@@ -137,13 +142,13 @@ fn core_event_payload_layouts_accept_valid_and_reject_malformed() {
     bad_poll_flags[12] |= 0x04;
     assert!(validate_event_payload(TYPE_MESSAGE, 0, &bad_poll_flags).is_err());
 
-    let mut reaction = vec![0x33; 32];
+    let mut reaction = vec![REACTION_ADD];
+    reaction.extend_from_slice(&[0x33; 32]);
     reaction.push(2);
     reaction.extend_from_slice(b"ok");
     reaction.push(0);
     validate_event_payload(TYPE_REACTION, 0, &reaction).unwrap();
-    reaction.pop();
-    reaction.push(2);
+    reaction[0] = 2;
     assert!(validate_event_payload(TYPE_REACTION, 0, &reaction).is_err());
 
     let tombstone = vec![0x44; 32];
@@ -151,9 +156,9 @@ fn core_event_payload_layouts_accept_valid_and_reject_malformed() {
     assert!(validate_event_payload(TYPE_TOMBSTONE, 0, &tombstone[..31]).is_err());
 
     let mut vote = vec![0x66; 32];
-    vote.push(1);
+    vote.extend_from_slice(&0x0001u16.to_le_bytes());
     validate_event_payload(TYPE_POLL_VOTE, 0, &vote).unwrap();
-    vote[32] = 10;
+    vote.pop();
     assert!(validate_event_payload(TYPE_POLL_VOTE, 0, &vote).is_err());
 
     let mut call = vec![0x77; 16];
@@ -178,9 +183,13 @@ fn core_statement_payload_layouts_accept_valid_and_reject_malformed() {
     validate_statement_payload(TYPE_USER_STATUS, &status).unwrap();
 
     let mut vouch = vec![0x33; 32];
+    vouch.push(TRUST_STANCE_VOUCH);
     vouch.extend_from_slice(&text("trusted note"));
-    validate_statement_payload(TYPE_TRUST_VOUCH, &vouch).unwrap();
-    validate_statement_payload(TYPE_TRUST_FLAG, &vouch).unwrap();
+    validate_statement_payload(TYPE_TRUST_STATEMENT, &vouch).unwrap();
+    vouch[32] = TRUST_STANCE_FLAG;
+    validate_statement_payload(TYPE_TRUST_STATEMENT, &vouch).unwrap();
+    vouch[32] = 3;
+    assert!(validate_statement_payload(TYPE_TRUST_STATEMENT, &vouch).is_err());
 
     let mut curator = vec![1];
     curator.extend_from_slice(&asset_bytes(ASSET_FORMAT_JSON));
@@ -229,8 +238,12 @@ fn core_statement_payload_layouts_accept_valid_and_reject_malformed() {
     assert!(validate_statement_payload(TYPE_ROOM_MEMBER, &bad_member).is_err());
 
     let mut rotate = vec![0x66; 32];
+    rotate.extend_from_slice(&[0x77; 64]);
     rotate.extend_from_slice(&text("rotation reason"));
     validate_statement_payload(TYPE_ROOM_ROTATE, &rotate).unwrap();
+    let mut bad_rotate = rotate.clone();
+    bad_rotate[32..96].fill(0);
+    assert!(validate_statement_payload(TYPE_ROOM_ROTATE, &bad_rotate).is_err());
 
     let mut pin = vec![0x77; 32];
     pin.push(1);
@@ -249,7 +262,6 @@ fn core_statement_payload_layouts_accept_valid_and_reject_malformed() {
     validate_statement_payload(TYPE_ROOM_ANNOUNCE, &announce_media).unwrap();
 
     let mut fork = vec![0x11; 32];
-    fork.extend_from_slice(&[0x22; 32]);
     fork.extend_from_slice(&0u64.to_le_bytes());
     fork.extend_from_slice(&[0x33; 32]);
     fork.extend_from_slice(&text("fork reason"));
@@ -365,12 +377,13 @@ fn shared_primitives_roundtrip_and_enforce_bounds() {
     assert_eq!(badge.encode().unwrap().len(), 2);
     badge.has_issuer_sig = true;
     badge.issued_at_ms = 10;
-    badge.expires_at_ms = 20;
+    badge.expires_at_ms = 100;
     badge.issuer_pk = [0x11; 32];
     badge.issuer_sig = [0x22; 64];
     badge.has_org_sig = true;
     badge.org_pk = [0x33; 32];
     badge.affiliate_slot = 1;
+    badge.affiliate_issued_at_ms = 15;
     badge.affiliate_expires_at_ms = 30;
     badge.org_sig = [0x44; 64];
     let encoded_badge = badge.encode().unwrap();
@@ -380,6 +393,7 @@ fn shared_primitives_roundtrip_and_enforce_bounds() {
         media_kind: MEDIA_KIND_STICKER,
         group_index: 0,
         group_total: 1,
+        group_id: 0,
         width: 512,
         height: 512,
         duration_sec: 0,
@@ -404,9 +418,62 @@ fn shared_primitives_roundtrip_and_enforce_bounds() {
     too_large_tgs.byte_size = 65 * 1024;
     assert!(too_large_tgs.encode().is_err());
 
-    // PollVote aggregation is deterministic.
-    let tally =
-        aggregate_poll_votes(3, false, &[([1; 32], 0), ([1; 32], 2), ([2; 32], 0)]).unwrap();
+    // Media encryption helpers use ChaCha20-Poly1305 and album invariants are strict.
+    let ciphertext = media.encrypt_bytes(b"attachment bytes").unwrap();
+    assert_ne!(ciphertext, b"attachment bytes");
+    assert_eq!(
+        media.decrypt_bytes(&ciphertext).unwrap(),
+        b"attachment bytes"
+    );
+    let mut wrong_key = media.clone();
+    wrong_key.media_key[0] ^= 1;
+    assert!(wrong_key.decrypt_bytes(&ciphertext).is_err());
+    let mut album = media.clone();
+    album.media_kind = MEDIA_KIND_PHOTO;
+    album.group_index = 0;
+    album.group_total = 2;
+    album.group_id = 7;
+    album.encode().unwrap();
+    album.media_kind = MEDIA_KIND_STICKER;
+    assert!(album.encode().is_err());
+    let mut sticker_album = media.clone();
+    sticker_album.media_kind = MEDIA_KIND_STICKER;
+    sticker_album.group_total = 2;
+    sticker_album.group_id = 9;
+    assert!(sticker_album.encode().is_err());
+    let mut single_with_id = media.clone();
+    single_with_id.group_id = 1;
+    assert!(single_with_id.encode().is_err());
+
+    // PollVote aggregation is deterministic with latest-(timestamp,eid)-wins.
+    let tally = resolve_poll_votes(
+        3,
+        false,
+        &[
+            PollVoteRecord {
+                target_eid: [1; 32],
+                sender_pk: [1; 32],
+                timestamp_ms: 10,
+                eid: [1; 32],
+                option_mask: 1 << 0,
+            },
+            PollVoteRecord {
+                target_eid: [1; 32],
+                sender_pk: [1; 32],
+                timestamp_ms: 20,
+                eid: [2; 32],
+                option_mask: 1 << 2,
+            },
+            PollVoteRecord {
+                target_eid: [1; 32],
+                sender_pk: [2; 32],
+                timestamp_ms: 15,
+                eid: [3; 32],
+                option_mask: 1 << 0,
+            },
+        ],
+    )
+    .unwrap();
     assert_eq!(tally.counts, vec![1, 0, 1]);
 }
 

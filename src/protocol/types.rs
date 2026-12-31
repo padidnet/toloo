@@ -15,6 +15,8 @@ pub const RETENTION_LRU_MINS: u32 = 0;
 pub const MESSAGE_FRAMING_BYTES: usize = 4;
 /// Maximum homogeneous items in one grouped media album.
 pub const MAX_MEDIA_GROUP_ITEMS: u8 = 10;
+/// Maximum RoomRules.min_pow_bits leading-zero target.
+pub const MAX_POW_BITS: u8 = 32;
 /// First dynamic EVENT type ID after the six frozen core EVENT types.
 pub const FIRST_DYNAMIC_EVENT_TYPE: u16 = 0x0007;
 
@@ -47,10 +49,8 @@ pub const TYPE_IDENTITY: u16 = 0x0101;
 /// Identity: personal status/story pin.
 pub const TYPE_USER_STATUS: u16 = 0x0102;
 
-/// Trust: vouch for a target public key.
-pub const TYPE_TRUST_VOUCH: u16 = 0x0201;
-/// Trust: flag a target public key.
-pub const TYPE_TRUST_FLAG: u16 = 0x0202;
+/// Trust: unified revocable TrustStatement (Revoke/Vouch/Flag).
+pub const TYPE_TRUST_STATEMENT: u16 = 0x0201;
 /// Trust: signed whitelist/blacklist feed pointer.
 pub const TYPE_CURATOR_LIST: u16 = 0x0203;
 /// Trust: Moderator-signed semantic moderation action.
@@ -144,8 +144,7 @@ pub enum TypeId {
     CallSignal,
     Identity,
     UserStatus,
-    TrustVouch,
-    TrustFlag,
+    TrustStatement,
     CuratorList,
     ModerationAction,
     RoomMeta,
@@ -180,8 +179,7 @@ impl TypeId {
             TYPE_CALL_SIGNAL => Some(Self::CallSignal),
             TYPE_IDENTITY => Some(Self::Identity),
             TYPE_USER_STATUS => Some(Self::UserStatus),
-            TYPE_TRUST_VOUCH => Some(Self::TrustVouch),
-            TYPE_TRUST_FLAG => Some(Self::TrustFlag),
+            TYPE_TRUST_STATEMENT => Some(Self::TrustStatement),
             TYPE_CURATOR_LIST => Some(Self::CuratorList),
             TYPE_MODERATION_ACTION => Some(Self::ModerationAction),
             TYPE_ROOM_META => Some(Self::RoomMeta),
@@ -217,8 +215,7 @@ impl TypeId {
             Self::CallSignal => TYPE_CALL_SIGNAL,
             Self::Identity => TYPE_IDENTITY,
             Self::UserStatus => TYPE_USER_STATUS,
-            Self::TrustVouch => TYPE_TRUST_VOUCH,
-            Self::TrustFlag => TYPE_TRUST_FLAG,
+            Self::TrustStatement => TYPE_TRUST_STATEMENT,
             Self::CuratorList => TYPE_CURATOR_LIST,
             Self::ModerationAction => TYPE_MODERATION_ACTION,
             Self::RoomMeta => TYPE_ROOM_META,
@@ -252,7 +249,7 @@ impl TypeId {
             | Self::PollVote
             | Self::CallSignal => EnvelopeClass::Event,
             Self::Identity | Self::UserStatus => EnvelopeClass::User,
-            Self::TrustVouch | Self::TrustFlag | Self::CuratorList | Self::ModerationAction => {
+            Self::TrustStatement | Self::CuratorList | Self::ModerationAction => {
                 EnvelopeClass::Trust
             }
             Self::RoomMeta
@@ -347,6 +344,7 @@ pub enum FlagError {
     BurnAfterReadRequiresDuration,
     BurnAfterReadOnNonPrivate,
     ReplyOnPrivateOuter,
+    InvalidPrivateOuterFlags,
     ReplyUnsupported,
     SponsoredRequiresRoomAuthority,
     SponsoredInvalidInPrivate,
@@ -367,6 +365,7 @@ impl fmt::Display for FlagError {
                 "BURN_AFTER_READ is only valid on Private inner events"
             }
             Self::ReplyOnPrivateOuter => "HAS_REPLY must be placed on the private inner header",
+            Self::InvalidPrivateOuterFlags => "outer Private flags may only set EPHEMERAL_NO_STORE",
             Self::ReplyUnsupported => "HAS_REPLY is unsupported for this event type",
             Self::SponsoredRequiresRoomAuthority => {
                 "SPONSORED requires a Message with depth-2 room authority"
@@ -402,6 +401,12 @@ pub fn validate_flags(
     let ty = TypeId::from_u16(type_id).ok_or(FlagError::UnknownEvent)?;
     if flags & FLAG_RESERVED_MASK != 0 {
         return Err(FlagError::ReservedBits);
+    }
+    if ty.is_private() && !inner && flags & !FLAG_EPHEMERAL_NO_STORE != 0 {
+        if flags & FLAG_HAS_REPLY != 0 {
+            return Err(FlagError::ReplyOnPrivateOuter);
+        }
+        return Err(FlagError::InvalidPrivateOuterFlags);
     }
     if !inner && flags & FLAG_BURN_AFTER_READ != 0 {
         return Err(FlagError::BurnAfterReadOnOuterHeader);
