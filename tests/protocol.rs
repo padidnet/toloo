@@ -2062,10 +2062,14 @@ mod cipher_prologue_and_ws_path {
         assert_eq!(decoded, header);
         assert_eq!(plain, b"plain");
 
+        let ws_header = FrameHeader {
+            payload_len: 6,
+            ..header
+        };
         let ws_frame = write_ws_data_frame_with_cipher(
             CipherMode::None,
             &mut client_transport,
-            &header,
+            &ws_header,
             b"raw-ws",
         )
         .unwrap();
@@ -2073,7 +2077,7 @@ mod cipher_prologue_and_ws_path {
         let (decoded_ws, payload_ws) =
             read_ws_data_frame_with_cipher(CipherMode::None, &mut server_transport, &ws_frame)
                 .unwrap();
-        assert_eq!(decoded_ws, header);
+        assert_eq!(decoded_ws, ws_header);
         assert_eq!(payload_ws, b"raw-ws");
 
         let mut ws_client = build_initiator_with_cipher(
