@@ -882,7 +882,7 @@ impl RelayEngine {
                 ModerationTargetKind::Eid => {
                     self.purged_eids.insert(action.target);
                 }
-                ModerationTargetKind::RoomId => {}
+                ModerationTargetKind::RoomId | ModerationTargetKind::Custom => {}
             }
         }
         self.moderation_actions.push(action);
