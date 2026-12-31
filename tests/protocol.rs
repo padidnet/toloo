@@ -2089,7 +2089,12 @@ mod cipher_prologue_and_ws_path {
         .unwrap();
         let mut ws_server = build_responder(&relay.private_key, &relay.psk).unwrap();
         let ws_init = write_ws_handshake_init_with_payload(&mut ws_client, 11, b"sync").unwrap();
-        assert!(read_ws_handshake_init_with_payload(&mut ws_server, &ws_init).is_err());
+        let (device_id, payload) =
+            read_ws_handshake_init_with_payload(&mut ws_server, &ws_init).unwrap();
+        assert_eq!(device_id, 11);
+        assert_eq!(payload, b"sync");
+        let ws_response = write_ws_handshake_response(&mut ws_server, 7).unwrap();
+        assert!(read_ws_handshake_response(&mut ws_client, &ws_response).is_err());
     }
 
     #[test]
