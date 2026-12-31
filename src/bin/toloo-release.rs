@@ -65,7 +65,7 @@ verify options:
   --require-all-assets          Fail unless every head asset was verified
 ";
 
-    fn main() -> ExitCode {
+    pub fn main() -> ExitCode {
         match run() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -447,11 +447,16 @@ verify options:
     }
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    cli::main();
+    {
+        cli::main()
+    }
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    eprintln!(
-        "Toloo mobile is built as a library (cdylib/staticlib); use the mobile host project."
-    );
+    {
+        eprintln!(
+            "Toloo mobile is built as a library (cdylib/staticlib); use the mobile host project."
+        );
+        std::process::ExitCode::SUCCESS
+    }
 }
