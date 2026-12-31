@@ -463,6 +463,7 @@ impl VerificationBadge {
     }
 
     /// Sign the Depth-2 issuer attestation over the universal digest.
+    #[allow(clippy::too_many_arguments)]
     pub fn sign_issuer(
         &mut self,
         type_id: u16,
