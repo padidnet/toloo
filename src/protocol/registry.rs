@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::protocol::envelope::PROTOCOL_VERSION;
 use crate::protocol::schema::{Schema, SchemaError};
-use crate::protocol::types::TypeId;
+use crate::protocol::types::{FIRST_DYNAMIC_EVENT_TYPE, TypeId};
 
 /// Registry document format.
 pub const REGISTRY_FORMAT: u16 = 1;
@@ -16,7 +16,7 @@ pub const SCHEMA_ENGINE_VERSION: u16 = 1;
 /// Maximum accepted registry document size in bytes.
 pub const MAX_REGISTRY_DOCUMENT_BYTES: usize = 512 * 1024;
 /// Maximum dynamic EVENT type definitions in one registry.
-pub const MAX_REGISTRY_TYPES: usize = 0x00FF - 0x000B + 1;
+pub const MAX_REGISTRY_TYPES: usize = (0x00FF - FIRST_DYNAMIC_EVENT_TYPE + 1) as usize;
 /// Domain separator for registry signatures and hashes.
 pub const REGISTRY_SIGNATURE_DOMAIN: &[u8] = b"toloo-type-registry-v1";
 /// Bundled baseline registry JSON signed by the configured developer identity.
@@ -158,7 +158,7 @@ impl TypeDefinition {
         if TypeId::from_u16(self.id).is_some() {
             return Err(RegistryError::TypeAlreadyAssigned(self.id));
         }
-        if !(0x000B..=0x00FF).contains(&self.id) {
+        if !(FIRST_DYNAMIC_EVENT_TYPE..=0x00FF).contains(&self.id) {
             return Err(RegistryError::TypeBeforeEventBlock(self.id));
         }
         self.schema

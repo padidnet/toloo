@@ -155,6 +155,7 @@ impl ChatStore {
             single_emoji: is_single_emoji(&text),
             sender_kind: identity_kind,
             affiliate: false,
+            media: None,
         };
 
         room.preview = text;
@@ -163,6 +164,23 @@ impl ChatStore {
         room.messages.push(message.clone());
 
         Some(message)
+    }
+
+    /// Attach or clear unified media preview metadata on a room message.
+    pub fn set_message_media(
+        &mut self,
+        room_index: usize,
+        message_id: u64,
+        media: Option<crate::client::data::MessageMedia>,
+    ) -> bool {
+        let Some(room) = self.rooms.get_mut(room_index) else {
+            return false;
+        };
+        let Some(message) = room.messages.iter_mut().find(|m| m.id == message_id) else {
+            return false;
+        };
+        message.media = media;
+        true
     }
 
     /// Remove messages with the given IDs from the active room.

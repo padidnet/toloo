@@ -11,6 +11,7 @@ pub mod chunk;
 pub mod cli;
 pub mod data;
 pub mod identity;
+pub mod media;
 pub mod paths;
 pub mod quarantine;
 pub mod server_pool;

@@ -742,6 +742,15 @@ impl RoomKind {
     }
 }
 
+/// Client-side preview metadata for a unified Message attachment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageMedia {
+    pub media_kind: u8,
+    pub blake3_hash: [u8; 32],
+    pub thumbhash: Vec<u8>,
+    pub alt: String,
+}
+
 /// A single chat message in the mock corpus.
 #[derive(Clone, Debug)]
 pub struct Message {
@@ -755,6 +764,8 @@ pub struct Message {
     pub single_emoji: bool,
     pub sender_kind: IdentityKind,
     pub affiliate: bool,
+    /// Optional unified attachment preview (media/sticker/location/contact).
+    pub media: Option<MessageMedia>,
 }
 
 /// A room with precomputed sidebar summary fields.
@@ -901,6 +912,7 @@ fn generate_room(room_id: usize, pack: &LanguagePack, variant: usize, kind: Room
             single_emoji,
             sender_kind,
             affiliate,
+            media: None,
         });
     }
 

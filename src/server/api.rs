@@ -793,10 +793,10 @@ impl RelayEngine {
                 }
                 Envelope::Identity(identity) => {
                     let (issuer, requires_trust) = if identity.has_issuer() {
-                        (identity.issuer_pk, true)
+                        (identity.issuer_pk(), true)
                     } else if identity.has_affiliation() {
-                        match self.identities.identity(&identity.org_pk) {
-                            Some(parent) if parent.has_issuer() => (parent.issuer_pk, true),
+                        match self.identities.identity(&identity.org_pk()) {
+                            Some(parent) if parent.has_issuer() => (parent.issuer_pk(), true),
                             _ => (self.identity_issuer, false),
                         }
                     } else {

@@ -3,7 +3,7 @@ mod envelope {
     use toloo::protocol::envelope::*;
     use toloo::protocol::types::{
         EnvelopeClass, FlagError, TYPE_CALL_SIGNAL, TYPE_MESSAGE, TYPE_PRIVATE, TYPE_REACTION,
-        TYPE_REPORT_BUG, TYPE_ROOM_RULES, TYPE_USER_META,
+        TYPE_REPORT_BUG, TYPE_ROOM_RULES, TYPE_USER_STATUS,
     };
 
     fn test_signing_key(byte: u8) -> SigningKey {
@@ -430,7 +430,7 @@ mod envelope {
             EnvelopeError::InvalidClass
         );
         let bytes =
-            build_statement_envelope(TYPE_USER_META, 1, 1_800_000_000_000, b"x", &key).unwrap();
+            build_statement_envelope(TYPE_USER_STATUS, 1, 1_800_000_000_000, b"x", &key).unwrap();
         assert!(parse_statement_envelope(&bytes).is_ok());
     }
 
@@ -569,10 +569,10 @@ mod private {
     fn inner_header_roundtrips_and_validates_burn_and_flags() {
         let header = PrivateInnerHeader {
             inner_event_type: TYPE_MESSAGE,
-            inner_flags: INNER_FLAG_BURN_AFTER_READ | FLAG_HAS_REPLY as u8,
+            inner_flags: INNER_FLAG_BURN_AFTER_READ | FLAG_HAS_REPLY,
             burn_after_sec: 60,
         };
-        assert_eq!(header.encode(), [0x02, 0x00, 0x09, 0x3c, 0x00]);
+        assert_eq!(header.encode(), [0x02, 0x00, 0x09, 0x00, 0x3c, 0x00]);
         assert_eq!(
             PrivateInnerHeader::decode(&header.encode()).unwrap(),
             header
@@ -626,7 +626,7 @@ mod private {
         );
         let reserved_flags = PrivateInnerHeader {
             inner_event_type: TYPE_MESSAGE,
-            inner_flags: 0xE0,
+            inner_flags: 0x0040,
             burn_after_sec: 0,
         };
         assert_eq!(
@@ -680,11 +680,11 @@ mod private {
         let bob_pub = public_key_for(&BOB_PRIV);
         let payload =
             encrypt_private(&ALICE_PRIV, &bob_pub, &SALT, message_header(), b"hello").unwrap();
-        assert_eq!(MAX_PRIVATE_INNER_BYTES, 3715);
+        assert_eq!(MAX_PRIVATE_INNER_BYTES, 3714);
         assert_eq!(MAX_PRIVATE_PLAINTEXT_BYTES, 3720);
         assert_eq!(PRIVATE_OVERHEAD, 80);
-        assert_eq!(PRIVATE_INNER_HEADER_LEN, 5);
-        assert_eq!(payload.len(), 5 + PRIVATE_OVERHEAD + 5);
+        assert_eq!(PRIVATE_INNER_HEADER_LEN, 6);
+        assert_eq!(payload.len(), 6 + PRIVATE_OVERHEAD + 5);
         assert_eq!(&payload[..PRIVATE_SALT_LEN], &SALT);
         assert_eq!(
             &payload[PRIVATE_SALT_LEN..PRIVATE_SALT_LEN + PRIVATE_HINT_LEN],
@@ -748,26 +748,26 @@ mod budget {
 
     #[test]
     fn golden_dm_budget_vectors_include_inner_header_and_crypto_overhead() {
-        assert_eq!(DM_MAX_PLAINTEXT_BYTES, 3711);
+        assert_eq!(DM_MAX_PLAINTEXT_BYTES, 3710);
         let one = "a".repeat(100);
         let status = measure_message_budget(&one, ChatMode::PrivateDm);
         assert_eq!(status.text_bytes, 100);
-        assert_eq!(status.payload_bytes, 100 + 89);
+        assert_eq!(status.payload_bytes, 100 + 90);
         assert_eq!(status.parts, 1);
-        assert_eq!(status.max_plaintext_bytes, 3711);
+        assert_eq!(status.max_plaintext_bytes, 3710);
         assert_eq!(status.max_payload_bytes, 3800);
 
-        let full = "a".repeat(3711);
+        let full = "a".repeat(3710);
         let full = measure_message_budget(&full, ChatMode::PrivateDm);
         assert_eq!(full.parts, 1);
         assert_eq!(full.payload_bytes, 3800);
         assert_eq!(full.ratio, 1.0);
 
-        let over = "a".repeat(3712);
+        let over = "a".repeat(3711);
         let over = measure_message_budget(&over, ChatMode::PrivateDm);
         assert_eq!(over.parts, 2);
         assert!(over.exceeded);
-        assert_eq!(over.payload_bytes, 1 + 89);
+        assert_eq!(over.payload_bytes, 1 + 90);
     }
 
     #[test]
@@ -783,7 +783,13 @@ mod asset {
     use toloo::protocol::asset::*;
 
     fn source(urls: &[&str]) -> AssetSource {
-        AssetSource::new(urls.iter().map(|url| (*url).to_owned()).collect()).unwrap()
+        AssetSource::new(
+            [0x42; 32],
+            ASSET_FORMAT_WEBP,
+            Vec::new(),
+            urls.iter().map(|url| (*url).to_owned()).collect(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -796,7 +802,9 @@ mod asset {
         ];
         let original = source(&urls);
         let encoded = original.encode().unwrap();
-        assert_eq!(encoded[0], 4);
+        assert_eq!(encoded[32], ASSET_FORMAT_WEBP);
+        assert_eq!(encoded[33], 0);
+        assert_eq!(encoded[34], 4);
         assert_eq!(AssetSource::parse(&encoded).unwrap(), original);
         assert_eq!(
             AssetSource::parse(&encoded[..encoded.len() - 1]),
@@ -810,31 +818,97 @@ mod asset {
         );
 
         assert_eq!(
-            AssetSource::new(Vec::new()),
+            AssetSource::new([0; 32], ASSET_FORMAT_WEBP, Vec::new(), Vec::new()),
             Err(AssetError::InvalidMirrorCount)
         );
         assert_eq!(
-            AssetSource::new(vec!["https://a.example/x".to_owned(); 5]),
+            AssetSource::new(
+                [0; 32],
+                ASSET_FORMAT_WEBP,
+                Vec::new(),
+                vec!["https://a.example/x".to_owned(); 5]
+            ),
             Err(AssetError::InvalidMirrorCount)
         );
         assert_eq!(
-            AssetSource::new(vec![String::new()]),
+            AssetSource::new([0; 32], ASSET_FORMAT_WEBP, Vec::new(), vec![String::new()]),
             Err(AssetError::EmptyUrl)
         );
         let long_url = format!("https://example.org/{}", "x".repeat(2040));
         assert!(long_url.len() > MAX_URL_BYTES);
         assert_eq!(
-            AssetSource::new(vec![long_url]),
+            AssetSource::new([0; 32], ASSET_FORMAT_WEBP, Vec::new(), vec![long_url]),
             Err(AssetError::UrlTooLong)
         );
         assert_eq!(
-            AssetSource::new(vec!["ftp://example.org/x".to_owned()]),
+            AssetSource::new(
+                [0; 32],
+                ASSET_FORMAT_WEBP,
+                Vec::new(),
+                vec!["ftp://example.org/x".to_owned()]
+            ),
             Err(AssetError::InvalidSource)
         );
-        assert_eq!(AssetSource::parse(&[1, 1, 8]), Err(AssetError::UrlTooLong));
         assert_eq!(
-            AssetSource::parse(&[0]),
-            Err(AssetError::InvalidMirrorCount)
+            AssetSource::new(
+                [0; 32],
+                ASSET_FORMAT_WEBP,
+                vec![1; 24],
+                vec!["tl/a".to_owned()]
+            ),
+            Err(AssetError::InvalidThumbhashLength)
+        );
+        assert_eq!(
+            AssetSource::new(
+                [0; 32],
+                ASSET_FORMAT_WEBP,
+                vec![1; 41],
+                vec!["tl/a".to_owned()]
+            ),
+            Err(AssetError::InvalidThumbhashLength)
+        );
+        assert_eq!(
+            AssetSource::new(
+                [0; 32],
+                ASSET_FORMAT_JSON,
+                vec![1; 25],
+                vec!["tl/a".to_owned()]
+            ),
+            Err(AssetError::JsonMustOmitThumbhash)
+        );
+        assert_eq!(
+            AssetSource::new([0; 32], 0x7f, Vec::new(), vec!["tl/a".to_owned()]),
+            Err(AssetError::InvalidFormat)
+        );
+        assert_eq!(AssetSource::parse(&[0; 34]), Err(AssetError::Truncated));
+    }
+
+    #[test]
+    fn thumbhash_encoder_and_decoder_produce_alpha_and_opaque_previews() {
+        let opaque = encode_thumbhash_rgba(
+            2,
+            2,
+            &[
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ],
+        )
+        .unwrap();
+        assert_eq!(opaque.len(), 25);
+        let alpha = encode_thumbhash_rgba(
+            2,
+            2,
+            &[
+                255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 64, 255, 255, 255, 0,
+            ],
+        )
+        .unwrap();
+        assert!(alpha.len() >= 25 && alpha.len() <= 40);
+        assert_eq!(decode_thumbhash_rgba(&alpha).unwrap().len(), 32 * 32 * 4);
+        assert!(validate_thumbhash(&opaque).is_ok());
+        assert!(validate_thumbhash(&vec![0; 24]).is_err());
+        assert_eq!(
+            encode_thumbhash_rgba(2, 2, &[0; 4]),
+            Err(AssetError::InvalidThumbhash)
         );
     }
 
@@ -1093,7 +1167,7 @@ mod asset {
             Err(TextError::EntityOutOfBounds)
         );
         assert_eq!(
-            ParsedText::parse(&[1, 0, b'a', 1, 0, 0, 1, 0, 0x0b, 0]),
+            ParsedText::parse(&[1, 0, b'a', 1, 0, 0, 1, 0, 0x0b, 0, 0]),
             Err(TextError::UnknownEntityKind(0x0b))
         );
         assert_eq!(

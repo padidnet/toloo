@@ -1,11 +1,11 @@
 //! Live message byte-budget accounting.
 //!
 //! Public `Message` payloads have a 3,800-byte wire budget and a 4-byte framing
-//! header (`text_len` u16 + `entity_count` u8 + `has_media` u8), leaving 3,796
-//! UTF-8 bytes for plain text. Private DMs wrap that same Message payload in a
-//! 5-byte inner header and 80 bytes of crypto overhead, leaving 3,711 bytes of
-//! plain UTF-8 text. The arithmetic here is integer-only and designed to stay
-//! well under 500 ns on every Input change.
+//! header (minimal Text framing + attach_kind), leaving 3,796 UTF-8 bytes for
+//! plain text. Private DMs wrap that same Message payload in a 6-byte inner
+//! header and 80 bytes of crypto overhead, leaving 3,710 bytes of plain UTF-8
+//! text. The arithmetic here is integer-only and designed to stay well under
+//! 500 ns on every Input change.
 
 use crate::protocol::envelope::MAX_PAYLOAD_BYTES;
 use crate::protocol::private::{
@@ -23,7 +23,7 @@ pub const DM_MAX_PLAINTEXT_BYTES: usize = MAX_PRIVATE_INNER_BYTES - MESSAGE_FRAM
 pub const WARNING_RATIO: f32 = 0.88;
 
 const _: () = assert!(PUBLIC_MAX_PLAINTEXT_BYTES == 3796);
-const _: () = assert!(DM_MAX_PLAINTEXT_BYTES == 3711);
+const _: () = assert!(DM_MAX_PLAINTEXT_BYTES == 3710);
 
 /// Whether the message is a public room message or an encrypted DM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,7 +31,7 @@ pub enum ChatMode {
     /// Public room: plain UTF-8 bytes count against 3,796 bytes plus 4 B framing.
     PublicRoom,
     /// Private DM: plain UTF-8 bytes count against 3,711 bytes plus 4 B Message
-    /// framing, 5 B private inner header, and 80 B crypto overhead.
+    /// framing, 6 B private inner header, and 80 B crypto overhead.
     PrivateDm,
 }
 

@@ -11,19 +11,25 @@ pub mod chunk;
 pub mod directory;
 pub mod envelope;
 pub mod identity;
+pub mod media;
 pub mod moderation;
 pub mod payload;
+pub mod primitives;
 pub mod private;
 pub mod registry;
 pub mod rendezvous;
+pub mod report;
 pub mod schema;
 pub mod sequencing;
 pub mod types;
 pub mod validation;
 
 pub use asset::{
-    AssetError, AssetSource, EntityKind, MAX_ASSET_MIRRORS, MAX_TABLE_COLS, MAX_TABLE_ROWS,
-    MAX_URL_BYTES, ParsedText, ParsedTextEntity, TextError, expand_source,
+    ASSET_FORMAT_GENERIC, ASSET_FORMAT_JSON, ASSET_FORMAT_MEDIA_STREAM, ASSET_FORMAT_TGS,
+    ASSET_FORMAT_WEBP, AssetError, AssetFormat, AssetSource, EntityKind, MAX_ASSET_MIRRORS,
+    MAX_TABLE_COLS, MAX_TABLE_ROWS, MAX_THUMBHASH_BYTES, MAX_URL_BYTES, MIN_THUMBHASH_BYTES,
+    ParsedText, ParsedTextEntity, TextError, decode_thumbhash_rgba, encode_thumbhash_rgba,
+    expand_source, validate_thumbhash,
 };
 pub use authority::{AuthorityError, AuthorityRole, AuthoritySet, TrustedKey};
 pub use budget::{
@@ -53,18 +59,31 @@ pub use identity::{
     IDENTITY_YEAR_MS, IdentityDirectory, IdentityError, IdentityKind, IdentityRecord,
     IdentityVerdict, MAX_IDENTITY_DISPLAY_NAME_BYTES, MAX_IDENTITY_HANDLE_BYTES,
 };
+pub use media::{
+    AVATAR_LIMITS, CUSTOM_EMOJI_LIMITS, ICON_LIMITS, MediaError, MediaLimits, PHOTO_LIMITS,
+    STICKER_LIMITS, TGS_LIMITS, TgsInfo, WebpInfo, default_media_limits, validate_tgs,
+    validate_webp,
+};
 pub use moderation::{
     ClientEnforcement, ModerationAction, ModerationActionHint, ModerationCategory, ModerationError,
     ModerationTargetKind, ModerationTier, POLICY_UPDATE_DOMAIN, PolicyRegion, default_enforcement,
     policy_update_digest, sign_policy_update, verify_policy_update,
 };
 pub use payload::{PayloadError, validate_event_payload, validate_statement_payload};
+pub use primitives::{
+    ATTACH_KIND_CONTACT_CARD, ATTACH_KIND_LOCATION, ATTACH_KIND_MEDIA, ATTACH_KIND_NONE,
+    ATTACH_KIND_POLL, ContactCardAttachment, DirectoryCatalog, EntityProfile, LocationAttachment,
+    MAX_PROFILE_ABOUT_BYTES, MAX_PROFILE_NAME_BYTES, MediaAttachment, MessageAttachment,
+    POLL_FLAG_ANONYMOUS, POLL_FLAG_MASK, POLL_FLAG_MULTIPLE_CHOICE, ParsedMessage, PollAttachment,
+    PollTally, PrimitiveError, VerificationBadge, aggregate_poll_votes, parse_message_payload,
+};
 pub use private::{
     DM_TAG_EPOCH_MS, DecryptedPrivate, MAX_PRIVATE_INNER_BYTES, MAX_PRIVATE_PLAINTEXT_BYTES,
     MIN_PRIVATE_PAYLOAD_BYTES, PRIVATE_HINT_LEN, PRIVATE_INNER_HEADER_LEN, PRIVATE_OVERHEAD,
     PRIVATE_SALT_LEN, PRIVATE_TAG_LEN, PrivateError, PrivateInnerHeader, day_epoch,
-    decrypt_private, derive_pair_key, derive_private_key, encrypt_private, public_key_for,
-    recipient_hint, recover_recipient_pub, rotating_dm_tag,
+    decrypt_private, derive_pair_key, derive_private_key, dm_tag_candidates, encrypt_private,
+    public_key_for, recipient_hint, recover_recipient_pub, rotating_dm_tag,
+    rotating_dm_tag_matches, validate_private_flag_propagation,
 };
 pub use registry::{
     BASELINE_REGISTRY_JSON, MAX_REGISTRY_DOCUMENT_BYTES, MAX_REGISTRY_TYPES, REGISTRY_FORMAT,
@@ -75,6 +94,10 @@ pub use registry::{
 pub use rendezvous::{
     RENDEZVOUS_K, STRIPE_MIN_TARGETS, dm_inbox_servers, rendezvous_score, stripe_write_targets,
     top_k_servers, top_k_servers_with_homes,
+};
+pub use report::{
+    REPORT_TARGET_ASSET_HASH, REPORT_TARGET_CUSTOM, REPORT_TARGET_EID, REPORT_TARGET_PUBKEY,
+    REPORT_TARGET_ROOM_PK, ReportPayload, ReportPayloadError, ReportTarget, validate_report_tail,
 };
 pub use schema::{
     FieldKind, FieldSchema, MAX_SCHEMA_ARRAY_ITEMS, MAX_SCHEMA_DEPTH, MAX_SCHEMA_FIELDS,
@@ -87,17 +110,16 @@ pub use sequencing::{
     SequenceError, SequenceObservation, SequenceTracker, SequencerState, tail_first_slice,
 };
 pub use types::{
-    AccessMode, EnvelopeClass, FlagError, MAX_MEDIA_GROUP_ITEMS, MEDIA_KIND_AUDIO,
-    MEDIA_KIND_DOCUMENT, MEDIA_KIND_PHOTO, MEDIA_KIND_VIDEO, MESSAGE_FRAMING_BYTES, MemberRole,
-    RETENTION_LRU_MINS, TYPE_APP_MARKET, TYPE_ASSET_MARKET, TYPE_CALL_SIGNAL, TYPE_CONTACT_CARD,
-    TYPE_CURATOR_LIST, TYPE_DIRECTORY_LISTING, TYPE_IDENTITY, TYPE_LOCATION, TYPE_MESSAGE,
-    TYPE_MODERATION_ACTION, TYPE_POLL, TYPE_POLL_VOTE, TYPE_PRIVATE, TYPE_REACTION,
-    TYPE_RELAY_ANNOUNCE, TYPE_REPORT_ABUSE, TYPE_REPORT_BUG, TYPE_REPORT_FAULT, TYPE_REPORT_MANUAL,
+    AccessMode, EnvelopeClass, FIRST_DYNAMIC_EVENT_TYPE, FlagError, MAX_MEDIA_GROUP_ITEMS,
+    MEDIA_KIND_AUDIO, MEDIA_KIND_DOCUMENT, MEDIA_KIND_PHOTO, MEDIA_KIND_STICKER, MEDIA_KIND_VIDEO,
+    MESSAGE_FRAMING_BYTES, MemberState, RETENTION_LRU_MINS, TYPE_CALL_SIGNAL, TYPE_CURATOR_LIST,
+    TYPE_DIRECTORY_CATALOG, TYPE_DIRECTORY_LISTING, TYPE_IDENTITY, TYPE_MESSAGE,
+    TYPE_MODERATION_ACTION, TYPE_POLL_VOTE, TYPE_PRIVATE, TYPE_REACTION, TYPE_RELAY_ANNOUNCE,
+    TYPE_REPORT_ABUSE, TYPE_REPORT_BUG, TYPE_REPORT_FAULT, TYPE_REPORT_MANUAL,
     TYPE_REPORT_TELEMETRY, TYPE_ROOM_ANNOUNCE, TYPE_ROOM_FORK, TYPE_ROOM_GENESIS, TYPE_ROOM_MEMBER,
     TYPE_ROOM_MERGE, TYPE_ROOM_META, TYPE_ROOM_PIN, TYPE_ROOM_ROTATE, TYPE_ROOM_RULES,
-    TYPE_ROOM_SEQUENCER_CERT, TYPE_ROOM_STATE_CHECKPOINT, TYPE_STICKER, TYPE_TOMBSTONE,
-    TYPE_TRUST_FLAG, TYPE_TRUST_VOUCH, TYPE_USER_META, TYPE_USER_STATUS, TypeId,
-    UNCOMMITTED_TTL_MS, validate_unknown_event_flags,
+    TYPE_ROOM_SEQUENCER_CERT, TYPE_ROOM_STATE_CHECKPOINT, TYPE_TOMBSTONE, TYPE_TRUST_FLAG,
+    TYPE_TRUST_VOUCH, TYPE_USER_STATUS, TypeId, UNCOMMITTED_TTL_MS, validate_unknown_event_flags,
 };
 pub use validation::{ValidationError, parse_validated_envelope};
 

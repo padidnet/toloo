@@ -1,7 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{Signer, SigningKey};
-use toloo::protocol::asset::AssetSource;
+use toloo::protocol::asset::{ASSET_FORMAT_WEBP, AssetSource};
 use toloo::protocol::registry::{
     MAX_REGISTRY_DOCUMENT_BYTES, REGISTRY_FORMAT, RegistryError, RegistryPayload, RegistryProof,
     SCHEMA_ENGINE_VERSION, TypeDefinition, TypeRegistryDocument, TypeStatus, encode_hex,
@@ -237,7 +237,13 @@ fn schema_supports_shared_primitives_and_bitfields() {
     payload.extend_from_slice(&2u16.to_le_bytes());
     payload.extend_from_slice(b"hi");
     payload.push(0);
-    let asset = AssetSource::new(vec!["https://example.org/asset.webp".to_owned()]).unwrap();
+    let asset = AssetSource::new(
+        [0x11; 32],
+        ASSET_FORMAT_WEBP,
+        Vec::new(),
+        vec!["https://example.org/asset.webp".to_owned()],
+    )
+    .unwrap();
     payload.extend_from_slice(&asset.encode().unwrap());
     payload.extend_from_slice(&[0x42; 36]);
     payload.extend_from_slice(&2u16.to_le_bytes());
@@ -253,7 +259,7 @@ fn schema_supports_shared_primitives_and_bitfields() {
     );
 
     let mut bad_asset = payload.clone();
-    bad_asset[5] = 0;
+    bad_asset[5 + 32] = 0x7f;
     assert!(matches!(
         schema.validate_payload(&bad_asset),
         Err(SchemaError::InvalidAssetSource)

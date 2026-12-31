@@ -149,8 +149,8 @@ fn identity_drafts_and_issuer_cosigns_verify_and_encode() {
     personal.cosign_issuer(&issuer_key(), expires, 0).unwrap();
     assert!(personal.has_issuer());
     assert_eq!(personal.depth(), 2);
-    assert_eq!(personal.expires_at_ms, expires);
-    assert_eq!(personal.issuer_pk, IDENTITY_ISSUER);
+    assert_eq!(personal.expires_at_ms(), expires);
+    assert_eq!(personal.issuer_pk(), IDENTITY_ISSUER);
     personal.verify_user_signature().unwrap();
     personal.verify_issuer_signature(&IDENTITY_ISSUER).unwrap();
     personal.validate_at(issued + 1_000).unwrap();
@@ -187,7 +187,7 @@ fn identity_drafts_and_issuer_cosigns_verify_and_encode() {
 
     // Tampering with the payload or signature fails verification.
     let mut tampered = parsed;
-    tampered.display_name = "Mallory".to_owned();
+    tampered.profile.name = "Mallory".to_owned();
     assert_eq!(
         tampered.verify_user_signature(),
         Err(IdentityError::InvalidSignature)
@@ -197,7 +197,7 @@ fn identity_drafts_and_issuer_cosigns_verify_and_encode() {
         Err(IdentityError::InvalidIssuer)
     );
     let mut wrong_issuer = personal.clone();
-    wrong_issuer.issuer_pk = key(9).verifying_key().to_bytes();
+    wrong_issuer.badge.issuer_pk = key(9).verifying_key().to_bytes();
     assert_eq!(
         wrong_issuer.verify_issuer_signature(&IDENTITY_ISSUER),
         Err(IdentityError::InvalidIssuer)
@@ -245,7 +245,7 @@ fn identity_term_limits_and_issuer_rules_are_enforced() {
     let mut org = draft(&user, 1, issued, IdentityKind::Organization, "acme");
     org.cosign_issuer(&issuer, issued + 3 * IDENTITY_YEAR_MS, 25)
         .unwrap();
-    assert_eq!(org.max_affiliates, 25);
+    assert_eq!(org.max_affiliates(), 25);
     org.verify_issuer_signature(&IDENTITY_ISSUER).unwrap();
 }
 
@@ -389,7 +389,7 @@ fn identity_directory_full_chain_slot_quota_and_replacement() {
 
     // Equivocation at the same sequence and stale sequence are rejected.
     let mut equivocation = member_record.clone();
-    equivocation.display_name = "Bob Clone".to_owned();
+    equivocation.profile.name = "Bob Clone".to_owned();
     assert_eq!(
         directory.ingest(equivocation, &issuer_pk, now).unwrap_err(),
         IdentityError::InvalidSignature

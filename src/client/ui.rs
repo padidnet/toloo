@@ -6,6 +6,7 @@
 //! the composer's `InputState`; the view subscribes to `PressEnter` and room
 //! clicks, so keystrokes do not re-render the room or message lists.
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use gpui_kit::base::{SelectableText, TextSelection, TextSelectionLayer};
@@ -21,11 +22,13 @@ use gpui_kit::{
 
 use crate::api::sparks::{EARNED_HOLD_MS, SparksError, SparksWalletDelta, SparksWalletSnapshot};
 use crate::client::badges::{AFFILIATE_MINI_BADGE_SVG, badge_color, badge_svg};
+use crate::client::media::ThumbhashCache;
 use crate::client::sparks::ClientSparks;
 use crate::client::store::ChatStore;
 use crate::client::theme;
 use crate::protocol::authority::{AuthorityError, AuthorityRole, AuthoritySet};
 use crate::protocol::identity::IdentityKind;
+use crate::protocol::primitives::{EntityProfile, VerificationBadge};
 use crate::protocol::{BudgetStatus, ChatMode, measure_message_budget};
 
 const SIDEBAR_WIDTH: f32 = 312.0;
@@ -56,6 +59,7 @@ pub struct ChatView {
     authorities: AuthoritySet,
     authority_warning: Option<String>,
     show_mock_status: bool,
+    thumbhash_cache: RefCell<ThumbhashCache>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -156,6 +160,7 @@ impl ChatView {
             authorities,
             authority_warning,
             show_mock_status: options.mock,
+            thumbhash_cache: RefCell::new(ThumbhashCache::new()),
             _subscriptions: vec![subscription, key_interceptor],
         }
     }
@@ -1127,6 +1132,43 @@ fn message_text_style(color: Hsla, rtl: bool, single_emoji: bool) -> TextStyleRe
     }
 }
 
+/// Render the unified EntityProfile + VerificationBadge header block used by
+/// users, rooms, packs, and catalogs.
+pub fn render_profile_summary(
+    kind: IdentityKind,
+    profile: &EntityProfile,
+    badge: &VerificationBadge,
+) -> Div {
+    let badge_label = if badge.has_org_sig {
+        format!("{} · affiliated", kind.name())
+    } else if badge.has_issuer_sig {
+        format!("{} · verified", kind.name())
+    } else {
+        kind.name().to_owned()
+    };
+    div()
+        .id("entity-profile")
+        .test_support()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .child(profile.name.clone()),
+        )
+        .when(kind != IdentityKind::Standard, |row| {
+            row.child(
+                div()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .child(SharedString::from(badge_label)),
+            )
+        })
+}
+
 fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> AnyElement {
     let message = &this.store.active_room().messages[ix];
     let id = message.id;
@@ -1139,6 +1181,15 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
     let time = message.time.clone();
     let sender_kind = message.sender_kind;
     let affiliate = message.affiliate;
+    let media = message.media.clone();
+    let has_text = !text.is_empty();
+    if let Some(media) = &media
+        && !media.thumbhash.is_empty()
+    {
+        this.thumbhash_cache
+            .borrow_mut()
+            .request(media.blake3_hash, &media.thumbhash);
+    }
 
     let selected = this.selected_messages.contains(&id);
     let selection_active = !this.selected_messages.is_empty();
@@ -1237,20 +1288,49 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
                         .child(time),
                 ),
         )
-        .child(
-            div()
-                .id(("message-text", ix))
-                .test_support()
-                .min_w_0()
-                .when(is_rtl, |body| body.text_right())
-                .when(!is_rtl, |body| body.text_left())
-                .child(
-                    SelectableText::new(("message-selectable", ix), text.clone())
-                        .in_paint_order()
-                        .selection_color(theme::text_selection())
-                        .text_style(message_text_style(body_color, is_rtl, is_single_emoji)),
-                ),
-        );
+        .when(has_text, |bubble| {
+            bubble.child(
+                div()
+                    .id(("message-text", ix))
+                    .test_support()
+                    .min_w_0()
+                    .when(is_rtl, |body| body.text_right())
+                    .when(!is_rtl, |body| body.text_left())
+                    .child(
+                        SelectableText::new(("message-selectable", ix), text.clone())
+                            .in_paint_order()
+                            .selection_color(theme::text_selection())
+                            .text_style(message_text_style(body_color, is_rtl, is_single_emoji)),
+                    ),
+            )
+        })
+        .when(!has_text && media.is_some(), |bubble| {
+            let media = media.as_ref().expect("media present");
+            let label = match media.media_kind {
+                1 => "Photo",
+                2 => "Video / GIF",
+                3 => "Audio",
+                4 => "Document",
+                5 => "Sticker",
+                _ => media.alt.as_str(),
+            };
+            bubble.child(
+                div()
+                    .id(("message-media", ix))
+                    .test_support()
+                    .min_w(px(180.))
+                    .min_h(px(96.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(10.))
+                    .bg(theme::message_hover())
+                    .border_1()
+                    .border_color(theme::border_strong())
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(SharedString::from(label)),
+            )
+        });
 
     let weak_checkbox = weak.clone();
     let checkbox_id = id;

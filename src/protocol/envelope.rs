@@ -55,7 +55,7 @@ pub const FLAG_EPHEMERAL_NO_STORE: u16 = 0x0004;
 /// Inner Private burn-after-read flag.
 pub const FLAG_BURN_AFTER_READ: u16 = 0x0008;
 /// Inner Private burn-after-read flag as u8.
-pub const INNER_FLAG_BURN_AFTER_READ: u8 = 0x08;
+pub const INNER_FLAG_BURN_AFTER_READ: u16 = 0x0008;
 /// Sponsored Message flag.
 pub const FLAG_SPONSORED: u16 = 0x0010;
 /// Ad / Sponsored badge flag for the existing Message type.

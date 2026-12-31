@@ -21,6 +21,7 @@ pub enum ModerationTargetKind {
     RoomId = 0x02,
     Pubkey = 0x03,
     AssetHash = 0x04,
+    Custom = 0x05,
 }
 
 impl ModerationTargetKind {
@@ -30,6 +31,7 @@ impl ModerationTargetKind {
             0x02 => Some(Self::RoomId),
             0x03 => Some(Self::Pubkey),
             0x04 => Some(Self::AssetHash),
+            0x05 => Some(Self::Custom),
             _ => None,
         }
     }
