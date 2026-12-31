@@ -414,7 +414,7 @@ fn shared_primitives_roundtrip_and_enforce_bounds() {
     let mut too_big = media.clone();
     too_big.width = 513;
     assert!(too_big.encode().is_err());
-    let mut too_large_tgs = media;
+    let mut too_large_tgs = media.clone();
     too_large_tgs.byte_size = 65 * 1024;
     assert!(too_large_tgs.encode().is_err());
 

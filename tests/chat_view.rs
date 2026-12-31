@@ -893,13 +893,15 @@ fn profile_badge_projection_expires_gracefully_to_standard() {
     use toloo::protocol::identity::IdentityKind;
     use toloo::protocol::primitives::VerificationBadge;
 
-    let mut badge = VerificationBadge::default();
-    badge.has_issuer_sig = true;
-    badge.issued_at_ms = 100;
-    badge.expires_at_ms = 1_000;
-    badge.has_org_sig = true;
-    badge.affiliate_issued_at_ms = 200;
-    badge.affiliate_expires_at_ms = 800;
+    let badge = VerificationBadge {
+        has_issuer_sig: true,
+        issued_at_ms: 100,
+        expires_at_ms: 1_000,
+        has_org_sig: true,
+        affiliate_issued_at_ms: 200,
+        affiliate_expires_at_ms: 800,
+        ..VerificationBadge::default()
+    };
     assert_eq!(
         effective_profile_badge(IdentityKind::Personal, &badge, 500),
         (IdentityKind::Personal, "affiliated")
