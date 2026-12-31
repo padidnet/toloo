@@ -193,7 +193,7 @@ impl ProxyDialHeader {
             }
             _ => return Err(ProxyDialError::InvalidHeader("addr_type")),
         }
-        if self.inner_len == 0 || self.inner_len as usize > MAX_PROXY_DIAL_INNER_BYTES {
+        if self.inner_len as usize > MAX_PROXY_DIAL_INNER_BYTES {
             return Err(ProxyDialError::InvalidHeader("inner_len"));
         }
         if self.random_pad.len() > MAX_PROXY_DIAL_PAD_BYTES {
@@ -437,6 +437,9 @@ fn encode_dial_plaintext(
 
 fn decode_dial_plaintext(plain: &[u8]) -> Result<(ProxyDialHeader, Vec<u8>), ProxyDialError> {
     let (header, consumed) = ProxyDialHeader::decode(plain)?;
+    if header.inner_len == 0 {
+        return Err(ProxyDialError::InvalidHeader("inner_len"));
+    }
     let end = consumed
         .checked_add(header.inner_len as usize)
         .filter(|end| *end == plain.len())
