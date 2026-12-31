@@ -125,6 +125,7 @@ impl Clone for StorageBrokerHandle {
         Self {
             tx: self.tx.clone(),
             join: self.join.clone(),
+            metrics: self.metrics.clone(),
         }
     }
 }
