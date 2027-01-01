@@ -147,10 +147,10 @@ impl Bundle {
             created_at_ms.max(1),
             Vec::new(),
         )
-        .map_err(|error| BundleError::InvalidRoom(error.to_string()))?;
+        .map_err(|_| BundleError::InvalidRoom("invalid RoomGenesis payload"))?;
         let payload = genesis
             .encode()
-            .map_err(|error| BundleError::InvalidRoom(error.to_string()))?;
+            .map_err(|_| BundleError::InvalidRoom("invalid RoomGenesis payload"))?;
         build_statement_envelope(
             TYPE_ROOM_GENESIS,
             1,
@@ -175,10 +175,10 @@ impl Bundle {
             created_at_ms.max(1),
             vec![room_id],
         )
-        .map_err(|error| BundleError::InvalidThread(error.to_string()))?;
+        .map_err(|_| BundleError::InvalidThread("invalid thread genesis payload"))?;
         let payload = genesis
             .encode()
-            .map_err(|error| BundleError::InvalidThread(error.to_string()))?;
+            .map_err(|_| BundleError::InvalidThread("invalid thread genesis payload"))?;
         build_statement_envelope(
             TYPE_ROOM_GENESIS,
             1,
@@ -519,7 +519,7 @@ fn room_statement_identity(
     }
     if statement.type_id == TYPE_ROOM_GENESIS {
         let genesis = RoomGenesis::parse(statement.payload)
-            .map_err(|error| BundleError::InvalidRoom(error.to_string()))?;
+            .map_err(|_| BundleError::InvalidRoom("invalid RoomGenesis payload"))?;
         if genesis.owner_pk != room_pk {
             return Err(BundleError::InvalidRoom(
                 "RoomGenesis owner does not match statement signer",
@@ -528,7 +528,7 @@ fn room_statement_identity(
         return Ok((genesis.room_id, room_pk));
     }
     validate_statement_payload(statement.type_id, statement.payload)
-        .map_err(|error| BundleError::InvalidRoom(error.to_string()))?;
+        .map_err(|_| BundleError::InvalidRoom("invalid RoomGenesis payload"))?;
     Ok((statement_stream_id(room_pk, statement.type_id), room_pk))
 }
 
@@ -539,7 +539,7 @@ fn thread_statement_identity(
 ) -> Result<[u8; 32], BundleError> {
     if statement.type_id == TYPE_ROOM_GENESIS {
         let genesis = RoomGenesis::parse(statement.payload)
-            .map_err(|error| BundleError::InvalidThread(error.to_string()))?;
+            .map_err(|_| BundleError::InvalidThread("invalid thread genesis payload"))?;
         if genesis.owner_pk != room_pk || statement.header.signer_pk != room_pk {
             return Err(BundleError::InvalidThread(
                 "thread owner does not match room authority",
@@ -558,7 +558,7 @@ fn thread_statement_identity(
         ));
     }
     validate_statement_payload(statement.type_id, statement.payload)
-        .map_err(|error| BundleError::InvalidThread(error.to_string()))?;
+        .map_err(|_| BundleError::InvalidThread("invalid thread genesis payload"))?;
     Ok(statement.content_id())
 }
 

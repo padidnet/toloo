@@ -3,6 +3,7 @@
 
 use std::io;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::transport::noise::TransportError;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
