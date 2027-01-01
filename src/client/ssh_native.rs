@@ -97,6 +97,7 @@ impl NativeTunnel {
         let writer = Arc::new(Mutex::new(writer));
         let window = Arc::new(WindowState::new(remote_window));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let bridge_shutdown = shutdown.clone();
         let bridge_stream = ssh_shutdown
             .try_clone()
             .map_err(|error| format!("cannot clone SSH shutdown stream: {error}"))?;
@@ -109,7 +110,7 @@ impl NativeTunnel {
                     reader,
                     writer,
                     window,
-                    shutdown,
+                    bridge_shutdown,
                     bridge_stream,
                     server_channel,
                     remote_max_packet.max(1),
