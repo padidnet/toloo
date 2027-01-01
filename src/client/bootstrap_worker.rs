@@ -1,4 +1,4 @@
-//! Background worker connecting the bootstrap UI to the hard-coded DE relay.
+//! Background worker connecting the bootstrap UI to the hard-coded relay.
 //!
 //! The worker keeps one native Stealth TCP session open, polls the active
 //! room/thread (and private chats) for live messages, rotates through all
@@ -581,13 +581,17 @@ impl Worker {
                 .ok()
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| crate::bootstrap::BOOTSTRAP_RELAY_WSS_URL.to_owned());
-            attempts.push(ConnectAttempt::WebSocket { base: wss_base });
+            if !wss_base.trim().is_empty() {
+                attempts.push(ConnectAttempt::WebSocket { base: wss_base });
+            }
         }
         let ws_base = std::env::var("TOLOO_BOOTSTRAP_WS_URL")
             .ok()
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| BOOTSTRAP_RELAY_WS_URL.to_owned());
-        attempts.push(ConnectAttempt::WebSocket { base: ws_base });
+        if !ws_base.trim().is_empty() {
+            attempts.push(ConnectAttempt::WebSocket { base: ws_base });
+        }
         let ssh_port = std::env::var("TOLOO_BOOTSTRAP_SSH_PORT")
             .ok()
             .and_then(|value| value.trim().parse::<u16>().ok())
@@ -608,7 +612,7 @@ impl Worker {
         }
         self.status(
             "Connecting",
-            format!("DE relay {BOOTSTRAP_RELAY_HOST}:{BOOTSTRAP_RELAY_PORT}"),
+            format!("relay {BOOTSTRAP_RELAY_HOST}:{BOOTSTRAP_RELAY_PORT}"),
         );
         let attempts = self.connect_attempts();
         if attempts.is_empty() {
@@ -717,7 +721,7 @@ impl Worker {
         self.pending_profiles.clear();
         let message = message.into();
         eprintln!("toloo bootstrap: connection lost: {message}");
-        self.status("Reconnecting", format!("DE relay: {message}"));
+        self.status("Reconnecting", format!("relay: {message}"));
     }
 
     fn history_ids_probe(
@@ -1323,7 +1327,7 @@ impl Worker {
                 self.last_connect_attempt = now;
                 if let Err(error) = self.ensure_connected() {
                     self.log(format!("bootstrap attempt failed: {error}"));
-                    self.status("Offline", format!("Retrying DE relay: {error}"));
+                    self.status("Offline", format!("Retrying relay: {error}"));
                 }
             }
             return;

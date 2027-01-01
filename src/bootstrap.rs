@@ -1,26 +1,27 @@
 //! Hard-coded bootstrap relay, room/thread catalog, and private-chat helpers.
 //!
-//! The DE test relay is pinned to `138.199.236.120:55501` over native Stealth
-//! TCP. Top-level rooms group threads; thread identities are deterministic
-//! 32-byte stream identifiers derived from
+//! The o3 relay is pinned to `85.17.146.101` with SSH-mimic available on the
+//! standard SSH port `22` through the SSH-aware multiplexer. Top-level rooms
+//! group threads; thread identities are deterministic 32-byte stream
+//! identifiers derived from
 //! `SHA-256("toloo-bootstrap-channel-v1:<category>/<subcategory>/<channel>")`.
 
-/// Hard-coded DE test relay invite URI (native Stealth TCP on port 55501).
-pub const BOOTSTRAP_RELAY_URI: &str = "fanak://relay/138.199.236.120:55501?pk=wa780RjiLCHuz6blVMK9j2TfPIutNF1dVVEGUKLPnw0&psk=cs23iOv5AXgp9Xy5BrK6GVtAZSZY87mwZTP6BLcPF9g&h=1da774d6,18ad916a,5037ec0c,dcf18c18&s=110,107&j=3,107,291&i1=stun";
+/// Hard-coded o3 relay invite URI (native Stealth TCP on port 55501).
+pub const BOOTSTRAP_RELAY_URI: &str = "fanak://relay/85.17.146.101:55501?pk=j3c6_a1z4HCjJI3qdgUS-7coII7vlkdmF4ELqMEXAzo&psk=qreg59YfbhXS3mTFZmfif3EyL-826HCVx0mJWhh2rUY&h=6ad60b4d,b9697e0a,a4173f4b,a680f35e&s=92,142&j=4,124,199&i1=quic";
 
-/// Preferred TLS Noise-over-WebSocket ingress served through HTTPS port 443.
-/// `de-1.netblocks-radar.com` resolves to `138.199.236.120` and is covered by
-/// the relay's wildcard certificate.
-pub const BOOTSTRAP_RELAY_WSS_URL: &str = "wss://de-1.netblocks-radar.com";
+/// Optional TLS Noise-over-WebSocket ingress override via
+/// `TOLOO_BOOTSTRAP_WSS_URL`. No default WSS ingress is pinned for o3.
+pub const BOOTSTRAP_RELAY_WSS_URL: &str = "";
 
-/// Fallback Noise-over-WebSocket ingress served through HTTP port 80.
-pub const BOOTSTRAP_RELAY_WS_URL: &str = "ws://138.199.236.120";
+/// Optional plaintext Noise-over-WebSocket ingress override via
+/// `TOLOO_BOOTSTRAP_WS_URL`. No default WS ingress is pinned for o3.
+pub const BOOTSTRAP_RELAY_WS_URL: &str = "";
 
-/// Remote DE relay host for display.
-pub const BOOTSTRAP_RELAY_HOST: &str = "138.199.236.120";
-/// Remote DE relay TCP port for display.
+/// Remote relay host for display.
+pub const BOOTSTRAP_RELAY_HOST: &str = "85.17.146.101";
+/// Remote relay TCP port for display.
 pub const BOOTSTRAP_RELAY_PORT: u16 = 55501;
-/// Remote DE relay SSH-facing TCP port. Port 22 is shared by the real OpenSSH
+/// Remote relay SSH-facing TCP port. Port 22 is shared by the real OpenSSH
 /// daemon and the Toloo SSH-mimic transport through an SSH-aware multiplexer.
 pub const BOOTSTRAP_RELAY_SSH_PORT: u16 = 22;
 

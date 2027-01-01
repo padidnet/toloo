@@ -361,7 +361,7 @@ impl ChatView {
             relay_status: SharedString::from(if bootstrap_mode { "Connecting" } else { "" }),
             relay_detail: SharedString::from(if bootstrap_mode {
                 format!(
-                    "DE relay {}:{} · Noise_IKpsk2 TCP",
+                    "relay {}:{} · Noise_IKpsk2 TCP",
                     BOOTSTRAP_RELAY_HOST, BOOTSTRAP_RELAY_PORT
                 )
             } else {
@@ -1750,7 +1750,7 @@ impl ChatView {
         {
             return format!("{} / {}", BOOTSTRAP_ROOMS[room_index].name, channel.name);
         }
-        "DE relay".to_owned()
+        "relay".to_owned()
     }
 
     fn select_bootstrap_room(

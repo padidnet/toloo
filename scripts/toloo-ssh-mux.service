@@ -8,6 +8,7 @@ Type=simple
 ExecStart=/usr/bin/python3 /usr/local/lib/toloo/ssh-mux.py --listen 0.0.0.0:22 --ssh-backend 127.0.0.1:2222 --toloo-backend 127.0.0.1:55503
 Restart=always
 RestartSec=1
+Environment=PYTHONDONTWRITEBYTECODE=1
 DynamicUser=yes
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE

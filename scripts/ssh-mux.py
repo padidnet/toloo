@@ -241,8 +241,12 @@ def handle_connection(
 
 
 def serve(args: argparse.Namespace) -> int:
-    listener = socket.socket(socket.AF_INET6 if ":" in args.listen[0] else socket.AF_INET, socket.SOCK_STREAM)
+    ipv6 = ":" in args.listen[0]
+    listener = socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if ipv6:
+        # Accept both IPv6 and IPv4-mapped clients when listening on [::].
+        listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
     try:
         listener.bind(args.listen)
     except OSError as error:
