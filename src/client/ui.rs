@@ -582,7 +582,7 @@ impl ChatView {
         cx.notify();
     }
 
-    fn render_bundle_scan_bar(&self, cx: &mut Context<Self>) -> Div {
+    fn render_bundle_scan_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let progress = self.bundle_scan_progress;
         let progress_label = progress
             .map(|progress| {
@@ -691,6 +691,7 @@ impl ChatView {
                     }))
                     .child("Close"),
             )
+            .into_any_element()
     }
 
     fn add_or_update_private_chat(&mut self, profile: &WireProfile) {
