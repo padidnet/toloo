@@ -232,7 +232,7 @@ pub fn base45_encode(bytes: &[u8]) -> String {
 /// RFC 9285 Base45 decode (strict uppercase alphabet).
 pub fn base45_decode(input: &str) -> Result<Vec<u8>, OpticalError> {
     if input.is_empty() {
-        return Err(OpticalError::Base45("empty input"));
+        return Ok(Vec::new());
     }
     if !input.is_ascii() {
         return Err(OpticalError::Base45("non-ASCII character"));
