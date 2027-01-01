@@ -1930,3 +1930,73 @@ mod thumbhash {
         assert_eq!(cache.cached_count(), 1);
     }
 }
+
+#[test]
+fn bundle_cli_commands_and_pending_bubble_state_parse() {
+    use toloo::client::cli::{ClientCli, ClientCommand};
+    use toloo::client::store::ChatStore;
+
+    let cli = ClientCli::parse([
+        "bundle".to_owned(),
+        "export".to_owned(),
+        "--room".to_owned(),
+        "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".to_owned(),
+        "--out".to_owned(),
+        "/tmp/room.fanak".to_owned(),
+        "--limit".to_owned(),
+        "50".to_owned(),
+        "--uri".to_owned(),
+    ])
+    .unwrap();
+    match cli.command {
+        ClientCommand::BundleExport {
+            limit, uri, out, ..
+        } => {
+            assert_eq!(limit, 50);
+            assert!(uri);
+            assert_eq!(out, std::path::PathBuf::from("/tmp/room.fanak"));
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+    let inspect = ClientCli::parse([
+        "bundle".to_owned(),
+        "inspect".to_owned(),
+        "fanak://b/AAAA".to_owned(),
+    ])
+    .unwrap();
+    assert!(matches!(
+        inspect.command,
+        ClientCommand::BundleInspect { .. }
+    ));
+    let optical = ClientCli::parse([
+        "optical-export".to_owned(),
+        "/tmp/room.fanak".to_owned(),
+        "--preset".to_owned(),
+        "tv".to_owned(),
+        "--format".to_owned(),
+        "svg".to_owned(),
+        "--out".to_owned(),
+        "/tmp/frames".to_owned(),
+    ])
+    .unwrap();
+    assert!(matches!(
+        optical.command,
+        ClientCommand::OpticalExport { .. }
+    ));
+    assert!(
+        ClientCli::parse([
+            "optical-export".to_owned(),
+            "/tmp/room.fanak".to_owned(),
+            "--preset".to_owned(),
+            "tv".to_owned(),
+        ])
+        .is_err()
+    );
+
+    let mut store = ChatStore::bootstrap_catalog();
+    let pending = store.queue_pending_to_active("waiting for relay").unwrap();
+    assert!(pending.pending);
+    assert!(pending.own);
+    assert_eq!(store.active_room().preview, "waiting for relay");
+    assert!(store.active_room().messages.last().unwrap().pending);
+}

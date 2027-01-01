@@ -73,7 +73,7 @@ export function RelayPanel(props: RelayPanelProps) {
             id="relay-uri"
             class="field-input"
             data-testid="relay-uri"
-            placeholder="toloo://relay/host:443?pk=…&psk=…&h=…"
+            placeholder="fanak://relay/host:443?pk=…&psk=…&h=…"
             value={relayUri()}
             onInput={(event) => updateRelayUri(event.currentTarget.value)}
           />

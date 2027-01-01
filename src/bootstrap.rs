@@ -6,7 +6,7 @@
 //! `SHA-256("toloo-bootstrap-channel-v1:<category>/<subcategory>/<channel>")`.
 
 /// Hard-coded DE test relay invite URI (native Stealth TCP on port 55501).
-pub const BOOTSTRAP_RELAY_URI: &str = "toloo://relay/138.199.236.120:55501?pk=wa780RjiLCHuz6blVMK9j2TfPIutNF1dVVEGUKLPnw0&psk=cs23iOv5AXgp9Xy5BrK6GVtAZSZY87mwZTP6BLcPF9g&h=1da774d6,18ad916a,5037ec0c,dcf18c18&s=110,107&j=3,107,291&i1=stun";
+pub const BOOTSTRAP_RELAY_URI: &str = "fanak://relay/138.199.236.120:55501?pk=wa780RjiLCHuz6blVMK9j2TfPIutNF1dVVEGUKLPnw0&psk=cs23iOv5AXgp9Xy5BrK6GVtAZSZY87mwZTP6BLcPF9g&h=1da774d6,18ad916a,5037ec0c,dcf18c18&s=110,107&j=3,107,291&i1=stun";
 
 /// Preferred TLS Noise-over-WebSocket ingress served through HTTPS port 443.
 /// `de-1.netblocks-radar.com` resolves to `138.199.236.120` and is covered by

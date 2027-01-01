@@ -13,9 +13,13 @@ use crate::api::{
 use crate::config::RELEASE_PUBLISHER;
 use crate::protocol::PROTOCOL_VERSION;
 use crate::protocol::asset::decode_thumbhash_rgba;
+use crate::protocol::bundle::Bundle;
 use crate::protocol::private::public_key_for;
 use crate::protocol::registry::verify_baseline_registry;
 use crate::transport::TOLOO_TRANSPORT_VERSION;
+use crate::transport::optical::{
+    OpticalPreset, OpticalReassembler, playback_schedule, render_svg, slice_bundle,
+};
 use crate::transport::stealth::{FRAME_TYPE_DATA, RelayUri};
 use crate::transport::ws_client::WsNoiseClient;
 
@@ -246,5 +250,160 @@ impl WasmNoiseWsSession {
             let _ = array.push(&object);
         }
         Ok(array)
+    }
+}
+
+/// Sans-IO optical frame encoder exposed to the web client.
+#[wasm_bindgen]
+pub struct WasmOpticalEncoder {
+    frames: Vec<String>,
+    preset: OpticalPreset,
+}
+
+#[wasm_bindgen]
+impl WasmOpticalEncoder {
+    #[wasm_bindgen(constructor)]
+    pub fn new(bundle_bytes: &[u8], preset: &str) -> Result<WasmOpticalEncoder, JsValue> {
+        let preset = OpticalPreset::parse(preset).map_err(js_error)?;
+        Bundle::decode(bundle_bytes).map_err(js_error)?;
+        let frames = slice_bundle(bundle_bytes, preset).map_err(js_error)?;
+        Ok(Self { frames, preset })
+    }
+
+    pub fn preset_name(&self) -> String {
+        self.preset.name().to_owned()
+    }
+
+    pub fn frame_count(&self) -> u32 {
+        self.frames.len() as u32
+    }
+
+    pub fn fps(&self) -> u32 {
+        u32::from(self.preset.fps())
+    }
+
+    pub fn frame_duration_ms(&self) -> u32 {
+        self.preset.frame_duration_ms() as u32
+    }
+
+    pub fn placement_hint(&self) -> String {
+        self.preset.placement_hint().unwrap_or_default().to_owned()
+    }
+
+    pub fn frames_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string(&self.frames).map_err(js_error)
+    }
+
+    pub fn playlist_json(&self) -> Result<String, JsValue> {
+        let total = self.frames.len() as u16;
+        let playlist = playback_schedule(total, self.preset).map_err(js_error)?;
+        let frames = playlist
+            .into_iter()
+            .filter_map(|index| {
+                self.frames
+                    .get(usize::from(index.saturating_sub(1)))
+                    .cloned()
+            })
+            .collect::<Vec<_>>();
+        serde_json::to_string(&frames).map_err(js_error)
+    }
+
+    pub fn frame_at(&self, index: u32) -> String {
+        self.frames.get(index as usize).cloned().unwrap_or_default()
+    }
+
+    pub fn frame_svg(&self, index: u32, label: Option<String>) -> Result<String, JsValue> {
+        let frame = self
+            .frames
+            .get(index as usize)
+            .ok_or_else(|| JsValue::from_str("optical frame index out of range"))?;
+        let label = label.unwrap_or_else(|| format!("{} / {}", index + 1, self.frames.len()));
+        render_svg(frame, self.preset, Some(&label)).map_err(js_error)
+    }
+}
+
+/// Out-of-order optical frame scanner/reassembler exposed to the web client.
+#[wasm_bindgen]
+pub struct WasmOpticalScanner {
+    inner: OpticalReassembler,
+}
+
+#[wasm_bindgen]
+impl WasmOpticalScanner {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> WasmOpticalScanner {
+        Self {
+            inner: OpticalReassembler::new(),
+        }
+    }
+
+    pub fn scan_uri(&mut self, uri: &str) -> Result<JsValue, JsValue> {
+        let progress = self.inner.ingest_uri(uri).map_err(js_error)?;
+        let object = Object::new();
+        Reflect::set(
+            &object,
+            &JsValue::from_str("frame_index"),
+            &JsValue::from_f64(f64::from(progress.frame_index)),
+        )?;
+        Reflect::set(
+            &object,
+            &JsValue::from_str("collected"),
+            &JsValue::from_f64(progress.collected as f64),
+        )?;
+        Reflect::set(
+            &object,
+            &JsValue::from_str("total"),
+            &JsValue::from_f64(f64::from(progress.total)),
+        )?;
+        Reflect::set(
+            &object,
+            &JsValue::from_str("percent"),
+            &JsValue::from_f64(f64::from(progress.percent)),
+        )?;
+        Reflect::set(
+            &object,
+            &JsValue::from_str("complete"),
+            &JsValue::from_bool(progress.complete),
+        )?;
+        Ok(object.into())
+    }
+
+    pub fn collected(&self) -> u32 {
+        self.inner.collected() as u32
+    }
+
+    pub fn total(&self) -> u32 {
+        u32::from(self.inner.expected_total().unwrap_or(0))
+    }
+
+    pub fn percent(&self) -> f32 {
+        let total = u32::from(self.inner.expected_total().unwrap_or(0));
+        if total == 0 {
+            0.0
+        } else {
+            self.inner.collected() as f32 / total as f32 * 100.0
+        }
+    }
+
+    pub fn complete(&self) -> bool {
+        self.inner.is_complete()
+    }
+
+    pub fn finish(&self) -> Result<Vec<u8>, JsValue> {
+        self.inner.finish().map_err(js_error)
+    }
+
+    pub fn finish_bundle_json(&self) -> Result<String, JsValue> {
+        let bytes = self.inner.finish().map_err(js_error)?;
+        let bundle = Bundle::decode(&bytes).map_err(js_error)?;
+        let info = bundle.verify().map_err(js_error)?;
+        serde_json::to_string(&serde_json::json!({
+            "room_id": crate::api::encode_hex(&info.room_id),
+            "room_pk": crate::api::encode_hex(&info.room_pk),
+            "threads": info.thread_ids.len(),
+            "events": info.event_ids.len(),
+            "bytes": bytes.len(),
+        }))
+        .map_err(js_error)
     }
 }

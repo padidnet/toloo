@@ -6,7 +6,7 @@
 
 #![allow(clippy::result_large_err)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use gpui_kit::SharedString;
@@ -15,7 +15,11 @@ use redb::{Database, ReadableTable, TableDefinition};
 use crate::bootstrap::BOOTSTRAP_CHANNELS;
 use crate::client::bidi::{first_strong_direction, is_single_emoji};
 use crate::client::data::{Message, Room, RoomKind, generate_corpus, initial_of};
+use crate::protocol::bundle::{Bundle, BundleError};
+use crate::protocol::bundle::{Bundle, BundleError};
 use crate::protocol::directory::can_display_sponsored;
+use crate::protocol::envelope::{Envelope, parse_envelope};
+use crate::protocol::envelope::{Envelope, parse_envelope};
 use crate::protocol::identity::IdentityKind;
 use crate::transport::path::{PathKey, PathScoreEntry, PathScoreTable};
 
@@ -153,6 +157,7 @@ impl ChatStore {
                     || old.text != new.text
                     || old.author != new.author
                     || old.time != new.time
+                    || old.pending != new.pending
             });
         let appended_only =
             old_len <= messages.len()
@@ -355,6 +360,7 @@ impl ChatStore {
             media: None,
             sender_pk: None,
             timestamp_ms: None,
+            pending: false,
         };
 
         room.preview = text;
@@ -362,6 +368,46 @@ impl ChatStore {
         room.unread = 0;
         room.messages.push(message.clone());
 
+        Some(message)
+    }
+
+    /// Immediately append a gray pending own-message bubble while the relay
+    /// acknowledges the signed envelope. The authoritative RoomHistory update
+    /// later replaces this optimistic row with the confirmed message.
+    pub fn queue_pending_to_active(&mut self, raw: &str) -> Option<Message> {
+        let normalized = normalize(raw);
+        if normalized.is_empty() || self.rooms.is_empty() {
+            return None;
+        }
+        let id = self.next_message_id;
+        self.next_message_id += 1;
+        let active = self.active;
+        let identity_kind = self.identity_kind;
+        let room = &mut self.rooms[active];
+        let direction = first_strong_direction(&normalized);
+        let text = SharedString::from(normalized);
+        let author = room.you_label.clone();
+        let sender_initial = initial_of(&author);
+        let message = Message {
+            id,
+            author,
+            sender_initial,
+            text: text.clone(),
+            time: SharedString::from("now"),
+            own: true,
+            direction,
+            single_emoji: is_single_emoji(&text),
+            sender_kind: identity_kind,
+            affiliate: false,
+            media: None,
+            sender_pk: None,
+            timestamp_ms: None,
+            pending: true,
+        };
+        room.preview = text;
+        room.time = SharedString::from("now");
+        room.unread = 0;
+        room.messages.push(message.clone());
         Some(message)
     }
 
@@ -440,6 +486,10 @@ const SPARKS_WALLET_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("
 const PATH_SCORE_TABLE: TableDefinition<&[u8; 48], &[u8]> = TableDefinition::new("path_scores");
 const SERVER_POOL_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("server_pool");
 const CHUNK_PARTS_TABLE: TableDefinition<[u8; 16], &[u8]> = TableDefinition::new("chunk_parts");
+const BUNDLE_ROOM_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("bundle_rooms");
+const BUNDLE_THREAD_TABLE: TableDefinition<&[u8; 64], &[u8]> =
+    TableDefinition::new("bundle_threads");
+const BUNDLE_EVENT_TABLE: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("bundle_events");
 
 /// One persisted quarantine row: `(envelope_id, received_at_ms, raw_bytes)`.
 pub type QuarantineRow = ([u8; 32], u64, Vec<u8>);
@@ -504,6 +554,46 @@ impl ChunkPartRecord {
     }
 }
 
+/// Error from importing a Fanak bundle into `LocalStore`.
+#[derive(Debug)]
+pub enum BundleImportError {
+    Bundle(BundleError),
+    Store(redb::Error),
+}
+
+impl core::fmt::Display for BundleImportError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Bundle(error) => write!(f, "bundle verification failed: {error}"),
+            Self::Store(error) => write!(f, "bundle storage failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for BundleImportError {}
+
+impl From<BundleError> for BundleImportError {
+    fn from(error: BundleError) -> Self {
+        Self::Bundle(error)
+    }
+}
+
+impl From<redb::Error> for BundleImportError {
+    fn from(error: redb::Error) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// Result of an atomic bundle import.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BundleImportSummary {
+    pub room_id: [u8; 32],
+    pub room_pk: [u8; 32],
+    pub threads_imported: usize,
+    pub events_imported: usize,
+    pub events_deduplicated: usize,
+}
+
 /// Local redb persistence backend.
 ///
 /// redb uses a 4 KiB page-aligned B-tree by default, matching the fixed 4 KiB
@@ -537,6 +627,9 @@ impl LocalStore {
             write.open_table(PATH_SCORE_TABLE)?;
             write.open_table(SERVER_POOL_TABLE)?;
             write.open_table(CHUNK_PARTS_TABLE)?;
+            write.open_table(BUNDLE_ROOM_TABLE)?;
+            write.open_table(BUNDLE_THREAD_TABLE)?;
+            write.open_table(BUNDLE_EVENT_TABLE)?;
         }
         write.commit()?;
         Ok(())
@@ -860,6 +953,186 @@ impl LocalStore {
         }
         write.commit()?;
         Ok(())
+    }
+
+    /// Atomically verify and import a Fanak bundle into local storage.
+    ///
+    /// Room identity, threads, events, and room-message rows are written in a
+    /// single redb transaction. Events are deduplicated by envelope EID so
+    /// overlapping bundle imports are idempotent.
+    pub fn import_bundle(&self, bundle: &Bundle) -> Result<BundleImportSummary, BundleImportError> {
+        let info = bundle.verify()?;
+        let mut next_seq: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+        {
+            let read = self.db.begin_read()?;
+            let table = read.open_table(ROOM_MESSAGE_TABLE)?;
+            for entry in table.iter()? {
+                let (key, _) = entry?;
+                let key = key.value();
+                let mut tag = [0u8; 32];
+                tag.copy_from_slice(&key[..32]);
+                let seq = u64::from_le_bytes(key[32..].try_into().unwrap());
+                let slot = next_seq.entry(tag).or_insert(0);
+                *slot = (*slot).max(seq.saturating_add(1));
+            }
+        }
+        let write = self.db.begin_write()?;
+        let mut threads_imported = 0usize;
+        let mut events_imported = 0usize;
+        let mut events_deduplicated = 0usize;
+        {
+            let mut room_table = write.open_table(BUNDLE_ROOM_TABLE)?;
+            room_table.insert(&info.room_id, bundle.room.as_slice())?;
+            let mut thread_table = write.open_table(BUNDLE_THREAD_TABLE)?;
+            for (index, thread) in bundle.threads.iter().enumerate() {
+                let mut key = [0u8; 64];
+                key[..32].copy_from_slice(&info.room_id);
+                let thread_id = info.thread_ids.get(index).copied().unwrap_or([0u8; 32]);
+                key[32..].copy_from_slice(&thread_id);
+                let existed = thread_table.get(&key)?.is_some();
+                thread_table.insert(&key, thread.as_slice())?;
+                if !existed {
+                    threads_imported += 1;
+                }
+            }
+            let mut event_table = write.open_table(BUNDLE_EVENT_TABLE)?;
+            let mut message_table = write.open_table(ROOM_MESSAGE_TABLE)?;
+            for raw in &bundle.events {
+                let envelope = parse_envelope(raw).map_err(|error| {
+                    BundleImportError::Bundle(BundleError::Envelope(error.to_string()))
+                })?;
+                let Envelope::Event(event) = envelope else {
+                    return Err(BundleImportError::Bundle(BundleError::InvalidEvent(
+                        "not an event envelope",
+                    )));
+                };
+                let eid = event.eid();
+                if event_table.get(&eid)?.is_some() {
+                    events_deduplicated += 1;
+                    continue;
+                }
+                event_table.insert(&eid, raw.as_slice())?;
+                let tag = event.header.room_or_tag;
+                let seq = next_seq.entry(tag).or_insert(0);
+                let mut key = [0u8; 40];
+                key[..32].copy_from_slice(&tag);
+                key[32..].copy_from_slice(&seq.to_le_bytes());
+                *seq = (*seq).saturating_add(1);
+                message_table.insert(key, raw.as_slice())?;
+                events_imported += 1;
+            }
+        }
+        write.commit()?;
+        Ok(BundleImportSummary {
+            room_id: info.room_id,
+            room_pk: info.room_pk,
+            threads_imported,
+            events_imported,
+            events_deduplicated,
+        })
+    }
+
+    /// Decode, verify, and atomically import a `.fanak` binary bundle.
+    pub fn import_bundle_bytes(
+        &self,
+        bytes: &[u8],
+    ) -> Result<BundleImportSummary, BundleImportError> {
+        let bundle = Bundle::decode(bytes)?;
+        self.import_bundle(&bundle)
+    }
+
+    /// Load the stored room identity envelope for `room_id`, if imported.
+    pub fn bundle_room(&self, room_id: &[u8; 32]) -> Result<Option<Vec<u8>>, redb::Error> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(BUNDLE_ROOM_TABLE)?;
+        Ok(table.get(room_id)?.map(|value| value.value().to_vec()))
+    }
+
+    /// List all imported room IDs.
+    pub fn bundle_rooms(&self) -> Result<Vec<[u8; 32]>, redb::Error> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(BUNDLE_ROOM_TABLE)?;
+        let mut rooms = Vec::new();
+        for entry in table.iter()? {
+            let (key, _) = entry?;
+            rooms.push(*key.value());
+        }
+        rooms.sort();
+        Ok(rooms)
+    }
+
+    /// Load stored thread envelopes for one room.
+    pub fn bundle_threads(&self, room_id: &[u8; 32]) -> Result<Vec<Vec<u8>>, redb::Error> {
+        let read = self.db.begin_read()?;
+        let table = read.open_table(BUNDLE_THREAD_TABLE)?;
+        let mut rows = Vec::new();
+        for entry in table.iter()? {
+            let (key, value) = entry?;
+            let key = key.value();
+            if &key[..32] == room_id {
+                let mut thread_id = [0u8; 32];
+                thread_id.copy_from_slice(&key[32..64]);
+                rows.push((thread_id, value.value().to_vec()));
+            }
+        }
+        rows.sort_by_key(|(key, _)| *key);
+        Ok(rows.into_iter().map(|(_, bytes)| bytes).collect())
+    }
+
+    /// Load all stored bundle event envelopes for a room (including thread
+    /// streams whose thread envelopes belong to that room).
+    pub fn bundle_events(&self, room_id: &[u8; 32]) -> Result<Vec<Vec<u8>>, redb::Error> {
+        let read = self.db.begin_read()?;
+        let mut streams = BTreeSet::new();
+        streams.insert(*room_id);
+        let threads = {
+            let table = read.open_table(BUNDLE_THREAD_TABLE)?;
+            let mut ids = Vec::new();
+            for entry in table.iter()? {
+                let (key, value) = entry?;
+                let key = key.value();
+                if &key[..32] == room_id {
+                    let bytes = value.value().to_vec();
+                    if let Ok(envelope) = parse_envelope(&bytes)
+                        && let Envelope::Statement(statement) = envelope
+                        && statement.type_id == crate::protocol::types::TYPE_ROOM_GENESIS
+                        && let Ok(genesis) =
+                            crate::protocol::sequencing::RoomGenesis::parse(statement.payload)
+                    {
+                        ids.push(genesis.room_id);
+                    }
+                }
+            }
+            ids
+        };
+        streams.extend(threads);
+        let table = read.open_table(BUNDLE_EVENT_TABLE)?;
+        let mut events = Vec::new();
+        for entry in table.iter()? {
+            let (_, value) = entry?;
+            let bytes = value.value().to_vec();
+            if let Ok(envelope) = parse_envelope(&bytes)
+                && let Envelope::Event(event) = envelope
+                && streams.contains(&event.header.room_or_tag)
+            {
+                events.push((event.header.timestamp_ms, event.eid(), bytes));
+            }
+        }
+        events.sort_by_key(|(timestamp, eid, _)| (*timestamp, *eid));
+        Ok(events.into_iter().map(|(_, _, bytes)| bytes).collect())
+    }
+
+    /// Load stored events for a single stream identifier.
+    pub fn stream_event_envelopes(
+        &self,
+        room_or_tag: &[u8; 32],
+    ) -> Result<Vec<Vec<u8>>, redb::Error> {
+        Ok(self
+            .room_messages(room_or_tag)?
+            .into_iter()
+            .map(|(_, bytes)| bytes)
+            .filter(|bytes| matches!(parse_envelope(bytes), Ok(Envelope::Event(_))))
+            .collect())
     }
 
     /// Persist or update one `.part` chunk resume record.

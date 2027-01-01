@@ -1,6 +1,6 @@
 //! Three-tier persisted ServerPoolManager with silent failover.
 //!
-//! Imported `toloo://relay/...` server URIs are stored in `toloo.redb` and
+//! Imported `fanak://relay/...` server URIs are stored in `toloo.redb` and
 //! classified into Active (max 3–8 persistent sessions), Warm (10–30 lazy
 //! sessions with a 30s idle timeout), and Cold (remaining imported servers
 //! probed only in bounded batches when active paths degrade).
@@ -299,7 +299,7 @@ impl ServerPoolManager {
         &mut self.path_scores
     }
 
-    /// Import one `toloo://relay/...` server URI (deduplicated by pubkey).
+    /// Import one `fanak://relay/...` server URI (deduplicated by pubkey).
     pub fn import_uri(&mut self, uri: &str) -> Result<[u8; 32], ServerPoolError> {
         let parsed = RelayUri::parse(uri)?;
         if let Some(existing) = self.server(&parsed.public_key) {

@@ -16,6 +16,7 @@ pub const TOLOO_TRANSPORT_NAME: &str = "Toloo Stealth Transport";
 pub const TOLOO_TRANSPORT_VERSION: u16 = 1;
 
 pub mod noise;
+pub mod optical;
 pub mod path;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod proxy;
@@ -42,6 +43,13 @@ pub use noise::{
     write_init_packet_with_payload, write_response_packet, write_ws_data_frame,
     write_ws_data_frame_with_cipher, write_ws_handshake_init, write_ws_handshake_init_with_payload,
     write_ws_handshake_response,
+};
+pub use optical::{
+    BASE45_ALPHABET, MAX_OPTICAL_FRAMES, OPTICAL_HEADER_RESERVED_CHARS, OPTICAL_URI_PREFIX,
+    OpticalError, OpticalFrame, OpticalPreset, OpticalReassembler, ScanProgress,
+    TV_BROADCAST_PLACEMENT_HINT, base45_decode, base45_encode, base45_encoded_len,
+    five_pass_schedule, max_bytes_for_base45_chars, parse_frame, playback_schedule,
+    playback_schedule_with_passes, qr_matrix, render_pdf, render_svg, slice_bundle,
 };
 pub use path::{
     PATH_COOLDOWN_BACKOFF_SECS, PATH_ENTRY_LEN, PATH_HOT_RESUME_SECS, PATH_KEY_LEN,

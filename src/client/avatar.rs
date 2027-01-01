@@ -20,6 +20,19 @@ pub struct Identicon {
     pub background: Hsla,
 }
 
+/// Deterministic 32-byte avatar key for a room/thread label.
+pub fn identicon_key_for_label(label: &str) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"fanak-room-identicon-v1:");
+    hasher.update(label.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+/// Derive the deterministic identicon for a room/thread label.
+pub fn identicon_for_label(label: &str) -> Identicon {
+    identicon(&identicon_key_for_label(label))
+}
+
 /// Derive the deterministic identicon for `public_key`.
 pub fn identicon(public_key: &[u8; 32]) -> Identicon {
     let mut hasher = blake3::Hasher::new();

@@ -404,7 +404,9 @@ pub fn validate_statement_payload(type_id: u16, payload: &[u8]) -> Result<(), Pa
         TYPE_RELAY_ANNOUNCE => {
             let mut reader = Reader::new(payload);
             let uri = reader.utf8_u16()?;
-            if uri.len() > 2048 || !uri.starts_with("toloo://relay/") {
+            if uri.len() > 2048
+                || (!uri.starts_with("fanak://relay/") && !uri.starts_with("toloo://relay/"))
+            {
                 return Err(PayloadError::Invalid("relay URI"));
             }
             reader.finish()?;

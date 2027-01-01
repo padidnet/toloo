@@ -350,7 +350,7 @@ impl RelayConfig {
             format!("&c={}", cipher.uri_value())
         };
         format!(
-            "toloo://relay/{}:{}?pk={}&psk={}&{}{}",
+            "fanak://relay/{}:{}?pk={}&psk={}&{}{}",
             format_host(&self.host),
             self.port,
             encode_b64url(&self.public_key),
@@ -456,9 +456,10 @@ pub struct RelayUri {
 impl RelayUri {
     pub fn parse(uri: &str) -> Result<Self, StealthError> {
         let rest = uri
-            .strip_prefix("toloo://relay/")
+            .strip_prefix("fanak://relay/")
+            .or_else(|| uri.strip_prefix("toloo://relay/"))
             .ok_or(StealthError::InvalidUri(
-                "URI must start with toloo://relay/",
+                "URI must start with fanak://relay/",
             ))?;
         let (authority, query) = rest
             .split_once('?')
@@ -490,7 +491,7 @@ impl RelayUri {
             format!("&c={}", self.cipher.uri_value())
         };
         format!(
-            "toloo://relay/{}:{}?pk={}&psk={}&{}{}",
+            "fanak://relay/{}:{}?pk={}&psk={}&{}{}",
             format_host(&self.host),
             self.port,
             encode_b64url(&self.public_key),
@@ -501,7 +502,7 @@ impl RelayUri {
     }
 }
 
-/// Transport scheme selected by a unified `toloo://` URI.
+/// Transport scheme selected by a unified `fanak://` URI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UriTransport {
     StealthUdp,
@@ -528,7 +529,7 @@ impl UriTransport {
     }
 }
 
-/// Parsed client-side proxy invite URI (`toloo://proxy/...`).
+/// Parsed client-side proxy invite URI (`fanak://proxy/...`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxyUri {
     pub host: String,
@@ -543,9 +544,10 @@ pub struct ProxyUri {
 impl ProxyUri {
     pub fn parse(uri: &str) -> Result<Self, StealthError> {
         let rest = uri
-            .strip_prefix("toloo://proxy/")
+            .strip_prefix("fanak://proxy/")
+            .or_else(|| uri.strip_prefix("toloo://proxy/"))
             .ok_or(StealthError::InvalidUri(
-                "URI must start with toloo://proxy/",
+                "URI must start with fanak://proxy/",
             ))?;
         let (authority, query) = rest
             .split_once('?')
@@ -604,7 +606,7 @@ impl ProxyUri {
             format!("&c={}", self.cipher.uri_value())
         };
         format!(
-            "toloo://proxy/{}:{}?pk={}&ppsk={}&t={}&{}{}",
+            "fanak://proxy/{}:{}?pk={}&ppsk={}&t={}&{}{}",
             format_host(&self.host),
             self.port,
             encode_b64url(&self.public_key),
@@ -616,7 +618,7 @@ impl ProxyUri {
     }
 }
 
-/// Unified `toloo://relay/...` and `toloo://proxy/...` URI.
+/// Unified `fanak://relay/...` and `fanak://proxy/...` URI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TolooUri {
     Relay(RelayUri),
@@ -625,13 +627,13 @@ pub enum TolooUri {
 
 impl TolooUri {
     pub fn parse(uri: &str) -> Result<Self, StealthError> {
-        if uri.starts_with("toloo://relay/") {
+        if uri.starts_with("fanak://relay/") || uri.starts_with("toloo://relay/") {
             Ok(Self::Relay(RelayUri::parse(uri)?))
-        } else if uri.starts_with("toloo://proxy/") {
+        } else if uri.starts_with("fanak://proxy/") || uri.starts_with("toloo://proxy/") {
             Ok(Self::Proxy(ProxyUri::parse(uri)?))
         } else {
             Err(StealthError::InvalidUri(
-                "URI must start with toloo://relay/ or toloo://proxy/",
+                "URI must start with fanak://relay/ or fanak://proxy/",
             ))
         }
     }

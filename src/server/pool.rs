@@ -1,7 +1,7 @@
 //! Record-framed flat-log storage pool with a Struct-of-Arrays index.
 //!
 //! `pool.dat` is pre-allocated with `fallocate` and mapped with `memmap2`.
-//! Sequential storage uses the same 4-byte record framing as `.toloo` files:
+//! Sequential storage uses the same 4-byte record framing as `.fanak` files:
 //! `[record_len: u32 LE][envelope bytes]`. EVENT lifecycle signatures are
 //! upgraded in-place through the mutable mapping.
 

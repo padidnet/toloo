@@ -119,7 +119,7 @@ fn core_event_payload_layouts_accept_valid_and_reject_malformed() {
     card.extend_from_slice(&[0x55; 32]);
     card.push(1);
     card.push(b'N');
-    let relay = b"toloo://relay/x:443?p";
+    let relay = b"fanak://relay/x:443?p";
     card.extend_from_slice(&(relay.len() as u16).to_le_bytes());
     card.extend_from_slice(relay);
     validate_event_payload(TYPE_MESSAGE, 0, &card).unwrap();
@@ -271,7 +271,7 @@ fn core_statement_payload_layouts_accept_valid_and_reject_malformed() {
     validate_statement_payload(TYPE_ROOM_STATE_CHECKPOINT, &checkpoint).unwrap();
     assert!(validate_statement_payload(TYPE_ROOM_STATE_CHECKPOINT, &checkpoint[..111]).is_err());
 
-    let uri = "toloo://relay/example.org:443";
+    let uri = "fanak://relay/example.org:443";
     let mut announce = (uri.len() as u16).to_le_bytes().to_vec();
     announce.extend_from_slice(uri.as_bytes());
     validate_statement_payload(TYPE_RELAY_ANNOUNCE, &announce).unwrap();

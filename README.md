@@ -16,7 +16,7 @@ The client starts with no data by default; pass `--mock` to launch the standalon
 - **Live byte-budget ring.** The composer shows a circular budget indicator above **Send**. It counts UTF-8 bytes (3,796 B plaintext + 4 B Message framing per public message; 3,710 B plaintext + 4 B Message framing + 6 B Private inner header + 80 B crypto overhead per encrypted DM), turns amber above 88%, turns red when a message needs multiple parts, and reports the part count.
 - **Local redb storage backend.** `LocalStore` persists identity keys, cached X25519 pair keys, TOFU pins, room message rows, and byte-offset sync cursors in a 4 KiB page-aligned redb B-tree.
 - **Relay storage and routing core.** `StoragePool` pre-allocates and maps `pool.dat` with `fallocate`/`mmap2`, appends fixed-header envelopes, strictly upgrades EVENT lifecycle depth in-place, zero-overwrites HardBan/expired-status payloads in-place while preserving slot alignment, and maintains a flat `Box<[u64]>` Struct-of-Arrays index with `index.snap` checkpoints. `Router` enforces device-slot limits (4 per identity for `--profile server`, 2 for `--profile router`), LRU eviction, global u32 room/peer aliases, and a 60-second Bloom replay filter.
-- **Toloo Stealth Transport.** The transport layer lives in `src/transport/` with its own name and version (`TOLOO_TRANSPORT_NAME`, `TOLOO_TRANSPORT_VERSION`), independent from the data protocol. `toloo-server keygen` creates per-relay magic headers H1..H4, S1/S2 padding lengths, junk packet settings, and a benign mimic template embedded in a `toloo://relay/...` invite URI. `toloo-server uri` reprints the URI from a key file. The transport implements Noise_IKpsk2, junk pre-packets, silent scanner drops, handshake response timestamps, multiplexed frame headers with masked TCP lengths, RESUME/SYNC_SLICE codecs, UDP + TCP listeners, and an optional `--tui` ratatui dashboard.
+- **Toloo Stealth Transport.** The transport layer lives in `src/transport/` with its own name and version (`TOLOO_TRANSPORT_NAME`, `TOLOO_TRANSPORT_VERSION`), independent from the data protocol. `toloo-server keygen` creates per-relay magic headers H1..H4, S1/S2 padding lengths, junk packet settings, and a benign mimic template embedded in a `fanak://relay/...` invite URI. `toloo-server uri` reprints the URI from a key file. The transport implements Noise_IKpsk2, junk pre-packets, silent scanner drops, handshake response timestamps, multiplexed frame headers with masked TCP lengths, RESUME/SYNC_SLICE codecs, UDP + TCP listeners, and an optional `--tui` ratatui dashboard.
 - **Data protocol core.** `src/protocol/` implements the envelope header, event/type registry, BLAKE3 eid/PoW, strict `verify_strict` Ed25519 signatures (public Depth 1/2; Private recipient-ack Depth 3) with domain-separated badges and dual-signed RoomRotate, the Private (`0x0001`) X25519/ChaCha20-Poly1305 wrapper with its 6-byte inner header, sender/recipient/timestamp-bound KDF and domain-separated rotating DM tags, shared `AssetSource`/`Text`/`EntityProfile`/`VerificationBadge`/`MediaAttachment` primitives, unified `Identity`/`DirectoryCatalog`/`ReportPayload` layouts, WebP/TGS validation with RGBA ThumbHash encoding, and live budget math. It has no dependency on the transport or API layers.
 - **Selectable message text.** Message bodies use native GPUI text selection, so dragging selects partial text inside a message (or across visible messages) and copies it with the platform copy shortcut.
 - **Message multi-selection.** Click messages to toggle selection, Shift-click to select a contiguous range, or hover a row to reveal its checkbox. Selected messages show a highlighted row/bubble and a selection toolbar with **Cancel**, **Copy**, and **Delete** actions.
@@ -147,6 +147,10 @@ and private-chat support:
 - Room rows show a preview bubble for the latest active thread (thread name,
   sender, and truncated message tail), while consecutive messages from the same
   sender are visually grouped with deterministic public-key identicon avatars.
+  Rooms and threads also use circular deterministic pixel identicons for every
+  avatar, including headers and profile panels.
+- Optimistic outgoing messages appear immediately as a gray `Sending… waiting
+  for relay` bubble until RoomHistory acknowledges the signed envelope.
 - The composer is a wrapping multi-line editor (12 lines desktop, 6 mobile,
   Enter sends, Shift+Enter inserts a newline) with a merged icon-only send
   action, and loads conversations behind an explicit spinner. Desktop sidebars
@@ -362,23 +366,52 @@ The release-performance job builds with the optimized release profile and runs h
 
 Release gates in `tests/performance.rs` fail if average scroll frames exceed 4 ms (p95 over 8 ms), or if average room switches or sends exceed 10 ms. These numbers cover CPU-side GPUI rendering, layout, shaping, and state updates in a headless harness; they do not measure GPU presentation or real-device frame pacing. Physical desktop/mobile devices must still be checked before making hardware-specific FPS claims. The report is uploaded as the `perf-report` artifact for every CI run.
 
+## Fanak Bundles and optical transport
+
+Toloo now ships the first `fanak://` link type: **fanak bundles** (`.fanak` /
+`fanak://b/...`). A bundle is a self-contained signed room snapshot containing
+one Room Identity statement, its Thread envelopes, and up to 100 signed
+events/messages (maximum 1 MiB uncompressed body). Bundles decode and verify
+offline using `verify_strict` Ed25519 checks without relay/network access.
+
+- `Bundle::encode` chooses the smallest of dictionary Zstd (`0x02`), standalone
+  Zstd (`0x01`), or raw (`0x00`); decoding enforces a strict 1 MiB decompression
+  ceiling to reject zip bombs.
+- `fanak://b/<base64url>` is the single-string text link form.
+- `FANAK://B/{I}:{N}/{BASE45}` is the uppercase RFC 9285 Base45 multi-frame
+  optical transport (1..=4095 frames), with Phone (V11-M), TvBroadcast (V8-Q,
+  5 FPS PAL timing + operator placement hint), and Webcam (V9-M) presets.
+- Animated exports use a 5-pass hybrid schedule (sequential pass + 4 shuffled
+  passes with boundary deduplication); scanners tolerate out-of-order/mid-stream
+  entry and duplicates.
+- `LocalStore::import_bundle` atomically imports room/thread/event records into
+  `toloo.redb`, deduplicating events by EID.
+- CLI:
+  - `toloo bundle export --room <id> [--thread <id>] [--limit 100] --out <file.fanak> [--uri]`
+  - `toloo bundle import <file.fanak | fanak://b/...>`
+  - `toloo bundle inspect <file.fanak | fanak://b/...>`
+  - `toloo optical-export <file.fanak> --preset phone|tv|webcam --format svg|webp|pdf --out <path>`
+
+Relay and proxy invite links now use the `fanak://` scheme (`fanak://relay/` and
+`fanak://proxy/`), while legacy `toloo://` invite URIs remain parseable.
+
 ## Release
 
 Pushing a `v*` tag runs `.github/workflows/release.yml`. The workflow builds and packages release binaries for Linux x86_64, Android arm64 (test-signed APK), iOS arm64 (unsigned IPA), macOS x86_64 (runs on Apple Silicon via Rosetta 2), and Windows x86_64. As soon as the Linux build finishes, `publish-linux` creates (or updates) the GitHub release with the Linux archive and generated release notes, and the `sync-arch-package` job immediately updates the Arch package. Android publishes its unsigned APK to the same release; iOS, macOS, and Windows run in parallel as best-effort extras. If an extra fails or gets cancelled due to runner pressure, the Linux release and Arch package still complete:
 
 ```bash
-git tag v0.5.10
-git push origin v0.5.10
+git tag v0.6.0
+git push origin v0.6.0
 ```
 
-Expected assets for `v0.5.10`: `toloo-v0.5.10-linux-x86_64.tar.gz`, `toloo-v0.5.10-android-arm64.apk`, `toloo-v0.5.10-ios-arm64-unsigned.ipa`, `toloo-v0.5.10-macos-x86_64.tar.gz`, `toloo-v0.5.10-windows-x86_64.zip`, and the static `toloo-server-v0.5.10-linux-x86_64-musl.tar.gz`.
+Expected assets for `v0.6.0`: `toloo-v0.6.0-linux-x86_64.tar.gz`, `toloo-v0.6.0-android-arm64.apk`, `toloo-v0.6.0-ios-arm64-unsigned.ipa`, `toloo-v0.6.0-macos-x86_64.tar.gz`, `toloo-v0.6.0-windows-x86_64.zip`, and the static `toloo-server-v0.6.0-linux-x86_64-musl.tar.gz`.
 
 Manual releases can be started from the Actions tab (`Release` → `Run workflow`) or with `gh`. The `tag` input is created automatically by GitHub if it does not exist, and individual targets can be enabled or disabled:
 
 ```bash
-# Linux + Android test release: creates v0.5.10, publishes both artifacts and updates Arch package
+# Linux + Android test release: creates v0.6.0, publishes both artifacts and updates Arch package
 gh workflow run release.yml \
-  -f tag=v0.5.10 -f linux=true -f android=true -f ios=true \
+  -f tag=v0.6.0 -f linux=true -f android=true -f ios=true \
   -f macos=false -f windows=false -f server=true
 ```
 

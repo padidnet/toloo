@@ -2,7 +2,7 @@
 //! dedicated 0-RTT splice helpers.
 //!
 //! The transport layer stays client-agnostic; this module re-exports the
-//! probe-racing APIs and adds a convenience wrapper for racing `toloo://proxy`
+//! probe-racing APIs and adds a convenience wrapper for racing `fanak://proxy`
 //! endpoints while keeping winners open and closing losing virtual streams.
 
 use crate::api::sync::RawChunkRangeRequest;
@@ -38,7 +38,7 @@ pub struct ProxyEndpoint {
 pub fn dedup_relays_by_pk(uris: &[String]) -> Result<Vec<ProxyEndpoint>, TunnelError> {
     let mut endpoints: Vec<ProxyEndpoint> = Vec::new();
     for uri in uris {
-        let parsed = if uri.starts_with("toloo://proxy/") {
+        let parsed = if uri.starts_with("fanak://proxy/") || uri.starts_with("toloo://proxy/") {
             ProxyUri::parse(uri).map_err(|error| {
                 TunnelError::InvalidFrame(match error {
                     crate::transport::StealthError::InvalidUri(_) => "invalid proxy uri",

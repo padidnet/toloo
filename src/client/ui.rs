@@ -31,7 +31,7 @@ use crate::bootstrap::{
     BOOTSTRAP_CHANNELS, BOOTSTRAP_RELAY_HOST, BOOTSTRAP_RELAY_PORT, BOOTSTRAP_ROOMS,
     private_stream_id, room_for_thread, thread_pin_rank, thread_range_for_room,
 };
-use crate::client::avatar::{Identicon, identicon};
+use crate::client::avatar::{Identicon, identicon, identicon_key_for_label};
 use crate::client::badges::{AFFILIATE_MINI_BADGE_SVG, badge_color, badge_svg};
 use crate::client::bidi::{first_strong_direction, is_single_emoji};
 use crate::client::bootstrap_state::BootstrapPrefs;
@@ -473,6 +473,10 @@ impl ChatView {
         art
     }
 
+    fn room_identicon(&self, label: &str) -> Identicon {
+        self.identicon_for(&identicon_key_for_label(label))
+    }
+
     fn apply_wire_history(
         &mut self,
         stream_id: [u8; 32],
@@ -567,6 +571,7 @@ impl ChatView {
             media: None,
             sender_pk: Some(message.sender_pk),
             timestamp_ms: Some(message.timestamp_ms),
+            pending: false,
         }
     }
 
@@ -1016,6 +1021,14 @@ impl ChatView {
             };
             let stream_id = self.bootstrap_active_stream;
             let label = self.active_bootstrap_label();
+            if self.store.queue_pending_to_active(&text).is_none() {
+                return;
+            }
+            let new_len = self.store.active_room().messages.len();
+            let old_len = new_len.saturating_sub(1);
+            self.message_list.splice(old_len..old_len, 1);
+            self.message_list.set_follow_mode(FollowMode::Tail);
+            self.message_list.scroll_to_end();
             if let Some(commands) = &self.bootstrap_commands {
                 if commands
                     .send(BootstrapCommand::SendMessage { stream_id, text })
@@ -1478,7 +1491,7 @@ impl ChatView {
         let summary = self.bootstrap_room_summary(room_index);
         let active = room_for_thread(self.store.active_index()) == Some(room_index);
         let title = room.name.to_owned();
-        let avatar = initial_of(&title);
+        let ident = self.room_identicon(&format!("room:{}", room.id));
         let preview_line = if summary.sender.is_empty() {
             summary.preview.clone()
         } else {
@@ -1551,10 +1564,13 @@ impl ChatView {
                     .items_center()
                     .justify_center()
                     .rounded(px(19.))
-                    .bg(theme::avatar(room_index))
-                    .text_color(theme::avatar_text())
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(avatar),
+                    .bg(ident.background)
+                    .child(
+                        gpui_kit::svg()
+                            .data(ident.svg.as_bytes())
+                            .size(px(38. * 0.68))
+                            .text_color(theme::avatar_text()),
+                    ),
             )
             .child(
                 div()
@@ -1649,6 +1665,7 @@ impl ChatView {
             format!("{sender}: {preview}")
         };
         let unread = thread.unread;
+        let ident = self.identicon_for(&channel.room_id);
         let unread_badge_el = unread_badge(unread);
         div()
             .id(("bootstrap-thread-row", thread_index))
@@ -1683,16 +1700,14 @@ impl ChatView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(10.))
-                    .bg(theme::pill_bg())
-                    .text_color(if active {
-                        theme::accent()
-                    } else {
-                        theme::text_muted()
-                    })
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("#"),
+                    .rounded(px(16.))
+                    .bg(ident.background)
+                    .child(
+                        gpui_kit::svg()
+                            .data(ident.svg.as_bytes())
+                            .size(px(32. * 0.68))
+                            .text_color(theme::avatar_text()),
+                    ),
             )
             .child(
                 div()
@@ -2172,7 +2187,7 @@ impl ChatView {
                     room_index,
                     channel.name.to_owned(),
                     ProfileTarget::Room { room_index },
-                    None,
+                    Some(self.room_identicon(&format!("room:{}", room_info.id))),
                 )
             };
         let direction_label = room.direction.label();
@@ -2396,20 +2411,25 @@ impl ChatView {
                     .gap(if compact { px(9.) } else { px(12.) })
                     .min_w_0()
                     .when(compact, |left| left.child(self.render_sidebar_toggle(cx)))
-                    .child(
+                    .child({
+                        let ident = self.room_identicon(&format!("room:{}", room.id));
+                        let size = if compact { 36.0 } else { 42.0 };
                         div()
-                            .w(if compact { px(36.) } else { px(42.) })
-                            .h(if compact { px(36.) } else { px(42.) })
+                            .w(px(size))
+                            .h(px(size))
                             .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(if compact { px(18.) } else { px(21.) })
-                            .bg(theme::avatar(room.avatar_tone))
-                            .text_color(theme::avatar_text())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(room.avatar.clone()),
-                    )
+                            .rounded(px(size / 2.0))
+                            .bg(ident.background)
+                            .child(
+                                gpui_kit::svg()
+                                    .data(ident.svg.as_bytes())
+                                    .size(px(size * 0.68))
+                                    .text_color(theme::avatar_text()),
+                            )
+                    })
                     .child(
                         div()
                             .flex()
@@ -2861,7 +2881,7 @@ impl ChatView {
             .bootstrap_prefs
             .last_thread(room_index)
             .unwrap_or(room.first_thread);
-        let avatar = initial_of(room.name);
+        let ident = self.room_identicon(&format!("room:{}", room.id));
         let mut panel = div()
             .flex()
             .flex_col()
@@ -2880,11 +2900,13 @@ impl ChatView {
                             .items_center()
                             .justify_center()
                             .rounded(px(27.))
-                            .bg(theme::avatar(room_index))
-                            .text_color(theme::avatar_text())
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(avatar),
+                            .bg(ident.background)
+                            .child(
+                                gpui_kit::svg()
+                                    .data(ident.svg.as_bytes())
+                                    .size(px(54. * 0.68))
+                                    .text_color(theme::avatar_text()),
+                            ),
                     )
                     .child(
                         div()
@@ -3260,10 +3282,9 @@ fn render_room_row(this: &mut ChatView, ix: usize, weak: &WeakEntity<ChatView>) 
     let title = room.title.clone();
     let preview = room.preview.clone();
     let time = room.time.clone();
-    let avatar = room.avatar.clone();
+    let ident = this.room_identicon(&format!("room:{}", room.id));
     let meta = room.row_meta.clone();
     let unread = room.unread;
-    let avatar_tone = room.avatar_tone;
     let sponsored = room.sponsored
         && crate::protocol::directory::can_display_sponsored(this.store.identity_kind());
 
@@ -3302,10 +3323,13 @@ fn render_room_row(this: &mut ChatView, ix: usize, weak: &WeakEntity<ChatView>) 
                 .items_center()
                 .justify_center()
                 .rounded(px(21.))
-                .bg(theme::avatar(avatar_tone))
-                .text_color(theme::avatar_text())
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(avatar),
+                .bg(ident.background)
+                .child(
+                    gpui_kit::svg()
+                        .data(ident.svg.as_bytes())
+                        .size(px(42. * 0.68))
+                        .text_color(theme::avatar_text()),
+                ),
         )
         .child(
             div()
@@ -3489,6 +3513,7 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
     let message = &this.store.active_room().messages[ix];
     let id = message.id;
     let is_own = message.own;
+    let pending = message.pending;
     let is_rtl = message.direction.is_rtl();
     let is_single_emoji = message.single_emoji;
     let sending_messages = &this.store.active_room().messages;
@@ -3544,7 +3569,9 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
     let selection_count = this.selected_messages.len();
     let group_name = SharedString::from(format!("message-row-{ix}"));
 
-    let body_color = if is_own {
+    let body_color = if pending {
+        theme::text_muted()
+    } else if is_own {
         theme::bubble_own_text()
     } else {
         theme::text_primary()
@@ -3590,10 +3617,15 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
         })
         .rounded(px(14.))
         .border_1()
-        .when(is_own, |bubble| {
+        .when(is_own && !pending, |bubble| {
             bubble
                 .bg(theme::bubble_own())
                 .border_color(theme::bubble_own_border())
+        })
+        .when(pending, |bubble| {
+            bubble
+                .bg(theme::pill_bg())
+                .border_color(theme::border_strong())
         })
         .when(!is_own, |bubble| {
             bubble
@@ -3701,6 +3733,16 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
                 panel = panel.child(gpui_kit::img(image).size(px(120.)));
             }
             bubble.child(panel.child(SharedString::from(label)))
+        })
+        .when(pending, |bubble| {
+            bubble.child(
+                div()
+                    .id(("message-pending", ix))
+                    .test_support()
+                    .text_xs()
+                    .text_color(theme::text_dim())
+                    .child("Sending… waiting for relay"),
+            )
         });
     let bubble: AnyElement = if this.fresh_message_ids.contains(&id) {
         bubble

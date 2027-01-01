@@ -1314,7 +1314,7 @@ mod stealth {
     fn generated_config_roundtrips_through_invite_uri_and_key_file() {
         let config = RelayConfig::generate("relay.example.org", 443).unwrap();
         let uri = config.invite_uri();
-        assert!(uri.starts_with("toloo://relay/relay.example.org:443?pk="));
+        assert!(uri.starts_with("fanak://relay/relay.example.org:443?pk="));
         let parsed = RelayUri::parse(&uri).unwrap();
         assert_eq!(parsed.host, "relay.example.org");
         assert_eq!(parsed.port, 443);
@@ -2926,5 +2926,126 @@ mod ws_outbound_client {
         .unwrap();
         assert_eq!(none_client.cipher(), CipherMode::None);
         assert!(none_client.seal_frame(FRAME_TYPE_DATA, 0, b"x").is_err());
+    }
+}
+
+mod fanak_bundles {
+    use ed25519_dalek::SigningKey;
+    use toloo::protocol::bundle::{
+        BUNDLE_URI_PREFIX, Bundle, BundleError, COMPRESSION_NONE, COMPRESSION_ZSTD,
+        COMPRESSION_ZSTD_DICT, MAX_BUNDLE_BYTES, MAX_BUNDLE_EVENTS,
+    };
+    use toloo::protocol::envelope::{EventHeader, build_depth1_envelope};
+    use toloo::protocol::primitives::ATTACH_KIND_NONE;
+    use toloo::protocol::types::TYPE_MESSAGE;
+
+    fn key(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn message_envelope(author: &SigningKey, room_id: [u8; 32], text: &str) -> Vec<u8> {
+        let bytes = text.as_bytes();
+        let mut payload = Vec::with_capacity(4 + bytes.len());
+        payload.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        payload.extend_from_slice(bytes);
+        payload.push(0);
+        payload.push(ATTACH_KIND_NONE);
+        let mut header = EventHeader {
+            event_type: TYPE_MESSAGE,
+            timestamp_ms: 1_800_000_000_000,
+            room_or_tag: room_id,
+            ..Default::default()
+        };
+        build_depth1_envelope(&mut header, &payload, author, 0).unwrap()
+    }
+
+    fn sample_bundle() -> (Bundle, [u8; 32], [u8; 32]) {
+        let owner = key(7);
+        let author = key(9);
+        let room_id = [0x42; 32];
+        let thread_id = [0x43; 32];
+        let room = Bundle::room_identity_envelope(room_id, &owner, 1_800_000_000_000).unwrap();
+        let thread =
+            Bundle::thread_envelope(room_id, thread_id, &owner, 1_800_000_000_000).unwrap();
+        let events = vec![
+            message_envelope(&author, room_id, "hello offline room"),
+            message_envelope(&author, thread_id, "hello offline thread"),
+        ];
+        (Bundle::new(room, vec![thread], events), room_id, thread_id)
+    }
+
+    #[test]
+    fn bundle_roundtrips_all_compression_modes_and_uri() {
+        let (bundle, room_id, _thread_id) = sample_bundle();
+        let info = bundle.verify().unwrap();
+        assert_eq!(info.room_id, room_id);
+        assert_eq!(info.thread_ids.len(), 1);
+        assert_eq!(info.event_ids.len(), 2);
+
+        for compression in [COMPRESSION_NONE, COMPRESSION_ZSTD, COMPRESSION_ZSTD_DICT] {
+            let encoded = bundle.encode_with_compression(compression).unwrap();
+            assert_eq!(&encoded[..4], b"FNK1");
+            assert_eq!(encoded[4], compression);
+            let decoded = Bundle::decode(&encoded).unwrap();
+            assert_eq!(decoded, bundle);
+            let inspection = Bundle::inspect(&encoded).unwrap();
+            assert_eq!(inspection.room_id, room_id);
+            assert_eq!(inspection.thread_count, 1);
+            assert_eq!(inspection.event_count, 2);
+            assert_eq!(inspection.compression, compression);
+        }
+        let encoded = bundle.encode().unwrap();
+        assert!(
+            encoded[4] == COMPRESSION_NONE
+                || encoded[4] == COMPRESSION_ZSTD
+                || encoded[4] == COMPRESSION_ZSTD_DICT
+        );
+        assert_eq!(Bundle::decode(&encoded).unwrap(), bundle);
+
+        let uri = bundle.to_uri().unwrap();
+        assert!(uri.starts_with(BUNDLE_URI_PREFIX));
+        assert!(!uri.contains('='));
+        assert_eq!(Bundle::from_uri(&uri).unwrap(), bundle);
+    }
+
+    #[test]
+    fn bundle_rejects_limits_tampering_and_cross_room_spoofing() {
+        let (bundle, _room_id, _) = sample_bundle();
+        let mut too_many = bundle.clone();
+        too_many.events = vec![bundle.events[0].clone(); MAX_BUNDLE_EVENTS + 1];
+        assert!(matches!(
+            too_many.encode(),
+            Err(BundleError::TooManyEvents(_))
+        ));
+
+        let mut bomb = bundle.encode_with_compression(COMPRESSION_NONE).unwrap();
+        bomb[5..9].copy_from_slice(&((MAX_BUNDLE_BYTES as u32) + 1).to_le_bytes());
+        assert!(matches!(
+            Bundle::decode(&bomb),
+            Err(BundleError::UncompressedTooLarge(_))
+        ));
+
+        let mut bad_magic = bundle.encode().unwrap();
+        bad_magic[0] = b'X';
+        assert_eq!(Bundle::decode(&bad_magic), Err(BundleError::InvalidMagic));
+
+        let mut bad_signature = bundle.clone();
+        let last = bad_signature.events[0].len() - 1;
+        bad_signature.events[0][last] ^= 1;
+        assert!(Bundle::decode(&bad_signature.encode().unwrap()).is_err());
+
+        let other_room = [0x99; 32];
+        let mut spoof = bundle.clone();
+        spoof
+            .events
+            .push(message_envelope(&key(9), other_room, "cross room"));
+        assert!(matches!(
+            Bundle::decode(&spoof.encode().unwrap()),
+            Err(BundleError::InvalidEvent(_))
+        ));
+
+        let mut bad_room = bundle.clone();
+        bad_room.room[0] ^= 0xff;
+        assert!(bad_room.verify().is_err());
     }
 }

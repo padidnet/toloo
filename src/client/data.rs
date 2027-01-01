@@ -770,6 +770,8 @@ pub struct Message {
     pub sender_pk: Option<[u8; 32]>,
     /// Source timestamp for grouping consecutive messages from one sender.
     pub timestamp_ms: Option<u64>,
+    /// Optimistic local message awaiting relay acknowledgement (gray bubble).
+    pub pending: bool,
 }
 
 /// A room with precomputed sidebar summary fields.
@@ -919,6 +921,7 @@ fn generate_room(room_id: usize, pack: &LanguagePack, variant: usize, kind: Room
             media: None,
             sender_pk: None,
             timestamp_ms: Some(minutes as u64 * 60_000),
+            pending: false,
         });
     }
 

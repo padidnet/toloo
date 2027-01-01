@@ -89,6 +89,7 @@ fn bootstrap_store_tracks_unread_previews_and_private_rooms() {
             media: None,
             sender_pk: (!own).then_some([0x33; 32]),
             timestamp_ms: Some(1_000 + id),
+            pending: false,
         }
     };
 
@@ -149,7 +150,7 @@ fn bootstrap_identity_and_message_roundtrip_over_native_tcp() {
         String::from_utf8_lossy(&keygen.stderr)
     );
     let relay_uri = String::from_utf8(keygen.stdout).unwrap().trim().to_owned();
-    assert!(relay_uri.starts_with("toloo://relay/127.0.0.1:"));
+    assert!(relay_uri.starts_with("fanak://relay/127.0.0.1:"));
 
     fs::write(
         &config_path,

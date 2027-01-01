@@ -7,6 +7,7 @@
 pub mod asset;
 pub mod authority;
 pub mod budget;
+pub mod bundle;
 pub mod chunk;
 pub mod directory;
 pub mod envelope;
@@ -37,6 +38,11 @@ pub use authority::{AuthorityError, AuthorityRole, AuthoritySet, TrustedKey};
 pub use budget::{
     BudgetStatus, ChatMode, DM_MAX_PLAINTEXT_BYTES, PUBLIC_MAX_PAYLOAD_BYTES,
     PUBLIC_MAX_PLAINTEXT_BYTES, measure_message_budget,
+};
+pub use bundle::{
+    BUNDLE_MAGIC, BUNDLE_URI_PREFIX, Bundle, BundleError, BundleInfo, BundleInspection,
+    COMPRESSION_NONE, COMPRESSION_ZSTD, COMPRESSION_ZSTD_DICT, MAX_BUNDLE_BYTES, MAX_BUNDLE_EVENTS,
+    base64url_decode, base64url_encode,
 };
 pub use chunk::{
     AuthenticatedChunkDescriptor, CHUNK_DESCRIPTOR_VERSION, ChunkAuthError, ChunkDescriptor,

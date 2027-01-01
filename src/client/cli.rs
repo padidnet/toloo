@@ -25,6 +25,10 @@ Options:
   -h, --help             Show this help message and exit
 
 Commands:
+  bundle export --room <id> [--thread <id>] [--limit 100] --out <file.fanak> [--uri]
+  bundle import <file.fanak | fanak://b/...>
+  bundle inspect <file.fanak | fanak://b/...>
+  optical-export <file.fanak> --preset phone|tv|webcam --format webp|pdf|svg --out <path>
   keygen                 Generate and store an Ed25519 identity in the data directory
     --force              Replace an existing stored identity
     --print-seed         Also print the private seed (use only for secure backup)
@@ -76,6 +80,25 @@ pub enum ClientCommand {
     },
     Identity,
     Paths,
+    BundleExport {
+        room: String,
+        thread: Option<String>,
+        limit: usize,
+        out: PathBuf,
+        uri: bool,
+    },
+    BundleImport {
+        source: String,
+    },
+    BundleInspect {
+        source: String,
+    },
+    OpticalExport {
+        input: PathBuf,
+        preset: String,
+        format: String,
+        out: PathBuf,
+    },
 }
 
 /// Forced bootstrap transport selection from `--transport`.
@@ -130,6 +153,12 @@ impl ClientCli {
         I: IntoIterator<Item = String>,
     {
         let args: Vec<String> = args.into_iter().collect();
+        if args.first().map(String::as_str) == Some("bundle") {
+            return Self::parse_bundle(&args[1..]);
+        }
+        if args.first().map(String::as_str) == Some("optical-export") {
+            return Self::parse_optical_export(&args[1..]);
+        }
         let mut cli = Self::default();
         let mut index = 0usize;
         while index < args.len() {
@@ -228,6 +257,152 @@ impl ClientCli {
             }
             index += 1;
         }
+        Ok(cli)
+    }
+}
+
+impl ClientCli {
+    fn parse_bundle(args: &[String]) -> Result<Self, CliError> {
+        let Some(action) = args.first().map(String::as_str) else {
+            return Err(CliError::MissingValue("bundle export|import|inspect"));
+        };
+        let mut cli = Self::default();
+        match action {
+            "export" => {
+                let mut room = None;
+                let mut thread = None;
+                let mut limit = 100usize;
+                let mut out = None;
+                let mut uri = false;
+                let mut index = 1usize;
+                while index < args.len() {
+                    match args[index].as_str() {
+                        "--room" => {
+                            index += 1;
+                            room = args.get(index).cloned();
+                            if room.is_none() {
+                                return Err(CliError::MissingValue("--room"));
+                            }
+                        }
+                        "--thread" => {
+                            index += 1;
+                            thread = args.get(index).cloned();
+                            if thread.is_none() {
+                                return Err(CliError::MissingValue("--thread"));
+                            }
+                        }
+                        "--limit" => {
+                            index += 1;
+                            let Some(value) = args.get(index) else {
+                                return Err(CliError::MissingValue("--limit"));
+                            };
+                            limit = value
+                                .parse::<usize>()
+                                .map_err(|_| CliError::InvalidValue("--limit"))?;
+                            if limit == 0 {
+                                return Err(CliError::InvalidValue("--limit"));
+                            }
+                        }
+                        "--out" => {
+                            index += 1;
+                            let Some(value) = args.get(index) else {
+                                return Err(CliError::MissingValue("--out"));
+                            };
+                            if value.is_empty() {
+                                return Err(CliError::InvalidValue("--out"));
+                            }
+                            out = Some(PathBuf::from(value));
+                        }
+                        "--uri" => uri = true,
+                        other => return Err(CliError::UnknownArgument(other.to_owned())),
+                    }
+                    index += 1;
+                }
+                let room = room.ok_or(CliError::MissingValue("--room"))?;
+                let out = out.ok_or(CliError::MissingValue("--out"))?;
+                cli.command = ClientCommand::BundleExport {
+                    room,
+                    thread,
+                    limit: limit.min(crate::protocol::bundle::MAX_BUNDLE_EVENTS),
+                    out,
+                    uri,
+                };
+                Ok(cli)
+            }
+            "import" | "inspect" => {
+                if args.len() != 2 {
+                    return Err(CliError::MissingValue("source"));
+                }
+                cli.command = if action == "import" {
+                    ClientCommand::BundleImport {
+                        source: args[1].clone(),
+                    }
+                } else {
+                    ClientCommand::BundleInspect {
+                        source: args[1].clone(),
+                    }
+                };
+                Ok(cli)
+            }
+            other => Err(CliError::UnknownArgument(format!("bundle {other}"))),
+        }
+    }
+
+    fn parse_optical_export(args: &[String]) -> Result<Self, CliError> {
+        let mut input = None;
+        let mut preset = None;
+        let mut format = None;
+        let mut out = None;
+        let mut index = 0usize;
+        while index < args.len() {
+            match args[index].as_str() {
+                "--preset" => {
+                    index += 1;
+                    let Some(value) = args.get(index) else {
+                        return Err(CliError::MissingValue("--preset"));
+                    };
+                    preset = Some(value.clone());
+                }
+                "--format" => {
+                    index += 1;
+                    let Some(value) = args.get(index) else {
+                        return Err(CliError::MissingValue("--format"));
+                    };
+                    format = Some(value.clone());
+                }
+                "--out" => {
+                    index += 1;
+                    let Some(value) = args.get(index) else {
+                        return Err(CliError::MissingValue("--out"));
+                    };
+                    if value.is_empty() {
+                        return Err(CliError::InvalidValue("--out"));
+                    }
+                    out = Some(PathBuf::from(value));
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::UnknownArgument(other.to_owned()));
+                }
+                other => {
+                    if input.is_some() {
+                        return Err(CliError::UnexpectedArgument(other.to_owned()));
+                    }
+                    input = Some(PathBuf::from(other));
+                }
+            }
+            index += 1;
+        }
+        let input = input.ok_or(CliError::MissingValue("file.fanak"))?;
+        let preset = preset.ok_or(CliError::MissingValue("--preset"))?;
+        let format = format.ok_or(CliError::MissingValue("--format"))?;
+        let out = out.ok_or(CliError::MissingValue("--out"))?;
+        let mut cli = Self::default();
+        cli.command = ClientCommand::OpticalExport {
+            input,
+            preset,
+            format,
+            out,
+        };
         Ok(cli)
     }
 }

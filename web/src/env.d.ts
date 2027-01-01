@@ -29,6 +29,36 @@ declare module '@toloo-wasm' {
     api_message?: string;
   }
 
+  export class WasmOpticalEncoder {
+    constructor(bundleBytes: Uint8Array, preset: string);
+    preset_name(): string;
+    frame_count(): number;
+    fps(): number;
+    frame_duration_ms(): number;
+    placement_hint(): string;
+    frames_json(): string;
+    playlist_json(): string;
+    frame_at(index: number): string;
+    frame_svg(index: number, label?: string): string;
+  }
+
+  export class WasmOpticalScanner {
+    constructor();
+    scan_uri(uri: string): {
+      frame_index: number;
+      collected: number;
+      total: number;
+      percent: number;
+      complete: boolean;
+    };
+    collected(): number;
+    total(): number;
+    percent(): number;
+    complete(): boolean;
+    finish(): Uint8Array;
+    finish_bundle_json(): string;
+  }
+
   export function generate_seed(): Uint8Array;
   export function encode_hex_bytes(bytes: Uint8Array): string;
   export function decode_seed_hex(hex: string): Uint8Array;

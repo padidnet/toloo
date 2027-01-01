@@ -861,7 +861,9 @@ pub fn parse_message_payload<'a>(
             let display_name = cursor.utf8_u8()?;
             let relay_uri = cursor.utf8_u16()?;
             if relay_uri.len() > 2048
-                || (!relay_uri.is_empty() && !relay_uri.starts_with("toloo://relay/"))
+                || (!relay_uri.is_empty()
+                    && !relay_uri.starts_with("fanak://relay/")
+                    && !relay_uri.starts_with("toloo://relay/"))
             {
                 return Err(PrimitiveError::Invalid("contact relay URI"));
             }
