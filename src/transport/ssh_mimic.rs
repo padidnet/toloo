@@ -16,7 +16,7 @@ use crate::transport::noise::TransportError;
 /// Default client identification string (no CRLF).
 pub const SSH_CLIENT_BANNER: &str = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5";
 /// Default server identification string (no CRLF).
-pub const SSH_SERVER_BANNER: &str = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5";
+pub const SSH_SERVER_BANNER: &str = "SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u10";
 /// Maximum SSH identification line length including CRLF (RFC 4253).
 pub const MAX_SSH_BANNER_BYTES: usize = 255;
 /// Maximum SSH binary packet length accepted by this mimic layer.

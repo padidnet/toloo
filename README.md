@@ -218,13 +218,21 @@ and private-chat support:
   then a TLS Noise-over-WebSocket ingress (`wss://de-1.netblocks-radar.com` on port
   443 with certificate/SNI validation, connected to the pinned DE relay IP),
   then plaintext WebSocket (`ws://138.199.236.120` port 80), then the
-  SSH-2.0-shaped Noise ingress (`ssh-mimic`, port 55503 on the DE relay), then
-  native Stealth TCP on port 55501. The SSH-mimic transport exchanges normal
-  OpenSSH-style identification banners, frames Noise_IKpsk2 handshake and data
-  messages inside SSH binary packets (`uint32 packet_length`, padding length,
-  random padding), and supports both ChaChaPoly payloads and auth-only `c=0`
-  (configure `listen_ssh` / `ssh_cipher` in `[node]`; self-hosters can place it
-  on port 22 or any SSH-reachable port). Direct connections clamp the advertised
+  SSH-2.0-shaped Noise ingress (`ssh-mimic`, port 22 on the DE relay through
+  the SSH-aware mux; override with `TOLOO_BOOTSTRAP_SSH_PORT`; the direct
+  fallback listener remains on port 55503), then native Stealth TCP on port
+  55501. The SSH-mimic transport exchanges normal OpenSSH-style identification
+  banners, frames Noise_IKpsk2 handshake and data messages inside SSH binary
+  packets (`uint32 packet_length`, padding length, random padding), and
+  supports both ChaChaPoly payloads and auth-only `c=0` (configure
+  `listen_ssh` / `ssh_cipher` in `[node]`; self-hosters can place it on port 22
+  or any SSH-reachable port). The DE relay runs `scripts/ssh-mux.py` on port
+  22: it discovers and sends the backend `sshd` identification banner,
+  validates the first unencrypted SSH packet, forwards real `SSH_MSG_KEXINIT`
+  clients to `sshd` on `127.0.0.1:2222`, and forwards other valid SSH-framed
+  packets to the Toloo SSH-mimic listener on `127.0.0.1:55503`. A sample systemd unit is provided in
+  `scripts/toloo-ssh-mux.service`; move `sshd` to the fallback port first, then
+  cut port 22 over to the mux. Direct connections clamp the advertised
   TCP MSS to 1200 bytes by default (override with `TOLOO_TCP_MSS=<bytes>`, `0`
   disables), and request timeouts grow adaptively up to 10 minutes to survive
   long TCP retransmission stalls. Use
@@ -465,18 +473,18 @@ release and shows a reactive update badge and Settings/Updates panel:
 Pushing a `v*` tag runs `.github/workflows/release.yml`. The workflow builds and packages release binaries for Linux x86_64, Android arm64 (test-signed APK), iOS arm64 (unsigned IPA), macOS x86_64 (runs on Apple Silicon via Rosetta 2), and Windows x86_64. As soon as the Linux build finishes, `publish-linux` creates (or updates) the GitHub release with the Linux archive and generated release notes, and the `sync-arch-package` job immediately updates the Arch package. Android publishes its unsigned APK to the same release; iOS, macOS, and Windows run in parallel as best-effort extras. If an extra fails or gets cancelled due to runner pressure, the Linux release and Arch package still complete:
 
 ```bash
-git tag v0.7.5
-git push origin v0.7.5
+git tag v0.7.6
+git push origin v0.7.6
 ```
 
-Expected assets for `v0.7.5`: `toloo-v0.7.5-linux-x86_64.tar.gz`, `toloo-v0.7.5-android-arm64.apk`, `toloo-v0.7.5-ios-arm64-unsigned.ipa`, `toloo-v0.7.5-macos-x86_64.tar.gz`, `toloo-v0.7.5-windows-x86_64.zip`, the static `toloo-server-v0.7.5-linux-x86_64-musl.tar.gz`, plus the signed `release-head.json` and `release-head.sig` update metadata.
+Expected assets for `v0.7.6`: `toloo-v0.7.6-linux-x86_64.tar.gz`, `toloo-v0.7.6-android-arm64.apk`, `toloo-v0.7.6-ios-arm64-unsigned.ipa`, `toloo-v0.7.6-macos-x86_64.tar.gz`, `toloo-v0.7.6-windows-x86_64.zip`, the static `toloo-server-v0.7.6-linux-x86_64-musl.tar.gz`, plus the signed `release-head.json` and `release-head.sig` update metadata.
 
 Manual releases can be started from the Actions tab (`Release` → `Run workflow`) or with `gh`. The `tag` input is created automatically by GitHub if it does not exist, and individual targets can be enabled or disabled:
 
 ```bash
-# Linux + Android test release: creates v0.7.5, publishes both artifacts and updates Arch package
+# Linux + Android test release: creates v0.7.6, publishes both artifacts and updates Arch package
 gh workflow run release.yml \
-  -f tag=v0.7.5 -f linux=true -f android=true -f ios=true \
+  -f tag=v0.7.6 -f linux=true -f android=true -f ios=true \
   -f macos=false -f windows=false -f server=true
 ```
 

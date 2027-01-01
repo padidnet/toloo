@@ -348,7 +348,7 @@ fn configured_proxies() -> Vec<ProxyEndpoint> {
 enum ConnectAttempt {
     WebSocket { base: String },
     Proxy { endpoint: ProxyEndpoint },
-    SshMimic,
+    SshMimic { port: u16 },
     Native,
 }
 
@@ -362,8 +362,8 @@ impl ConnectAttempt {
                 endpoint.host,
                 endpoint.port
             ),
-            Self::SshMimic => {
-                format!("ssh-mimic tcp {BOOTSTRAP_RELAY_HOST}:{BOOTSTRAP_RELAY_SSH_PORT}")
+            Self::SshMimic { port } => {
+                format!("ssh-mimic tcp {BOOTSTRAP_RELAY_HOST}:{port}")
             }
             Self::Native => format!("native-tcp {BOOTSTRAP_RELAY_HOST}:{BOOTSTRAP_RELAY_PORT}"),
         }
@@ -374,7 +374,7 @@ impl ConnectAttempt {
             Self::WebSocket { base } if base.starts_with("wss://") => BootstrapTransport::Wss,
             Self::WebSocket { .. } => BootstrapTransport::Ws,
             Self::Proxy { .. } => BootstrapTransport::Proxy,
-            Self::SshMimic => BootstrapTransport::Ssh,
+            Self::SshMimic { .. } => BootstrapTransport::Ssh,
             Self::Native => BootstrapTransport::Native,
         }
     }
@@ -489,9 +489,9 @@ impl Worker {
                 self.state.device_id,
                 endpoint,
             ),
-            ConnectAttempt::SshMimic => NodeClient::connect_ssh_mimic_at(
+            ConnectAttempt::SshMimic { port } => NodeClient::connect_ssh_mimic_at(
                 BOOTSTRAP_RELAY_URI,
-                Some(BOOTSTRAP_RELAY_SSH_PORT),
+                Some(*port),
                 &self.state.seed,
                 self.state.device_id,
             ),
@@ -588,7 +588,12 @@ impl Worker {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| BOOTSTRAP_RELAY_WS_URL.to_owned());
         attempts.push(ConnectAttempt::WebSocket { base: ws_base });
-        attempts.push(ConnectAttempt::SshMimic);
+        let ssh_port = std::env::var("TOLOO_BOOTSTRAP_SSH_PORT")
+            .ok()
+            .and_then(|value| value.trim().parse::<u16>().ok())
+            .filter(|port| *port != 0)
+            .unwrap_or(BOOTSTRAP_RELAY_SSH_PORT);
+        attempts.push(ConnectAttempt::SshMimic { port: ssh_port });
         attempts.push(ConnectAttempt::Native);
         let selected = selected_transport();
         if selected != BootstrapTransport::Auto {
