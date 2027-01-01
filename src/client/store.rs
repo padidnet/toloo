@@ -556,7 +556,7 @@ impl ChunkPartRecord {
 #[derive(Debug)]
 pub enum BundleImportError {
     Bundle(BundleError),
-    Store(redb::Error),
+    Store(String),
 }
 
 impl core::fmt::Display for BundleImportError {
@@ -576,10 +576,8 @@ impl From<BundleError> for BundleImportError {
     }
 }
 
-impl From<redb::Error> for BundleImportError {
-    fn from(error: redb::Error) -> Self {
-        Self::Store(error)
-    }
+fn bundle_store_error<E: core::fmt::Display>(error: E) -> BundleImportError {
+    BundleImportError::Store(error.to_string())
 }
 
 /// Result of an atomic bundle import.
@@ -962,10 +960,12 @@ impl LocalStore {
         let info = bundle.verify()?;
         let mut next_seq: BTreeMap<[u8; 32], u64> = BTreeMap::new();
         {
-            let read = self.db.begin_read()?;
-            let table = read.open_table(ROOM_MESSAGE_TABLE)?;
-            for entry in table.iter()? {
-                let (key, _) = entry?;
+            let read = self.db.begin_read().map_err(bundle_store_error)?;
+            let table = read
+                .open_table(ROOM_MESSAGE_TABLE)
+                .map_err(bundle_store_error)?;
+            for entry in table.iter().map_err(bundle_store_error)? {
+                let (key, _) = entry.map_err(bundle_store_error)?;
                 let key = key.value();
                 let mut tag = [0u8; 32];
                 tag.copy_from_slice(&key[..32]);
@@ -974,27 +974,42 @@ impl LocalStore {
                 *slot = (*slot).max(seq.saturating_add(1));
             }
         }
-        let write = self.db.begin_write()?;
+        let write = self.db.begin_write().map_err(bundle_store_error)?;
         let mut threads_imported = 0usize;
         let mut events_imported = 0usize;
         let mut events_deduplicated = 0usize;
         {
-            let mut room_table = write.open_table(BUNDLE_ROOM_TABLE)?;
-            room_table.insert(&info.room_id, bundle.room.as_slice())?;
-            let mut thread_table = write.open_table(BUNDLE_THREAD_TABLE)?;
+            let mut room_table = write
+                .open_table(BUNDLE_ROOM_TABLE)
+                .map_err(bundle_store_error)?;
+            room_table
+                .insert(&info.room_id, bundle.room.as_slice())
+                .map_err(bundle_store_error)?;
+            let mut thread_table = write
+                .open_table(BUNDLE_THREAD_TABLE)
+                .map_err(bundle_store_error)?;
             for (index, thread) in bundle.threads.iter().enumerate() {
                 let mut key = [0u8; 64];
                 key[..32].copy_from_slice(&info.room_id);
                 let thread_id = info.thread_ids.get(index).copied().unwrap_or([0u8; 32]);
                 key[32..].copy_from_slice(&thread_id);
-                let existed = thread_table.get(&key)?.is_some();
-                thread_table.insert(&key, thread.as_slice())?;
+                let existed = thread_table
+                    .get(&key)
+                    .map_err(bundle_store_error)?
+                    .is_some();
+                thread_table
+                    .insert(&key, thread.as_slice())
+                    .map_err(bundle_store_error)?;
                 if !existed {
                     threads_imported += 1;
                 }
             }
-            let mut event_table = write.open_table(BUNDLE_EVENT_TABLE)?;
-            let mut message_table = write.open_table(ROOM_MESSAGE_TABLE)?;
+            let mut event_table = write
+                .open_table(BUNDLE_EVENT_TABLE)
+                .map_err(bundle_store_error)?;
+            let mut message_table = write
+                .open_table(ROOM_MESSAGE_TABLE)
+                .map_err(bundle_store_error)?;
             for raw in &bundle.events {
                 let envelope = parse_envelope(raw).map_err(|error| {
                     BundleImportError::Bundle(BundleError::Envelope(error.to_string()))
@@ -1005,22 +1020,26 @@ impl LocalStore {
                     )));
                 };
                 let eid = event.eid();
-                if event_table.get(&eid)?.is_some() {
+                if event_table.get(&eid).map_err(bundle_store_error)?.is_some() {
                     events_deduplicated += 1;
                     continue;
                 }
-                event_table.insert(&eid, raw.as_slice())?;
+                event_table
+                    .insert(&eid, raw.as_slice())
+                    .map_err(bundle_store_error)?;
                 let tag = event.header.room_or_tag;
                 let seq = next_seq.entry(tag).or_insert(0);
                 let mut key = [0u8; 40];
                 key[..32].copy_from_slice(&tag);
                 key[32..].copy_from_slice(&seq.to_le_bytes());
                 *seq = (*seq).saturating_add(1);
-                message_table.insert(key, raw.as_slice())?;
+                message_table
+                    .insert(key, raw.as_slice())
+                    .map_err(bundle_store_error)?;
                 events_imported += 1;
             }
         }
-        write.commit()?;
+        write.commit().map_err(bundle_store_error)?;
         Ok(BundleImportSummary {
             room_id: info.room_id,
             room_pk: info.room_pk,
