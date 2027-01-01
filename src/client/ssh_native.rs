@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes128Gcm, Nonce, Tag};
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 const CLIENT_BANNER: &str = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5";
@@ -81,6 +81,9 @@ impl NativeTunnel {
             .set_nonblocking(true)
             .map_err(|error| format!("cannot configure native SSH bridge: {error}"))?;
         session.stream.set_nonblocking(false).ok();
+        // The handshake timeout must not leak into the long-lived tunnel.
+        let _ = session.stream.set_read_timeout(None);
+        let _ = session.stream.set_write_timeout(None);
         let ssh_shutdown = session
             .stream
             .try_clone()
@@ -512,7 +515,7 @@ impl SshSession {
         let mut input = Reader::new(&reply[1..]);
         let host_key_blob = input.string()?.to_vec();
         let server_public = input.string()?;
-        let _signature = input.string()?;
+        let signature = input.string()?.to_vec();
         if server_public.len() != 32 {
             return Err("SSH server ephemeral key has invalid length".to_owned());
         }
@@ -533,6 +536,7 @@ impl SshSession {
             &server_key,
             &k_mpint,
         );
+        verify_host_signature(&host_key_blob, &signature, &hash)?;
         let mut session_id = [0u8; 32];
         session_id.copy_from_slice(&hash);
         self.session_id = session_id;
@@ -725,6 +729,35 @@ impl SshSession {
     }
 }
 
+fn verify_host_signature(
+    host_key_blob: &[u8],
+    signature_blob: &[u8],
+    exchange_hash: &[u8; 32],
+) -> Result<(), String> {
+    let mut host_key = Reader::new(host_key_blob);
+    let key_type = host_key.string()?;
+    if key_type != b"ssh-ed25519".as_slice() {
+        return Err("SSH server used an unexpected host key type".to_owned());
+    }
+    let key_bytes = host_key.string()?;
+    let key_bytes: [u8; 32] = key_bytes
+        .try_into()
+        .map_err(|_| "SSH server host key has invalid length".to_owned())?;
+    let verifying_key = VerifyingKey::from_bytes(&key_bytes)
+        .map_err(|_| "SSH server host key is invalid".to_owned())?;
+    let mut signature = Reader::new(signature_blob);
+    let signature_type = signature.string()?;
+    if signature_type != b"ssh-ed25519".as_slice() {
+        return Err("SSH server used an unexpected signature type".to_owned());
+    }
+    let signature_bytes = signature.string()?;
+    let signature = Signature::from_slice(signature_bytes)
+        .map_err(|_| "SSH server signature has invalid length".to_owned())?;
+    verifying_key
+        .verify(exchange_hash, &signature)
+        .map_err(|_| "SSH server host key signature did not verify".to_owned())
+}
+
 struct AesGcmState {
     cipher: Aes128Gcm,
     nonce: [u8; 12],
@@ -915,8 +948,9 @@ fn derive_key(k_mpint: &[u8], hash: &[u8], letter: u8, session_id: &[u8], len: u
 }
 
 fn mpint(bytes: &[u8]) -> Vec<u8> {
+    // X25519 output is reinterpreted as a big-endian integer by RFC 8731
+    // (no byte reversal). Strip leading zeroes and add a sign byte if needed.
     let mut value = bytes.to_vec();
-    value.reverse();
     let first_nonzero = value
         .iter()
         .position(|byte| *byte != 0)
@@ -974,5 +1008,23 @@ impl<'a> Reader<'a> {
     fn string(&mut self) -> Result<&'a [u8], String> {
         let len = self.u32()? as usize;
         self.take(len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mpint;
+
+    #[test]
+    fn mpint_is_big_endian_without_reversal() {
+        // RFC 8731 reinterprets the X25519 output as a network-order integer.
+        let encoded = mpint(&[0x01, 0x02, 0x80, 0xff]);
+        assert_eq!(encoded, vec![0, 0, 0, 5, 0, 0x01, 0x02, 0x80, 0xff]);
+    }
+
+    #[test]
+    fn mpint_strips_leading_zeroes() {
+        assert_eq!(mpint(&[0, 0, 0x12, 0x34]), vec![0, 0, 0, 2, 0x12, 0x34]);
+        assert_eq!(mpint(&[0, 0, 0, 1]), vec![0, 0, 0, 1, 1]);
     }
 }
