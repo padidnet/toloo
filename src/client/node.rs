@@ -51,10 +51,6 @@ pub const ENVELOPE_STREAM_ID: u16 = 1;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
-/// Advertised TCP MSS for direct relay connections. Keeps TLS certificates
-/// and RoomHistory responses below common tunnel/PPPoE path MTUs.
-#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-const DEFAULT_TCP_MSS: u16 = 1200;
 
 /// One assembled envelope returned by a RoomHistory request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,7 +211,7 @@ impl NodeClient {
         // keeping the real hostname for SNI/Host/certificate validation,
         // avoiding a DNS dependency while looking like ordinary HTTPS.
         let pinned_wss_host = matches!(
-            host,
+            host.as_str(),
             "de-1.netblocks-radar.com" | "o3.w4r.app" | "control-api.mehrnet.com"
         );
         let connect_host = if secure && pinned_wss_host {
@@ -878,10 +874,11 @@ fn io_message(error: &io::Error, timeout: Duration) -> String {
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 fn configured_tcp_mss() -> Option<u16> {
-    let mss = match std::env::var("TOLOO_TCP_MSS") {
-        Ok(value) => value.trim().parse::<u16>().ok()?,
-        Err(_) => DEFAULT_TCP_MSS,
-    };
+    let mss = std::env::var("TOLOO_TCP_MSS")
+        .ok()?
+        .trim()
+        .parse::<u16>()
+        .ok()?;
     if mss == 0 { None } else { Some(mss.max(536)) }
 }
 

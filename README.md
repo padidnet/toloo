@@ -233,10 +233,10 @@ and private-chat support:
   other valid SSH-framed packets to the Toloo SSH-mimic listener on
   `127.0.0.1:55503`. A sample systemd unit is provided in
   `scripts/toloo-ssh-mux.service`; move `sshd` to the fallback port first, then
-  cut port 22 over to the mux. Direct connections clamp the advertised
-  TCP MSS to 1200 bytes by default (override with `TOLOO_TCP_MSS=<bytes>`, `0`
-  disables), and request timeouts grow adaptively up to 10 minutes to survive
-  long TCP retransmission stalls. Use
+  cut port 22 over to the mux. Direct connections leave the advertised TCP MSS
+  to the operating system by default; `TOLOO_TCP_MSS=<bytes>` overrides it
+  (`0` disables), and request timeouts grow adaptively up to 10 minutes to
+  survive long TCP retransmission stalls. Use
   `--transport auto|proxy|wss|ws|ssh|native` to force a specific path. The UI only reports `Online` after the identity
   envelope and active `RoomHistory` round-trip succeed. WebSocket binary
   messages distinguish coalesced frame batches from single encrypted frames by
