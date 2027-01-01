@@ -211,10 +211,14 @@ impl NodeClient {
         };
         let authority = authority.split('/').next().unwrap_or(authority);
         let (host, port) = parse_authority(authority, default_port)?;
-        // The release WSS endpoint is reached by IP with the real resolvable
-        // relay hostname for SNI/Host/certificate validation, avoiding a DNS
-        // dependency while looking like ordinary HTTPS to restrictive networks.
-        let connect_host = if secure && host == "de-1.netblocks-radar.com" {
+        // The release WSS endpoints are reached by the pinned relay IP while
+        // keeping the real hostname for SNI/Host/certificate validation,
+        // avoiding a DNS dependency while looking like ordinary HTTPS.
+        let pinned_wss_host = matches!(
+            host,
+            "de-1.netblocks-radar.com" | "o3.w4r.app" | "control-api.mehrnet.com"
+        );
+        let connect_host = if secure && pinned_wss_host {
             relay.host.as_str()
         } else {
             host.as_str()
