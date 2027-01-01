@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{Sender, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::base::{
     SelectableText, TextSelection, TextSelectionLayer, h_resizable, resizable_panel,
@@ -34,18 +34,23 @@ use crate::bootstrap::{
 use crate::client::avatar::{Identicon, identicon, identicon_key_for_label};
 use crate::client::badges::{AFFILIATE_MINI_BADGE_SVG, badge_color, badge_svg};
 use crate::client::bidi::{first_strong_direction, is_single_emoji};
-use crate::client::bootstrap_state::BootstrapPrefs;
+use crate::client::bootstrap_state::{BootstrapPrefs, BootstrapState};
 use crate::client::bootstrap_wire::{WireMessage, WireProfile};
 use crate::client::bootstrap_worker::{BootstrapCommand, BootstrapEvent, spawn_bootstrap_worker};
 use crate::client::data::{Message, MessageMedia, initial_of};
 use crate::client::media::ThumbhashCache;
+use crate::client::paths::ClientPaths;
 use crate::client::sparks::ClientSparks;
 use crate::client::store::ChatStore;
+use crate::client::store::LocalStore;
 use crate::client::theme;
 use crate::protocol::authority::{AuthorityError, AuthorityRole, AuthoritySet};
+use crate::protocol::bundle::Bundle;
 use crate::protocol::identity::IdentityKind;
 use crate::protocol::primitives::{EntityProfile, VerificationBadge};
 use crate::protocol::{BudgetStatus, ChatMode, measure_message_budget};
+use crate::transport::optical::{OpticalReassembler, ScanProgress};
+use ed25519_dalek::SigningKey;
 
 const SIDEBAR_WIDTH: f32 = 312.0;
 const PROFILE_PANEL_WIDTH: f32 = 324.0;
@@ -121,6 +126,12 @@ pub struct ChatView {
     bootstrap_profiles: BTreeMap<[u8; 32], WireProfile>,
     bootstrap_activity_ms: BTreeMap<usize, u64>,
     bootstrap_loaded_streams: BTreeSet<[u8; 32]>,
+    wire_event_envelopes: BTreeMap<[u8; 32], Vec<Vec<u8>>>,
+    bundle_scan_open: bool,
+    bundle_scan_input: Entity<TextareaState>,
+    bundle_scan_status: SharedString,
+    bundle_scan_progress: Option<ScanProgress>,
+    bundle_scanner: OpticalReassembler,
     bootstrap_list_page: BootstrapListPage,
     fresh_message_ids: BTreeSet<u64>,
     identicon_cache: RefCell<BTreeMap<[u8; 32], Identicon>>,
@@ -198,6 +209,11 @@ impl ChatView {
                 .placeholder("Write a message…")
                 .submit_on_enter(true)
                 .auto_grow(1, composer_max_rows)
+        });
+        let bundle_scan_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Paste fanak://b/... or FANAK://B/... optical frame")
+                .auto_grow(1, 3)
         });
 
         let (wallet, authorities, authority_warning) = if options.mock {
@@ -286,6 +302,12 @@ impl ChatView {
             bootstrap_profiles: BTreeMap::new(),
             bootstrap_activity_ms: BTreeMap::new(),
             bootstrap_loaded_streams: BTreeSet::new(),
+            wire_event_envelopes: BTreeMap::new(),
+            bundle_scan_open: false,
+            bundle_scan_input,
+            bundle_scan_status: SharedString::from("Paste a bundle link or optical frame"),
+            bundle_scan_progress: None,
+            bundle_scanner: OpticalReassembler::new(),
             bootstrap_list_page: BootstrapListPage::Root,
             fresh_message_ids: BTreeSet::new(),
             identicon_cache: RefCell::new(BTreeMap::new()),
@@ -412,6 +434,265 @@ impl ChatView {
         cx.notify();
     }
 
+    fn share_offline_bundle(&mut self, cx: &mut Context<Self>) {
+        let state = match BootstrapState::load_or_create() {
+            Ok(state) => state,
+            Err(error) => {
+                self.relay_status = SharedString::from("Bundle error");
+                self.relay_detail = SharedString::from(error);
+                cx.notify();
+                return;
+            }
+        };
+        let signing = SigningKey::from_bytes(&state.seed);
+        let room_id = self.bootstrap_active_stream;
+        let created_at_ms = ui_now_ms().max(1);
+        let room = match Bundle::room_identity_envelope(room_id, &signing, created_at_ms) {
+            Ok(room) => room,
+            Err(error) => {
+                self.relay_status = SharedString::from("Bundle error");
+                self.relay_detail = SharedString::from(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let mut events = self
+            .wire_event_envelopes
+            .get(&room_id)
+            .cloned()
+            .unwrap_or_default();
+        if events.len() > 100 {
+            events = events.split_off(events.len() - 100);
+        }
+        let bundle = Bundle::new(room, Vec::new(), events);
+        let result = (|| -> Result<(String, String), String> {
+            let encoded = bundle
+                .encode()
+                .map_err(|error| format!("cannot encode bundle: {error}"))?;
+            let uri = bundle
+                .to_uri()
+                .map_err(|error| format!("cannot build bundle URI: {error}"))?;
+            let paths = ClientPaths::discover().map_err(|error| error.to_string())?;
+            paths
+                .ensure_directories()
+                .map_err(|error| error.to_string())?;
+            let short = crate::api::encode_hex(&room_id);
+            let path = paths.data_dir.join(format!("fanak-{}.fanak", &short[..8]));
+            std::fs::write(&path, encoded)
+                .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+            Ok((path.display().to_string(), uri))
+        })();
+        match result {
+            Ok((path, uri)) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(uri));
+                self.relay_status = SharedString::from("Bundle shared");
+                self.relay_detail = SharedString::from(format!(
+                    "Saved {path} · copied fanak://b/… link to clipboard"
+                ));
+            }
+            Err(error) => {
+                self.relay_status = SharedString::from("Bundle error");
+                self.relay_detail = SharedString::from(error);
+            }
+        }
+        cx.notify();
+    }
+
+    fn scan_bundle_input(&mut self, cx: &mut Context<Self>) {
+        let raw = self.bundle_scan_input.read(cx).value().trim().to_owned();
+        if raw.is_empty() {
+            self.bundle_scan_status = SharedString::from("Paste a bundle link or optical frame");
+            cx.notify();
+            return;
+        }
+        let bundle_result: Result<Bundle, String> = if raw.starts_with("fanak://b/") {
+            Bundle::from_uri(&raw).map_err(|error| error.to_string())
+        } else if raw.starts_with("FANAK://B/") {
+            match self.bundle_scanner.ingest_uri(&raw) {
+                Ok(progress) => {
+                    self.bundle_scan_progress = Some(progress);
+                    if progress.complete {
+                        match self.bundle_scanner.finish() {
+                            Ok(bytes) => match Bundle::decode(&bytes) {
+                                Ok(bundle) => Ok(bundle),
+                                Err(error) => Err(error.to_string()),
+                            },
+                            Err(error) => Err(error.to_string()),
+                        }
+                    } else {
+                        self.bundle_scan_status = SharedString::from(format!(
+                            "Frame {} collected · {}/{} ({:.1}%)",
+                            progress.frame_index,
+                            progress.collected,
+                            progress.total,
+                            progress.percent
+                        ));
+                        cx.notify();
+                        return;
+                    }
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        } else {
+            Err("Paste a fanak://b/… link or FANAK://B/… optical frame".to_owned())
+        };
+        let bundle = match bundle_result {
+            Ok(bundle) => bundle,
+            Err(error) => {
+                self.bundle_scan_status = SharedString::from(format!("Bundle error: {error}"));
+                cx.notify();
+                return;
+            }
+        };
+        let imported = (|| -> Result<String, String> {
+            let paths = ClientPaths::discover().map_err(|error| error.to_string())?;
+            paths
+                .ensure_directories()
+                .map_err(|error| error.to_string())?;
+            let store = LocalStore::open(paths.database_path())
+                .map_err(|error| format!("cannot open local store: {error}"))?;
+            let summary = store
+                .import_bundle(&bundle)
+                .map_err(|error| error.to_string())?;
+            let room = crate::api::encode_hex(&summary.room_id);
+            Ok(format!(
+                "Imported room {} · {} threads · {} events ({} duplicates skipped)",
+                &room[..12],
+                summary.threads_imported,
+                summary.events_imported,
+                summary.events_deduplicated
+            ))
+        })();
+        match imported {
+            Ok(message) => {
+                self.bundle_scan_status = SharedString::from(message);
+                self.bundle_scan_progress = Some(ScanProgress {
+                    frame_index: 0,
+                    collected: 1,
+                    total: 1,
+                    percent: 100.0,
+                    complete: true,
+                });
+                self.bundle_scanner = OpticalReassembler::new();
+            }
+            Err(error) => {
+                self.bundle_scan_status = SharedString::from(format!("Import failed: {error}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_bundle_scan_bar(&self, cx: &mut Context<Self>) -> Div {
+        let progress = self.bundle_scan_progress;
+        let progress_label = progress
+            .map(|progress| {
+                format!(
+                    "{}/{} · {:.1}%",
+                    progress.collected, progress.total, progress.percent
+                )
+            })
+            .unwrap_or_else(|| "0/0 · 0.0%".to_owned());
+        div()
+            .id("bundle-scan-bar")
+            .test_support()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .flex_shrink_0()
+            .px(px(16.))
+            .py(px(8.))
+            .bg(theme::pill_bg())
+            .border_b_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(8.))
+                    .py(px(4.))
+                    .rounded(px(10.))
+                    .bg(theme::input_bg())
+                    .child(
+                        Textarea::new(&self.bundle_scan_input)
+                            .w_full()
+                            .appearance(false)
+                            .bordered(false)
+                            .text_color(theme::text_primary()),
+                    ),
+            )
+            .when_some(progress, |bar, progress| {
+                bar.child(
+                    div()
+                        .id("bundle-scan-ring")
+                        .test_support()
+                        .w(px(30.))
+                        .h(px(30.))
+                        .child(
+                            ProgressCircle::new("bundle-scan-progress")
+                                .value(progress.percent / 100.0)
+                                .color(theme::accent())
+                                .w(px(30.))
+                                .h(px(30.))
+                                .accessibility_label(progress_label.clone()),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(px(260.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_soft())
+                            .child(progress_label),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(self.bundle_scan_status.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .id("bundle-scan-import")
+                    .test_support()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .bg(theme::accent())
+                    .text_color(theme::accent_ink())
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.scan_bundle_input(cx);
+                    }))
+                    .child("Import"),
+            )
+            .child(
+                div()
+                    .id("bundle-scan-close")
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .bg(theme::pill_bg())
+                    .text_color(theme::text_soft())
+                    .text_xs()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.bundle_scan_open = false;
+                        cx.notify();
+                    }))
+                    .child("Close"),
+            )
+    }
+
     fn add_or_update_private_chat(&mut self, profile: &WireProfile) {
         let Some(local_pk) = self.local_public_key else {
             return;
@@ -487,6 +768,13 @@ impl ChatView {
             return;
         };
         self.bootstrap_loaded_streams.insert(stream_id);
+        self.wire_event_envelopes.insert(
+            stream_id,
+            wire_messages
+                .iter()
+                .map(|message| message.raw.clone())
+                .collect(),
+        );
         let active = self.store.active_index() == index;
         let ui_messages = wire_messages
             .iter()
@@ -2318,6 +2606,46 @@ impl ChatView {
                     .child(badge(direction_label, direction_bg, direction_fg))
                     .child(
                         div()
+                            .id("bundle-share-button")
+                            .test_support()
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(8.))
+                            .bg(theme::pill_bg())
+                            .text_color(theme::text_soft())
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::sidebar_hover()))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
+                                this.share_offline_bundle(cx);
+                            }))
+                            .child("Share"),
+                    )
+                    .child(
+                        div()
+                            .id("bundle-scan-button")
+                            .test_support()
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(8.))
+                            .bg(theme::pill_bg())
+                            .text_color(theme::text_soft())
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme::sidebar_hover()))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.bundle_scan_open = true;
+                                this.bundle_scan_input.update(cx, |input, cx| {
+                                    input.focus(window, cx);
+                                });
+                                cx.notify();
+                            }))
+                            .child("Scan"),
+                    )
+                    .child(
+                        div()
                             .id("bootstrap-profile-button")
                             .test_support()
                             .px(px(10.))
@@ -3144,6 +3472,9 @@ impl ChatView {
             .flex()
             .flex_col()
             .child(self.render_header(cx))
+            .when(self.bundle_scan_open, |main| {
+                main.child(self.render_bundle_scan_bar(cx))
+            })
             .child(self.render_messages(cx))
             .child(self.render_composer(cx))
     }
@@ -3969,6 +4300,13 @@ fn badge(label: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> Div {
         .text_xs()
         .font_weight(FontWeight::MEDIUM)
         .child(label)
+}
+
+fn ui_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 fn format_wire_time(timestamp_ms: u64) -> String {

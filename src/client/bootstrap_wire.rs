@@ -15,6 +15,8 @@ pub struct WireMessage {
     pub sender_pk: [u8; 32],
     pub text: String,
     pub timestamp_ms: u64,
+    /// Original signed wire envelope bytes (preserved for offline bundles).
+    pub raw: Vec<u8>,
 }
 
 /// Public profile data decoded from one validated Identity envelope.
@@ -188,6 +190,7 @@ pub fn parse_wire_message(bytes: &[u8]) -> Result<Option<WireMessage>, String> {
         sender_pk: event.header.sender_pk,
         text,
         timestamp_ms: event.header.timestamp_ms,
+        raw: bytes.to_vec(),
     }))
 }
 
