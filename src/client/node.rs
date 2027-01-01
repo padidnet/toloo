@@ -515,14 +515,15 @@ impl NodeClient {
                     .into_iter()
                     .filter(|(header, _)| header.frame_type == FRAME_TYPE_DATA);
                 if let Some(first) = data_frames.next() {
+                    let rest: Vec<_> = data_frames.collect();
                     node_log(format!(
                         "[websocket] recv frame stream={} type={} payload={} queued={}",
                         first.0.stream_id,
                         first.0.frame_type,
                         first.1.len(),
-                        data_frames.len()
+                        rest.len()
                     ));
-                    queued.extend(data_frames);
+                    queued.extend(rest);
                     break Ok(first);
                 }
             },
