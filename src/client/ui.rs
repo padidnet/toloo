@@ -415,16 +415,42 @@ impl ChatView {
                 accepted,
                 messages,
             } => {
-                self.apply_wire_history(stream_id, messages, cx);
+                if !messages.is_empty() {
+                    self.apply_wire_history(stream_id, messages, cx);
+                }
+                if !accepted && let Some(index) = self.bootstrap_streams.get(&stream_id).copied() {
+                    self.store.mark_pending_failed(index);
+                }
                 let short = crate::api::encode_hex(&eid);
                 let short = &short[..12];
                 self.relay_status =
                     SharedString::from(if accepted { "Online" } else { "Unconfirmed" });
                 self.relay_detail = SharedString::from(if accepted {
-                    format!("Relay returned message {short}… via RoomHistory")
+                    format!("Relay accepted message {short}…; refreshing history")
                 } else {
                     format!("Relay history did not contain message {short}…")
                 });
+            }
+            BootstrapEvent::SendFailed {
+                stream_id,
+                eid,
+                error,
+            } => {
+                let short = crate::api::encode_hex(&eid);
+                let short = &short[..12];
+                if let Some(index) = self.bootstrap_streams.get(&stream_id).copied() {
+                    self.store.mark_pending_failed(index);
+                    if self.store.active_index() == index {
+                        let count = self.store.active_room().messages.len();
+                        self.message_list
+                            .reset_with_uniform_height(count, px(MESSAGE_HEIGHT_HINT));
+                        self.message_list.set_follow_mode(FollowMode::Tail);
+                        self.message_list.scroll_to_end();
+                    }
+                }
+                self.relay_status = SharedString::from("Send failed");
+                self.relay_detail =
+                    SharedString::from(format!("Message {short}… not delivered: {error}"));
             }
             BootstrapEvent::Error(message) => {
                 self.relay_status = SharedString::from("Error");
@@ -861,6 +887,7 @@ impl ChatView {
             sender_pk: Some(message.sender_pk),
             timestamp_ms: Some(message.timestamp_ms),
             pending: false,
+            failed: false,
         }
     }
 
@@ -3846,6 +3873,7 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
     let id = message.id;
     let is_own = message.own;
     let pending = message.pending;
+    let failed = message.failed;
     let is_rtl = message.direction.is_rtl();
     let is_single_emoji = message.single_emoji;
     let sending_messages = &this.store.active_room().messages;
@@ -3901,7 +3929,9 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
     let selection_count = this.selected_messages.len();
     let group_name = SharedString::from(format!("message-row-{ix}"));
 
-    let body_color = if pending {
+    let body_color = if failed {
+        theme::danger()
+    } else if pending {
         theme::text_muted()
     } else if is_own {
         theme::bubble_own_text()
@@ -3949,7 +3979,7 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
         })
         .rounded(px(14.))
         .border_1()
-        .when(is_own && !pending, |bubble| {
+        .when(is_own && !pending && !failed, |bubble| {
             bubble
                 .bg(theme::bubble_own())
                 .border_color(theme::bubble_own_border())
@@ -3958,6 +3988,9 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
             bubble
                 .bg(theme::pill_bg())
                 .border_color(theme::border_strong())
+        })
+        .when(failed, |bubble| {
+            bubble.bg(theme::pill_bg()).border_color(theme::danger())
         })
         .when(!is_own, |bubble| {
             bubble
@@ -4074,6 +4107,17 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
                     .text_xs()
                     .text_color(theme::text_dim())
                     .child("Sending… waiting for relay"),
+            )
+        })
+        .when(failed, |bubble| {
+            bubble.child(
+                div()
+                    .id(("message-failed", ix))
+                    .test_support()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::danger())
+                    .child("Not delivered — relay did not acknowledge"),
             )
         });
     let bubble: AnyElement = if this.fresh_message_ids.contains(&id) {

@@ -2009,6 +2009,11 @@ fn bundle_cli_commands_and_pending_bubble_state_parse() {
     let pending = store.queue_pending_to_active("waiting for relay").unwrap();
     assert!(pending.pending);
     assert!(pending.own);
+    assert!(!pending.failed);
     assert_eq!(store.active_room().preview, "waiting for relay");
     assert!(store.active_room().messages.last().unwrap().pending);
+    assert!(store.mark_pending_failed(0));
+    let failed = store.active_room().messages.last().unwrap();
+    assert!(!failed.pending);
+    assert!(failed.failed);
 }

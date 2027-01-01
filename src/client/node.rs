@@ -3,7 +3,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::api::hello::{Hello, local_hello, negotiate};
 use crate::api::message::{ApiMessage, decode_message, encode_message};
@@ -27,11 +28,24 @@ use crate::transport::ws_codec::ws_path_for;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 use socket2::{Domain, Protocol, Socket, Type};
 
+static NODE_VERBOSE: AtomicBool = AtomicBool::new(false);
+
+/// Enable or disable verbose transport/frame diagnostics.
+pub fn set_node_verbose(enabled: bool) {
+    NODE_VERBOSE.store(enabled, Ordering::Relaxed);
+}
+
+fn node_log(message: impl AsRef<str>) {
+    if NODE_VERBOSE.load(Ordering::Relaxed) {
+        eprintln!("toloo node: {}", message.as_ref());
+    }
+}
+
 /// Transport stream ID used for raw envelope submission (not API stream 0).
 pub const ENVELOPE_STREAM_ID: u16 = 1;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
-const IO_TIMEOUT: Duration = Duration::from_secs(25);
+const IO_TIMEOUT: Duration = Duration::from_secs(20);
 /// Advertised TCP MSS for direct relay connections. Keeps TLS certificates
 /// and RoomHistory responses below common tunnel/PPPoE path MTUs.
 #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
@@ -241,6 +255,12 @@ impl NodeClient {
             format!("toloo-{}", env!("CARGO_PKG_VERSION")),
         )
         .map_err(|error| error.to_string())?;
+        let started = Instant::now();
+        node_log(format!(
+            "[{}] API Hello request software={}",
+            self.transport.label(),
+            env!("CARGO_PKG_VERSION")
+        ));
         self.send_api(&ApiMessage::Hello {
             hello: hello.clone(),
         })?;
@@ -258,6 +278,13 @@ impl NodeClient {
                 if !negotiated.transport_compatible {
                     return Err("relay transport version is incompatible".to_owned());
                 }
+                node_log(format!(
+                    "[{}] API Hello response API v{} software={} ({} ms)",
+                    self.transport.label(),
+                    negotiated.peer.api_version,
+                    negotiated.peer.software_version,
+                    started.elapsed().as_millis()
+                ));
                 return Ok(negotiated.peer);
             }
         }
@@ -276,6 +303,15 @@ impl NodeClient {
     ) -> Result<Vec<RoomHistoryEnvelope>, String> {
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        let started = Instant::now();
+        let stream_hex = crate::api::encode_hex(room_id);
+        node_log(format!(
+            "[{}] RoomHistory request id={} stream={} limit={}",
+            self.transport.label(),
+            request_id,
+            stream_hex,
+            limit
+        ));
         self.send_api(&ApiMessage::RoomHistoryRequest {
             request: RoomHistoryRequest {
                 request_id,
@@ -284,7 +320,7 @@ impl NodeClient {
                 limit,
             },
         })?;
-
+        let mut chunks = 0usize;
         struct Assembly {
             timestamp_ms: u64,
             total_size: u32,
@@ -299,6 +335,7 @@ impl NodeClient {
             let message = decode_message(&payload).map_err(|error| error.to_string())?;
             match message {
                 ApiMessage::RoomHistoryRecord { record } if record.request_id == request_id => {
+                    chunks = chunks.saturating_add(1);
                     let chunk = decode_hex(&record.data, "room_history.data")
                         .map_err(|error| error.to_string())?;
                     let entry = assemblies.entry(record.eid).or_insert_with(|| Assembly {
@@ -314,9 +351,23 @@ impl NodeClient {
                     status:
                         RoomHistoryStatus {
                             request_id: status_id,
+                            returned,
+                            has_more,
                             ..
                         },
-                } if status_id == request_id => break,
+                } if status_id == request_id => {
+                    node_log(format!(
+                        "[{}] RoomHistory response id={} stream={} records={} chunks={} more={} ({} ms)",
+                        self.transport.label(),
+                        request_id,
+                        stream_hex,
+                        returned,
+                        chunks,
+                        has_more,
+                        started.elapsed().as_millis()
+                    ));
+                    break;
+                }
                 _ => {}
             }
         }
@@ -361,7 +412,8 @@ impl NodeClient {
             flags: 0,
             reserved: 0,
         };
-        match &mut self.transport {
+        let label = self.transport.label();
+        let result = match &mut self.transport {
             NodeTransport::Native {
                 stream,
                 transport,
@@ -391,10 +443,26 @@ impl NodeClient {
                 let encrypted = session
                     .seal_frame(frame_type, stream_id, payload)
                     .map_err(|error| format!("ws frame seal: {error}"))?;
+                node_log(format!(
+                    "[{label}] send ws binary message={} bytes (stream={} type={} payload={})",
+                    encrypted.len(),
+                    stream_id,
+                    frame_type,
+                    payload.len()
+                ));
                 ws.send_binary(&encrypted)
                     .map_err(|error| format!("ws frame write: {}", io_message(&error, IO_TIMEOUT)))
             }
+        };
+        if result.is_ok() {
+            node_log(format!(
+                "[{label}] sent frame stream={} type={} payload={}",
+                stream_id,
+                frame_type,
+                payload.len()
+            ));
         }
+        result
     }
 
     fn recv_frame(&mut self) -> Result<(FrameHeader, Vec<u8>), String> {
@@ -414,10 +482,18 @@ impl NodeClient {
                 let packet = read_tcp_packet(stream, *tcp_mask)
                     .map_err(|error| format!("frame read: {}", io_message(&error, IO_TIMEOUT)))?
                     .ok_or_else(|| "relay closed connection".to_owned())?;
+                let packet_len = packet.len();
                 let (header, payload) =
                     read_data_packet_with_cipher(stealth, *cipher, transport, &packet)
                         .map_err(|error| format!("frame open: {error}"))?;
                 if header.frame_type == FRAME_TYPE_DATA {
+                    node_log(format!(
+                        "[native-tcp] recv frame stream={} type={} payload={} wire={}",
+                        header.stream_id,
+                        header.frame_type,
+                        payload.len(),
+                        packet_len
+                    ));
                     break Ok((header, payload));
                 }
             },
@@ -426,13 +502,26 @@ impl NodeClient {
                     .recv_binary()
                     .map_err(|error| format!("ws frame read: {}", io_message(&error, IO_TIMEOUT)))?
                     .ok_or_else(|| "relay closed connection".to_owned())?;
+                let message_len = message.len();
                 let frames = session
                     .open_message(&message)
                     .map_err(|error| format!("ws frame open: {error}"))?;
+                node_log(format!(
+                    "[websocket] recv ws binary message={} bytes frames={}",
+                    message_len,
+                    frames.len()
+                ));
                 let mut data_frames = frames
                     .into_iter()
                     .filter(|(header, _)| header.frame_type == FRAME_TYPE_DATA);
                 if let Some(first) = data_frames.next() {
+                    node_log(format!(
+                        "[websocket] recv frame stream={} type={} payload={} queued={}",
+                        first.0.stream_id,
+                        first.0.frame_type,
+                        first.1.len(),
+                        data_frames.len()
+                    ));
                     queued.extend(data_frames);
                     break Ok(first);
                 }

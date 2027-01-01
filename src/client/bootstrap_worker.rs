@@ -26,13 +26,14 @@ use crate::protocol::envelope::statement_stream_id;
 use crate::protocol::types::TYPE_IDENTITY;
 use crate::transport::proxy::{ProxyEndpoint, ProxyScheme};
 
-const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(250);
-const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(120);
+const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(600);
+const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(600);
 const RECONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(1500);
 const PROFILE_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const COMMAND_WAIT: Duration = Duration::from_millis(80);
-const HISTORY_ACTIVE_LIMIT: u16 = 64;
-const HISTORY_BACKGROUND_LIMIT: u16 = 8;
+const HISTORY_ACTIVE_LIMIT: u16 = 8;
+const HISTORY_BACKGROUND_LIMIT: u16 = 1;
+const HISTORY_PROBE_LIMIT: u16 = 1;
 
 type HistorySignature = ([u8; 32], u64, usize);
 
@@ -43,6 +44,7 @@ static TRANSPORT: RwLock<BootstrapTransport> = RwLock::new(BootstrapTransport::A
 /// Enable verbose bootstrap transport diagnostics from the CLI.
 pub fn set_bootstrap_verbose(enabled: bool) {
     VERBOSE.store(enabled, Ordering::Relaxed);
+    crate::client::node::set_node_verbose(enabled);
 }
 
 /// Force a specific bootstrap transport (or `Auto` to try all in order).
@@ -147,6 +149,11 @@ pub enum BootstrapEvent {
         accepted: bool,
         messages: Vec<WireMessage>,
     },
+    SendFailed {
+        stream_id: [u8; 32],
+        eid: [u8; 32],
+        error: String,
+    },
     Error(String),
 }
 
@@ -158,6 +165,7 @@ struct Worker {
     streams: BTreeSet<[u8; 32]>,
     background_cursor: usize,
     history_signatures: BTreeMap<[u8; 32], HistorySignature>,
+    latest_eids: BTreeMap<[u8; 32], [u8; 32]>,
     seen_streams: BTreeSet<[u8; 32]>,
     profiles: BTreeMap<[u8; 32], WireProfile>,
     profile_attempts: BTreeMap<[u8; 32], Instant>,
@@ -358,7 +366,7 @@ impl Worker {
                 "[{label}] probing active stream {} via RoomHistory",
                 crate::api::encode_hex(&active_stream)
             ));
-            match self.poll_stream(active_stream, HISTORY_ACTIVE_LIMIT) {
+            match self.poll_stream_full(active_stream, HISTORY_ACTIVE_LIMIT, "initial") {
                 Ok(()) => {
                     self.log(format!(
                         "[{label}] active stream verified ({} ms), bootstrap ready",
@@ -405,11 +413,35 @@ impl Worker {
         &mut self,
         stream_id: &[u8; 32],
         limit: u16,
+        purpose: &'static str,
     ) -> Result<(Vec<WireMessage>, Vec<[u8; 32]>), String> {
-        let Some(client) = self.client.as_mut() else {
-            return Err("not connected".to_owned());
+        let started = Instant::now();
+        let stream_hex = crate::api::encode_hex(stream_id);
+        let transport = self
+            .client
+            .as_ref()
+            .map(|client| client.transport_label())
+            .unwrap_or("none");
+        self.log(format!(
+            "[{purpose}] RoomHistory request stream={stream_hex} limit={limit} transport={transport}"
+        ));
+        let records = {
+            let Some(client) = self.client.as_mut() else {
+                return Err("not connected".to_owned());
+            };
+            match client.room_history(stream_id, limit) {
+                Ok(records) => records,
+                Err(error) => {
+                    self.log(format!(
+                        "[{purpose}] RoomHistory failed stream={stream_hex} after {} ms: {error}",
+                        started.elapsed().as_millis()
+                    ));
+                    return Err(error);
+                }
+            }
         };
-        let records = client.room_history(stream_id, limit)?;
+        let record_count = records.len();
+        let byte_count: usize = records.iter().map(|record| record.bytes.len()).sum();
         let mut messages = Vec::new();
         let mut eids = Vec::with_capacity(records.len());
         for record in records {
@@ -426,6 +458,10 @@ impl Worker {
             }
         }
         messages.sort_by_key(|message| (message.timestamp_ms, message.eid));
+        self.log(format!(
+            "[{purpose}] RoomHistory response stream={stream_hex} records={record_count} bytes={byte_count} elapsed={} ms",
+            started.elapsed().as_millis()
+        ));
         Ok((messages, eids))
     }
 
@@ -486,16 +522,15 @@ impl Worker {
         }
     }
 
-    fn poll_stream(&mut self, stream_id: [u8; 32], limit: u16) -> Result<(), String> {
-        let (messages, _eids) = self.history_messages(&stream_id, limit)?;
+    fn emit_history(&mut self, stream_id: [u8; 32], messages: Vec<WireMessage>) {
         let signature = Self::signature(&messages);
         let changed = !self.seen_streams.contains(&stream_id)
             || self.history_signatures.get(&stream_id) != Some(&signature);
-        if !changed {
-            return Ok(());
-        }
         self.seen_streams.insert(stream_id);
         self.history_signatures.insert(stream_id, signature);
+        if !changed {
+            return;
+        }
         let unknown = self.collect_unknown_senders(&messages);
         for public_key in unknown {
             self.pending_profiles.push_back(public_key);
@@ -504,6 +539,53 @@ impl Worker {
             stream_id,
             messages,
         });
+    }
+
+    fn poll_stream_full(
+        &mut self,
+        stream_id: [u8; 32],
+        limit: u16,
+        purpose: &'static str,
+    ) -> Result<(), String> {
+        let (messages, eids) = self.history_messages(&stream_id, limit, purpose)?;
+        let latest = eids.last().copied().unwrap_or([0u8; 32]);
+        self.latest_eids.insert(stream_id, latest);
+        self.emit_history(stream_id, messages);
+        Ok(())
+    }
+
+    fn poll_stream_incremental(
+        &mut self,
+        stream_id: [u8; 32],
+        full_limit: u16,
+        purpose: &'static str,
+    ) -> Result<(), String> {
+        let (probe_messages, probe_eids) =
+            self.history_messages(&stream_id, HISTORY_PROBE_LIMIT, "probe")?;
+        let latest = probe_eids.last().copied().unwrap_or([0u8; 32]);
+        if self.seen_streams.contains(&stream_id)
+            && self.latest_eids.get(&stream_id) == Some(&latest)
+        {
+            return Ok(());
+        }
+        self.latest_eids.insert(stream_id, latest);
+        if full_limit <= HISTORY_PROBE_LIMIT {
+            self.log(format!(
+                "[{purpose}] latest changed stream={} records={} -> updating preview",
+                crate::api::encode_hex(&stream_id),
+                probe_messages.len()
+            ));
+            self.emit_history(stream_id, probe_messages);
+            return Ok(());
+        }
+        self.log(format!(
+            "[{purpose}] latest changed stream={} -> fetching full history limit={full_limit}",
+            crate::api::encode_hex(&stream_id)
+        ));
+        let (messages, eids) = self.history_messages(&stream_id, full_limit, purpose)?;
+        let latest = eids.last().copied().unwrap_or([0u8; 32]);
+        self.latest_eids.insert(stream_id, latest);
+        self.emit_history(stream_id, messages);
         Ok(())
     }
 
@@ -523,6 +605,18 @@ impl Worker {
                 return;
             }
         };
+        let eid_hex = crate::api::encode_hex(&eid);
+        let stream_hex = crate::api::encode_hex(&stream_id);
+        let send_started = Instant::now();
+        let transport = self
+            .client
+            .as_ref()
+            .map(|client| client.transport_label())
+            .unwrap_or("none");
+        self.log(format!(
+            "[send] sending signed envelope eid={eid_hex} stream={stream_hex} bytes={} transport={transport}",
+            envelope.len()
+        ));
         let send_result = {
             let Some(client) = self.client.as_mut() else {
                 self.error("not connected");
@@ -531,30 +625,61 @@ impl Worker {
             client.send_envelope(&envelope)
         };
         if let Err(error) = send_result {
+            self.log(format!(
+                "[send] envelope write failed eid={eid_hex} after {} ms: {error}",
+                send_started.elapsed().as_millis()
+            ));
+            self.send(BootstrapEvent::SendFailed {
+                stream_id,
+                eid,
+                error: error.clone(),
+            });
             self.connection_lost(format!("send failed: {error}"));
             return;
         }
+        self.log(format!(
+            "[send] envelope sent eid={eid_hex} in {} ms; waiting for RoomHistory acknowledgement",
+            send_started.elapsed().as_millis()
+        ));
         self.active_stream = stream_id;
         self.streams.insert(stream_id);
         self.status("Sending", "Waiting for relay history acknowledgement…");
-        match self.history_messages(&stream_id, HISTORY_ACTIVE_LIMIT) {
-            Ok((messages, eids)) => {
+        match self.history_messages(&stream_id, HISTORY_PROBE_LIMIT, "send-verify") {
+            Ok((_messages, eids)) => {
                 let accepted = eids.contains(&eid);
-                let signature = Self::signature(&messages);
-                self.seen_streams.insert(stream_id);
-                self.history_signatures.insert(stream_id, signature);
-                let unknown = self.collect_unknown_senders(&messages);
-                for public_key in unknown {
-                    self.pending_profiles.push_back(public_key);
+                self.log(format!(
+                    "[send] acknowledgement eid={eid_hex} accepted={accepted} latest={}",
+                    eids.last()
+                        .map(|latest| crate::api::encode_hex(latest))
+                        .unwrap_or_else(|| "none".to_owned())
+                ));
+                if !accepted {
+                    self.send(BootstrapEvent::SendFailed {
+                        stream_id,
+                        eid,
+                        error: "relay history did not contain the sent message".to_owned(),
+                    });
                 }
+                // Do not update latest_eids here: the next active probe will
+                // fetch the full page and replace the optimistic gray bubble.
                 self.send(BootstrapEvent::Sent {
                     stream_id,
                     eid,
                     accepted,
-                    messages,
+                    messages: Vec::new(),
                 });
             }
-            Err(error) => self.connection_lost(format!("verify failed: {error}")),
+            Err(error) => {
+                self.log(format!(
+                    "[send] acknowledgement failed eid={eid_hex}: {error}"
+                ));
+                self.send(BootstrapEvent::SendFailed {
+                    stream_id,
+                    eid,
+                    error: error.clone(),
+                });
+                self.connection_lost(format!("verify failed: {error}"));
+            }
         }
     }
 
@@ -568,7 +693,8 @@ impl Worker {
                     return;
                 }
                 self.last_active_poll = Instant::now();
-                if let Err(error) = self.poll_stream(stream_id, HISTORY_ACTIVE_LIMIT) {
+                if let Err(error) = self.poll_stream_full(stream_id, HISTORY_ACTIVE_LIMIT, "active")
+                {
                     self.connection_lost(error);
                 }
             }
@@ -609,7 +735,9 @@ impl Worker {
         if now.duration_since(self.last_active_poll) >= ACTIVE_POLL_INTERVAL {
             self.last_active_poll = now;
             let stream_id = self.active_stream;
-            if let Err(error) = self.poll_stream(stream_id, HISTORY_ACTIVE_LIMIT) {
+            if let Err(error) =
+                self.poll_stream_incremental(stream_id, HISTORY_ACTIVE_LIMIT, "active")
+            {
                 self.connection_lost(error);
                 return;
             }
@@ -630,7 +758,11 @@ impl Worker {
                     }
                 }
                 if let Some(stream_id) = chosen
-                    && let Err(error) = self.poll_stream(stream_id, HISTORY_BACKGROUND_LIMIT)
+                    && let Err(error) = self.poll_stream_incremental(
+                        stream_id,
+                        HISTORY_BACKGROUND_LIMIT,
+                        "background",
+                    )
                 {
                     self.log(format!(
                         "background stream {} poll failed: {error}",
@@ -692,6 +824,7 @@ pub fn spawn_bootstrap_worker(
                 streams,
                 background_cursor: 0,
                 history_signatures: BTreeMap::new(),
+                latest_eids: BTreeMap::new(),
                 seen_streams: BTreeSet::new(),
                 profiles: BTreeMap::new(),
                 profile_attempts: BTreeMap::new(),

@@ -156,6 +156,7 @@ impl ChatStore {
                     || old.author != new.author
                     || old.time != new.time
                     || old.pending != new.pending
+                    || old.failed != new.failed
             });
         let appended_only =
             old_len <= messages.len()
@@ -359,6 +360,7 @@ impl ChatStore {
             sender_pk: None,
             timestamp_ms: None,
             pending: false,
+            failed: false,
         };
 
         room.preview = text;
@@ -401,12 +403,30 @@ impl ChatStore {
             sender_pk: None,
             timestamp_ms: None,
             pending: true,
+            failed: false,
         };
         room.preview = text;
         room.time = SharedString::from("now");
         room.unread = 0;
         room.messages.push(message.clone());
         Some(message)
+    }
+
+    /// Mark the newest optimistic pending bubble in `room_index` as failed so
+    /// the UI can show a clear "Not delivered" state instead of silently
+    /// dropping the message.
+    pub fn mark_pending_failed(&mut self, room_index: usize) -> bool {
+        let Some(room) = self.rooms.get_mut(room_index) else {
+            return false;
+        };
+        for message in room.messages.iter_mut().rev() {
+            if message.pending {
+                message.pending = false;
+                message.failed = true;
+                return true;
+            }
+        }
+        false
     }
 
     /// Replace the rendered caption/text of a stored message (protocol adapter/tests).

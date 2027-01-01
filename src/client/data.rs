@@ -772,6 +772,8 @@ pub struct Message {
     pub timestamp_ms: Option<u64>,
     /// Optimistic local message awaiting relay acknowledgement (gray bubble).
     pub pending: bool,
+    /// Optimistic local message that failed relay delivery (clear failure state).
+    pub failed: bool,
 }
 
 /// A room with precomputed sidebar summary fields.
@@ -922,6 +924,7 @@ fn generate_room(room_id: usize, pack: &LanguagePack, variant: usize, kind: Room
             sender_pk: None,
             timestamp_ms: Some(minutes as u64 * 60_000),
             pending: false,
+            failed: false,
         });
     }
 
