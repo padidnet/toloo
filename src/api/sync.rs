@@ -2,7 +2,7 @@
 //! partition-healing merge API message types.
 
 use crate::api::ApiError;
-use crate::api::transfer::{MAX_API_CHUNK_BYTES, decode_hex};
+use crate::api::transfer::{MAX_API_CHUNK_BYTES, decode_hash32, decode_hex};
 use crate::protocol::MAX_REPORT_ENVELOPE_BYTES;
 use crate::protocol::chunk::AuthenticatedChunkDescriptor;
 
@@ -10,6 +10,8 @@ use crate::protocol::chunk::AuthenticatedChunkDescriptor;
 pub const MAX_SYNC_SLICE_LIMIT: u16 = 64;
 /// Maximum messages returned in one random-date/tail-first RoomHistory page.
 pub const MAX_ROOM_HISTORY_LIMIT: u16 = 200;
+/// Maximum raw envelope bytes returned by one compact RoomHistory chunk request.
+pub const MAX_ROOM_HISTORY_CHUNK_BYTES: u16 = MAX_API_CHUNK_BYTES as u16;
 /// Maximum sequence range requested in one FetchSeqRange.
 pub const MAX_FETCH_SEQ_RANGE: u64 = 4096;
 /// Maximum compressed RefillBatch bytes before hex encoding.
@@ -124,6 +126,112 @@ impl RoomHistoryStatus {
     pub fn validate(&self) -> Result<(), ApiError> {
         if self.room_or_tag == [0u8; 32] {
             return Err(ApiError::InvalidField("room_or_tag"));
+        }
+        Ok(())
+    }
+}
+
+/// Compact IDs-only RoomHistory request used for tiny probes and identity
+/// verification on severely degraded links. IDs are lowercase hex strings so
+/// the response stays under a single small packet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomHistoryIdsRequest {
+    pub request_id: u32,
+    pub room_or_tag: String,
+    pub before_timestamp_ms: Option<u64>,
+    pub limit: u16,
+}
+
+impl RoomHistoryIdsRequest {
+    pub fn validate(&self) -> Result<(), ApiError> {
+        decode_hash32(&self.room_or_tag, "room_or_tag")?;
+        if self.limit == 0 || self.limit > MAX_ROOM_HISTORY_LIMIT {
+            return Err(ApiError::InvalidField("limit"));
+        }
+        Ok(())
+    }
+}
+
+/// Compact IDs-only RoomHistory response (no envelope bytes).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomHistoryIdsStatus {
+    pub request_id: u32,
+    pub eids: Vec<String>,
+    pub timestamps_ms: Vec<u64>,
+    pub has_more: bool,
+}
+
+impl RoomHistoryIdsStatus {
+    pub fn validate(&self) -> Result<(), ApiError> {
+        if self.eids.len() != self.timestamps_ms.len()
+            || self.eids.len() > usize::from(MAX_ROOM_HISTORY_LIMIT)
+        {
+            return Err(ApiError::InvalidField("room history ids"));
+        }
+        for eid in &self.eids {
+            decode_hash32(eid, "eid")?;
+        }
+        Ok(())
+    }
+}
+
+/// Request one bounded raw-envelope byte range of a known RoomHistory record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomHistoryChunkRequest {
+    pub request_id: u32,
+    pub room_or_tag: String,
+    pub timestamp_ms: u64,
+    pub eid: String,
+    pub offset: u32,
+    pub max_bytes: u16,
+}
+
+impl RoomHistoryChunkRequest {
+    pub fn validate(&self) -> Result<(), ApiError> {
+        decode_hash32(&self.room_or_tag, "room_or_tag")?;
+        decode_hash32(&self.eid, "eid")?;
+        if self.timestamp_ms == 0 {
+            return Err(ApiError::InvalidField("timestamp_ms"));
+        }
+        if self.max_bytes == 0 || self.max_bytes > MAX_ROOM_HISTORY_CHUNK_BYTES {
+            return Err(ApiError::InvalidField("max_bytes"));
+        }
+        Ok(())
+    }
+}
+
+/// One bounded raw-envelope chunk returned by RoomHistoryChunkRequest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoomHistoryChunk {
+    pub request_id: u32,
+    pub total_size: u32,
+    pub offset: u32,
+    pub data: String,
+    pub last: bool,
+}
+
+impl RoomHistoryChunk {
+    pub fn validate(&self) -> Result<(), ApiError> {
+        let bytes = decode_hex(&self.data, "data")?;
+        if bytes.is_empty() || bytes.len() > MAX_API_CHUNK_BYTES {
+            return Err(ApiError::InvalidChunk("chunk length"));
+        }
+        if self.total_size == 0 || self.total_size as usize > MAX_REPORT_ENVELOPE_BYTES {
+            return Err(ApiError::InvalidChunk("total size"));
+        }
+        let end = self
+            .offset
+            .checked_add(bytes.len() as u32)
+            .ok_or(ApiError::InvalidChunk("offset overflow"))?;
+        if end > self.total_size {
+            return Err(ApiError::InvalidChunk("exceeds total size"));
+        }
+        if self.last != (end == self.total_size) {
+            return Err(ApiError::InvalidChunk("last flag"));
         }
         Ok(())
     }

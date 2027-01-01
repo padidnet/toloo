@@ -9,8 +9,9 @@ use crate::api::sync::{
     FetchByEidRequest, FetchSeqRangeRequest, MAX_RAW_CHUNK_FRAGMENT_BYTES, RawChunkFrameHeader,
     RawChunkPlan, RawChunkRangeHeader, RawChunkRangePlan, RawChunkRangeRequest,
     RawChunkRangeStream, RawChunkStream, RefillBatch, RefillBatchAck, RoomChunkHeader,
-    RoomChunkRequest, RoomHistoryRecord, RoomHistoryRequest, RoomHistoryStatus, SyncSliceRequest,
-    SyncSliceStatus, encode_raw_chunk_frame,
+    RoomChunkRequest, RoomHistoryChunk, RoomHistoryChunkRequest, RoomHistoryIdsRequest,
+    RoomHistoryIdsStatus, RoomHistoryRecord, RoomHistoryRequest, RoomHistoryStatus,
+    SyncSliceRequest, SyncSliceStatus, encode_raw_chunk_frame,
 };
 use crate::api::{
     ApiError, ApiMessage, ArtifactChunk, ArtifactOffer, ArtifactRequest, ChunkAssembly, HeadOffer,
@@ -1432,6 +1433,12 @@ impl RelayEngine {
             ApiMessage::RoomHistoryRecord { .. } | ApiMessage::RoomHistoryStatus { .. } => {
                 Ok(Vec::new())
             }
+            ApiMessage::RoomHistoryIdsRequest { request } => self.handle_room_history_ids(request),
+            ApiMessage::RoomHistoryIdsStatus { .. } => Ok(Vec::new()),
+            ApiMessage::RoomHistoryChunkRequest { request } => {
+                self.handle_room_history_chunk(request)
+            }
+            ApiMessage::RoomHistoryChunk { .. } => Ok(Vec::new()),
             ApiMessage::RoomChunkRequest { .. }
             | ApiMessage::RoomChunkHeader { .. }
             | ApiMessage::RawChunkRangeRequest { .. }
@@ -1811,6 +1818,69 @@ impl RelayEngine {
             },
         });
         Ok(responses)
+    }
+
+    fn handle_room_history_ids(
+        &self,
+        request: RoomHistoryIdsRequest,
+    ) -> Result<Vec<ApiMessage>, RelayEngineError> {
+        request.validate()?;
+        let room_or_tag = decode_hash32(&request.room_or_tag, "room_or_tag")?;
+        let cursor = request
+            .before_timestamp_ms
+            .map(RoomHistoryCursor::through_timestamp);
+        let page = self
+            .pool
+            .room_slice(&room_or_tag, cursor, request.limit as usize)?;
+        let eids = page
+            .records
+            .iter()
+            .map(|record| encode_hex(&record.eid))
+            .collect();
+        let timestamps_ms = page
+            .records
+            .iter()
+            .map(|record| record.timestamp_ms)
+            .collect();
+        Ok(vec![ApiMessage::RoomHistoryIdsStatus {
+            status: RoomHistoryIdsStatus {
+                request_id: request.request_id,
+                eids,
+                timestamps_ms,
+                has_more: page.has_more,
+            },
+        }])
+    }
+
+    fn handle_room_history_chunk(
+        &self,
+        request: RoomHistoryChunkRequest,
+    ) -> Result<Vec<ApiMessage>, RelayEngineError> {
+        request.validate()?;
+        let room_or_tag = decode_hash32(&request.room_or_tag, "room_or_tag")?;
+        let eid = decode_hash32(&request.eid, "eid")?;
+        let cursor = Some(RoomHistoryCursor::through_timestamp(request.timestamp_ms));
+        let page = self.pool.room_slice(&room_or_tag, cursor, 64)?;
+        let Some(record) = page.records.iter().find(|record| record.eid == eid) else {
+            return Ok(Vec::new());
+        };
+        let total_size = record.envelope.len() as u32;
+        let offset = request.offset as usize;
+        if offset >= record.envelope.len() {
+            return Ok(Vec::new());
+        }
+        let max_bytes = usize::from(request.max_bytes);
+        let end = offset.saturating_add(max_bytes).min(record.envelope.len());
+        let data = encode_hex(&record.envelope[offset..end]);
+        Ok(vec![ApiMessage::RoomHistoryChunk {
+            chunk: RoomHistoryChunk {
+                request_id: request.request_id,
+                total_size,
+                offset: request.offset,
+                data,
+                last: end == record.envelope.len(),
+            },
+        }])
     }
 
     fn handle_sync_slice(

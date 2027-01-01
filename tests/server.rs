@@ -2816,7 +2816,10 @@ mod tiered_storage {
 
     use ed25519_dalek::SigningKey;
     use toloo::api::ApiMessage;
-    use toloo::api::sync::{RoomChunkRequest, RoomHistoryRequest, decode_raw_chunk_frame};
+    use toloo::api::sync::{
+        RoomChunkRequest, RoomHistoryChunkRequest, RoomHistoryIdsRequest, RoomHistoryRequest,
+        decode_raw_chunk_frame,
+    };
     use toloo::protocol::authority::AuthoritySet;
     use toloo::protocol::envelope::{
         EVENT_HEADER_BYTES, EventHeader, parse_event_envelope_any, sign_depth1,
@@ -3252,6 +3255,69 @@ mod tiered_storage {
             }
         }
         assert_eq!(bytes, old);
+        // Compact IDs-only page and tiny byte-range chunks keep degraded-link
+        // responses small while returning identical envelope bytes.
+        let ids = relay
+            .handle_api(
+                ApiMessage::RoomHistoryIdsRequest {
+                    request: RoomHistoryIdsRequest {
+                        request_id: 80,
+                        room_or_tag: toloo::api::encode_hex(&room),
+                        before_timestamp_ms: None,
+                        limit: 10,
+                    },
+                },
+                hot_ts + 100,
+            )
+            .unwrap();
+        let ids_status = ids
+            .iter()
+            .find_map(|message| match message {
+                ApiMessage::RoomHistoryIdsStatus { status } => Some(status),
+                _ => None,
+            })
+            .expect("ids status");
+        assert_eq!(ids_status.eids.len(), 2);
+        assert_eq!(ids_status.timestamps_ms.len(), 2);
+        assert_eq!(ids_status.timestamps_ms[0], hot_ts);
+        assert_eq!(ids_status.timestamps_ms[1], old_ts);
+        assert!(toloo::api::encode_message(&ids[0]).unwrap().len() < 320);
+        let hot_eid = ids_status.eids[0].clone();
+        let chunk_response = relay
+            .handle_api(
+                ApiMessage::RoomHistoryChunkRequest {
+                    request: RoomHistoryChunkRequest {
+                        request_id: 81,
+                        room_or_tag: toloo::api::encode_hex(&room),
+                        timestamp_ms: hot_ts,
+                        eid: hot_eid,
+                        offset: 0,
+                        max_bytes: 32,
+                    },
+                },
+                hot_ts + 100,
+            )
+            .unwrap();
+        let chunk = chunk_response
+            .iter()
+            .find_map(|message| match message {
+                ApiMessage::RoomHistoryChunk { chunk } => Some(chunk),
+                _ => None,
+            })
+            .expect("chunk response");
+        let chunk_bytes = toloo::api::decode_hex(&chunk.data, "data").unwrap();
+        assert_eq!(chunk.offset, 0);
+        assert_eq!(chunk.total_size as usize, hot.len());
+        assert_eq!(chunk_bytes, hot[..chunk_bytes.len()]);
+        assert!(chunk_bytes.len() <= 32);
+        assert_eq!(chunk.last, chunk_bytes.len() == hot.len());
+        assert!(
+            toloo::api::encode_message(&chunk_response[0])
+                .unwrap()
+                .len()
+                < 250
+        );
+
         let metrics = relay.metrics_snapshot().expect("metrics enabled");
         assert!(metrics.requests >= 2);
         assert!(metrics.zstd_decompress_bytes > 0);

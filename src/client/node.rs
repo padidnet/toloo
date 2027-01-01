@@ -8,8 +8,10 @@ use std::time::{Duration, Instant};
 
 use crate::api::hello::{Hello, local_hello, negotiate};
 use crate::api::message::{ApiMessage, decode_message, encode_message};
-use crate::api::sync::{RoomHistoryRequest, RoomHistoryStatus};
-use crate::api::{API_STREAM_ID, decode_hex};
+use crate::api::sync::{
+    RoomHistoryChunkRequest, RoomHistoryIdsRequest, RoomHistoryRequest, RoomHistoryStatus,
+};
+use crate::api::{API_STREAM_ID, decode_hash32, decode_hex, encode_hex};
 use crate::config::RELEASE_PUBLISHER;
 use crate::protocol::registry::verify_baseline_registry;
 use crate::transport::noise::{
@@ -57,6 +59,22 @@ pub struct RoomHistoryEnvelope {
     pub eid: [u8; 32],
     pub timestamp_ms: u64,
     pub bytes: Vec<u8>,
+}
+
+/// One IDs-only RoomHistory entry returned by a compact probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoomHistoryIdEntry {
+    pub eid: [u8; 32],
+    pub timestamp_ms: u64,
+}
+
+/// One raw-envelope byte range returned by the compact chunk request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomHistoryChunkData {
+    pub total_size: u32,
+    pub offset: u32,
+    pub bytes: Vec<u8>,
+    pub last: bool,
 }
 
 enum NodeTransport {
@@ -435,6 +453,135 @@ impl NodeClient {
         }
         out.sort_by_key(|record| (record.timestamp_ms, record.eid));
         Ok(out)
+    }
+
+    /// Request only EIDs and timestamps for a RoomHistory page. The response
+    /// is intentionally tiny (hex IDs, no envelope data) so identity
+    /// verification and steady-state probes survive severely degraded links.
+    pub fn room_history_ids_before(
+        &mut self,
+        room_id: &[u8; 32],
+        limit: u16,
+        before_timestamp_ms: Option<u64>,
+    ) -> Result<(Vec<RoomHistoryIdEntry>, bool), String> {
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        let started = Instant::now();
+        let stream_hex = encode_hex(room_id);
+        node_log(format!(
+            "[{}] RoomHistoryIds request id={} stream={} limit={} before={:?}",
+            self.transport.label(),
+            request_id,
+            stream_hex,
+            limit,
+            before_timestamp_ms
+        ));
+        self.send_api(&ApiMessage::RoomHistoryIdsRequest {
+            request: RoomHistoryIdsRequest {
+                request_id,
+                room_or_tag: stream_hex.clone(),
+                before_timestamp_ms,
+                limit,
+            },
+        })?;
+        loop {
+            let (header, payload) = self.recv_frame()?;
+            if header.stream_id != API_STREAM_ID {
+                continue;
+            }
+            let message = decode_message(&payload).map_err(|error| error.to_string())?;
+            if let ApiMessage::RoomHistoryIdsStatus { status } = message
+                && status.request_id == request_id
+            {
+                if status.eids.len() != status.timestamps_ms.len() {
+                    return Err("room history ids/timestamps length mismatch".to_owned());
+                }
+                let mut entries = Vec::with_capacity(status.eids.len());
+                for (eid_hex, timestamp_ms) in status.eids.iter().zip(status.timestamps_ms.iter()) {
+                    let eid = decode_hash32(eid_hex, "eid").map_err(|error| error.to_string())?;
+                    entries.push(RoomHistoryIdEntry {
+                        eid,
+                        timestamp_ms: *timestamp_ms,
+                    });
+                }
+                entries.sort_by_key(|entry| (entry.timestamp_ms, entry.eid));
+                node_log(format!(
+                    "[{}] RoomHistoryIds response id={} stream={} records={} more={} ({} ms)",
+                    self.transport.label(),
+                    request_id,
+                    stream_hex,
+                    entries.len(),
+                    status.has_more,
+                    started.elapsed().as_millis()
+                ));
+                return Ok((entries, status.has_more));
+            }
+        }
+    }
+
+    /// Fetch one bounded byte range of a known RoomHistory envelope. Small
+    /// adaptive chunks keep every response inside a single tiny WS message.
+    pub fn room_history_chunk(
+        &mut self,
+        room_id: &[u8; 32],
+        timestamp_ms: u64,
+        eid: &[u8; 32],
+        offset: u32,
+        max_bytes: u16,
+    ) -> Result<RoomHistoryChunkData, String> {
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        let started = Instant::now();
+        let stream_hex = encode_hex(room_id);
+        let eid_hex = encode_hex(eid);
+        node_log(format!(
+            "[{}] RoomHistoryChunk request id={} stream={} eid={} offset={} max={}",
+            self.transport.label(),
+            request_id,
+            stream_hex,
+            &eid_hex[..12],
+            offset,
+            max_bytes
+        ));
+        self.send_api(&ApiMessage::RoomHistoryChunkRequest {
+            request: RoomHistoryChunkRequest {
+                request_id,
+                room_or_tag: stream_hex.clone(),
+                timestamp_ms,
+                eid: eid_hex,
+                offset,
+                max_bytes,
+            },
+        })?;
+        loop {
+            let (header, payload) = self.recv_frame()?;
+            if header.stream_id != API_STREAM_ID {
+                continue;
+            }
+            let message = decode_message(&payload).map_err(|error| error.to_string())?;
+            if let ApiMessage::RoomHistoryChunk { chunk } = message
+                && chunk.request_id == request_id
+            {
+                let bytes = decode_hex(&chunk.data, "room_history_chunk.data")
+                    .map_err(|error| error.to_string())?;
+                node_log(format!(
+                    "[{}] RoomHistoryChunk response id={} total={} offset={} bytes={} last={} ({} ms)",
+                    self.transport.label(),
+                    request_id,
+                    chunk.total_size,
+                    chunk.offset,
+                    bytes.len(),
+                    chunk.last,
+                    started.elapsed().as_millis()
+                ));
+                return Ok(RoomHistoryChunkData {
+                    total_size: chunk.total_size,
+                    offset: chunk.offset,
+                    bytes,
+                    last: chunk.last,
+                });
+            }
+        }
     }
 
     fn send_api(&mut self, message: &ApiMessage) -> Result<(), String> {

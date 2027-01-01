@@ -21,7 +21,7 @@ use crate::client::bootstrap_wire::{
     parse_wire_profile,
 };
 use crate::client::cli::BootstrapTransport;
-use crate::client::node::NodeClient;
+use crate::client::node::{NodeClient, RoomHistoryEnvelope, RoomHistoryIdEntry};
 use crate::protocol::envelope::statement_stream_id;
 use crate::protocol::types::TYPE_IDENTITY;
 use crate::transport::proxy::{ProxyEndpoint, ProxyScheme};
@@ -37,8 +37,12 @@ const FAST_POLL_INTERVAL_MS: u64 = 600;
 const RECOVERY_POLL_INTERVAL_MS: u64 = 900;
 const MIN_REQUEST_TIMEOUT_MS: u64 = 6_000;
 const INITIAL_REQUEST_TIMEOUT_MS: u64 = 12_000;
-const MAX_REQUEST_TIMEOUT_MS: u64 = 20_000;
+const MAX_REQUEST_TIMEOUT_MS: u64 = 60_000;
 const MAX_ADAPTIVE_PAGE_LIMIT: u16 = 8;
+const MIN_CHUNK_BYTES: u16 = 32;
+const MAX_CHUNK_BYTES: u16 = 1024;
+const CHUNK_RAMP_SUCCESSES: u32 = 4;
+const CAP_RECOVERY_SUCCESSES: u32 = 24;
 
 /// Client-side adaptive path controller for response sizing and cadence.
 ///
@@ -59,6 +63,9 @@ pub struct PathTuner {
     failure_count: u32,
     smoothed_latency_ms: u64,
     last_bytes: usize,
+    chunk_bytes: u16,
+    chunk_success_streak: u32,
+    recovery_successes: u32,
 }
 
 impl PathTuner {
@@ -81,6 +88,18 @@ impl PathTuner {
             failure_count: 0,
             smoothed_latency_ms: 0,
             last_bytes: 0,
+            chunk_bytes: MIN_CHUNK_BYTES,
+            chunk_success_streak: 0,
+            recovery_successes: 0,
+        }
+    }
+
+    /// Adaptive raw-envelope chunk size for compact RoomHistory transfers.
+    pub fn chunk_bytes(&self) -> u16 {
+        if self.forced_slow {
+            MIN_CHUNK_BYTES
+        } else {
+            self.chunk_bytes
         }
     }
 
@@ -118,7 +137,7 @@ impl PathTuner {
 
     pub fn parameters(&self) -> String {
         format!(
-            "mode={} page_limit={} max_page_limit={} poll_ms={} timeout_ms={} latency_ms={} successes={} failures={} bytes={}",
+            "mode={} page_limit={} max_page_limit={} chunk_bytes={} poll_ms={} timeout_ms={} latency_ms={} successes={} failures={} bytes={}",
             if self.forced_slow { "slow" } else { "adaptive" },
             self.page_limit(),
             if self.forced_slow {
@@ -126,6 +145,7 @@ impl PathTuner {
             } else {
                 self.max_page_limit
             },
+            self.chunk_bytes(),
             self.poll_interval().as_millis(),
             self.request_timeout().as_millis(),
             self.smoothed_latency_ms,
@@ -183,6 +203,25 @@ impl PathTuner {
         } else {
             RECOVERY_POLL_INTERVAL_MS
         };
+        self.chunk_success_streak = self.chunk_success_streak.saturating_add(1);
+        if self.chunk_success_streak >= CHUNK_RAMP_SUCCESSES {
+            self.chunk_success_streak = 0;
+            self.chunk_bytes = self
+                .chunk_bytes
+                .saturating_mul(2)
+                .clamp(MIN_CHUNK_BYTES, MAX_CHUNK_BYTES);
+        }
+        self.recovery_successes = self.recovery_successes.saturating_add(1);
+        if self.recovery_successes >= CAP_RECOVERY_SUCCESSES
+            && self.max_page_limit < MAX_ADAPTIVE_PAGE_LIMIT
+        {
+            self.max_page_limit = match self.max_page_limit {
+                0 | 1 => 2,
+                2 => 4,
+                _ => 8,
+            };
+            self.recovery_successes = 0;
+        }
         if self.poll_interval_ms <= FAST_POLL_INTERVAL_MS
             && self.smoothed_latency_ms <= 800
             && self.success_streak >= self.ramp_threshold()
@@ -201,6 +240,12 @@ impl PathTuner {
         }
         self.failure_count = self.failure_count.saturating_add(1);
         self.success_streak = 0;
+        self.chunk_success_streak = 0;
+        self.recovery_successes = 0;
+        self.chunk_bytes = self
+            .chunk_bytes
+            .saturating_div(2)
+            .clamp(MIN_CHUNK_BYTES, MAX_CHUNK_BYTES);
         if self.page_limit > 1 {
             self.max_page_limit = match self.page_limit {
                 2 => 1,
@@ -452,16 +497,16 @@ impl Worker {
         let stream = statement_stream_id(identity.public_key, TYPE_IDENTITY);
         let history_started = Instant::now();
         self.log(format!(
-            "[{label}] verifying identity via RoomHistory (stream {})",
+            "[{label}] verifying identity via RoomHistoryIds (stream {})",
             crate::api::encode_hex(&stream)
         ));
-        let history_result = client.room_history(&stream, 1);
+        let history_result = client.room_history_ids_before(&stream, 1, None);
         let history_elapsed = history_started.elapsed().as_millis() as u64;
-        let history = match history_result {
-            Ok(history) => {
-                let bytes: usize = history.iter().map(|record| record.bytes.len()).sum();
+        let entries = match history_result {
+            Ok((entries, _)) => {
+                let bytes = entries.len().saturating_mul(72).saturating_add(96);
                 self.tuner.on_success(history_elapsed, bytes);
-                history
+                entries
             }
             Err(error) => {
                 self.tuner.on_failure();
@@ -469,12 +514,12 @@ impl Worker {
             }
         };
         self.log(format!(
-            "[{label}] identity RoomHistory returned {} records ({} ms, {})",
-            history.len(),
+            "[{label}] identity RoomHistoryIds returned {} records ({} ms, {})",
+            entries.len(),
             history_elapsed,
             self.tuner.parameters()
         ));
-        let accepted = history.iter().any(|record| record.eid == identity_eid);
+        let accepted = entries.iter().any(|entry| entry.eid == identity_eid);
         let profile = WireProfile::from_state(&self.state);
         self.profiles.insert(profile.public_key, profile.clone());
         self.send(BootstrapEvent::Identity {
@@ -619,12 +664,12 @@ impl Worker {
         self.status("Reconnecting", format!("DE relay: {message}"));
     }
 
-    fn history_messages(
+    fn history_ids_probe(
         &mut self,
         stream_id: &[u8; 32],
         limit: u16,
         purpose: &'static str,
-    ) -> Result<(Vec<WireMessage>, Vec<[u8; 32]>), String> {
+    ) -> Result<Vec<RoomHistoryIdEntry>, String> {
         let started = Instant::now();
         let stream_hex = crate::api::encode_hex(stream_id);
         let transport = self
@@ -633,17 +678,181 @@ impl Worker {
             .map(|client| client.transport_label())
             .unwrap_or("none");
         self.log(format!(
-            "[{purpose}] RoomHistory adaptive request stream={stream_hex} total_limit={limit} transport={transport} {}",
+            "[{purpose}] RoomHistoryIds request stream={stream_hex} limit={limit} transport={transport} {}",
             self.tuner.parameters()
         ));
-        let mut records = Vec::new();
+        let timeout = self.tuner.request_timeout();
+        let timeout_error = match self.client.as_mut() {
+            Some(client) => client.set_io_timeout(timeout).err(),
+            None => return Err("not connected".to_owned()),
+        };
+        if let Some(error) = timeout_error {
+            self.log(format!(
+                "[{purpose}] adaptive timeout update failed stream={stream_hex}: {error}"
+            ));
+        }
+        let request_started = Instant::now();
+        let result = {
+            let Some(client) = self.client.as_mut() else {
+                return Err("not connected".to_owned());
+            };
+            client.room_history_ids_before(stream_id, limit, None)
+        };
+        match result {
+            Ok((entries, has_more)) => {
+                let elapsed = request_started.elapsed().as_millis() as u64;
+                let bytes = entries.len().saturating_mul(72).saturating_add(96);
+                self.tuner.on_success(elapsed, bytes);
+                self.log(format!(
+                    "[{purpose}] RoomHistoryIds response stream={stream_hex} records={} more={has_more} elapsed={elapsed}ms {}",
+                    entries.len(),
+                    self.tuner.parameters()
+                ));
+                Ok(entries)
+            }
+            Err(error) => {
+                self.tuner.on_failure();
+                self.log(format!(
+                    "[{purpose}] RoomHistoryIds failed stream={stream_hex} after {}ms: {error}; {}",
+                    started.elapsed().as_millis(),
+                    self.tuner.parameters()
+                ));
+                Err(error)
+            }
+        }
+    }
+
+    fn history_record_bytes(
+        &mut self,
+        stream_id: &[u8; 32],
+        timestamp_ms: u64,
+        eid: &[u8; 32],
+        purpose: &'static str,
+    ) -> Result<Vec<u8>, String> {
+        let eid_hex = crate::api::encode_hex(eid);
+        let mut bytes = Vec::new();
+        let mut offset = 0u32;
+        let mut total_size: Option<u32> = None;
+        loop {
+            if total_size.is_some_and(|total| offset >= total) {
+                break;
+            }
+            let remaining = total_size.map(|total| total.saturating_sub(offset));
+            let desired = u32::from(self.tuner.chunk_bytes());
+            let requested = match remaining {
+                Some(remaining) => desired.min(remaining.max(1)),
+                None => desired,
+            }
+            .min(u32::from(crate::api::MAX_ROOM_HISTORY_CHUNK_BYTES))
+            .max(1) as u16;
+            let timeout = self.tuner.request_timeout();
+            let timeout_error = match self.client.as_mut() {
+                Some(client) => client.set_io_timeout(timeout).err(),
+                None => return Err("not connected".to_owned()),
+            };
+            if let Some(error) = timeout_error {
+                self.log(format!(
+                    "[{purpose}] adaptive timeout update failed eid={} offset={offset}: {error}",
+                    &eid_hex[..12]
+                ));
+            }
+            let request_started = Instant::now();
+            let result = {
+                let Some(client) = self.client.as_mut() else {
+                    return Err("not connected".to_owned());
+                };
+                client.room_history_chunk(stream_id, timestamp_ms, eid, offset, requested)
+            };
+            match result {
+                Ok(chunk) => {
+                    let elapsed = request_started.elapsed().as_millis() as u64;
+                    self.tuner.on_success(elapsed, chunk.bytes.len());
+                    if chunk.offset != offset {
+                        return Err(format!(
+                            "room history chunk offset mismatch: expected {offset}, got {}",
+                            chunk.offset
+                        ));
+                    }
+                    match total_size {
+                        Some(total) if chunk.total_size != total => {
+                            return Err(format!(
+                                "room history total size changed from {total} to {}",
+                                chunk.total_size
+                            ));
+                        }
+                        None => {
+                            if chunk.total_size == 0 {
+                                return Err("room history record has zero size".to_owned());
+                            }
+                            total_size = Some(chunk.total_size);
+                        }
+                        _ => {}
+                    }
+                    if chunk.bytes.is_empty() {
+                        return Err("room history chunk returned no bytes".to_owned());
+                    }
+                    bytes.extend_from_slice(&chunk.bytes);
+                    offset = offset.saturating_add(chunk.bytes.len() as u32);
+                    self.log(format!(
+                        "[{purpose}] chunk eid={} offset={} bytes={} last={} elapsed={elapsed}ms {}",
+                        &eid_hex[..12],
+                        chunk.offset,
+                        chunk.bytes.len(),
+                        chunk.last,
+                        self.tuner.parameters()
+                    ));
+                    if chunk.last || total_size.is_some_and(|total| offset >= total) {
+                        break;
+                    }
+                }
+                Err(error) => {
+                    self.tuner.on_failure();
+                    self.log(format!(
+                        "[{purpose}] chunk failed eid={} offset={offset} max={requested} after {}ms: {error}; {}",
+                        &eid_hex[..12],
+                        request_started.elapsed().as_millis(),
+                        self.tuner.parameters()
+                    ));
+                    return Err(error);
+                }
+            }
+        }
+        if let Some(total) = total_size
+            && bytes.len() != total as usize
+        {
+            return Err(format!(
+                "room history chunk assembly mismatch for eid {}: got {} expected {total}",
+                eid_hex,
+                bytes.len()
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn history_envelopes(
+        &mut self,
+        stream_id: &[u8; 32],
+        limit: u16,
+        purpose: &'static str,
+    ) -> Result<Vec<RoomHistoryEnvelope>, String> {
+        let started = Instant::now();
+        let stream_hex = crate::api::encode_hex(stream_id);
+        let transport = self
+            .client
+            .as_ref()
+            .map(|client| client.transport_label())
+            .unwrap_or("none");
+        self.log(format!(
+            "[{purpose}] RoomHistory compact request stream={stream_hex} total_limit={limit} transport={transport} {}",
+            self.tuner.parameters()
+        ));
+        let mut ids: Vec<RoomHistoryIdEntry> = Vec::new();
         let mut seen = BTreeSet::new();
         let mut cursor: Option<u64> = None;
         let mut pages = 0usize;
-        while pages < usize::from(limit) && records.len() < usize::from(limit) {
-            let remaining = limit.saturating_sub(records.len() as u16).max(1);
+        while pages < usize::from(limit) && ids.len() < usize::from(limit) {
+            let remaining = limit.saturating_sub(ids.len() as u16).max(1);
             let page_size = self.tuner.page_limit().min(remaining).max(1);
-            let request_started = Instant::now();
             let timeout = self.tuner.request_timeout();
             let timeout_error = match self.client.as_mut() {
                 Some(client) => client.set_io_timeout(timeout).err(),
@@ -654,32 +863,33 @@ impl Worker {
                     "[{purpose}] adaptive timeout update failed stream={stream_hex}: {error}"
                 ));
             }
+            let request_started = Instant::now();
             let page_result = {
                 let Some(client) = self.client.as_mut() else {
                     return Err("not connected".to_owned());
                 };
-                client.room_history_before(stream_id, page_size, cursor)
+                client.room_history_ids_before(stream_id, page_size, cursor)
             };
-            let page = match page_result {
-                Ok(page) => {
+            let (page, has_more) = match page_result {
+                Ok((page, has_more)) => {
                     let elapsed = request_started.elapsed().as_millis() as u64;
-                    let bytes: usize = page.iter().map(|record| record.bytes.len()).sum();
+                    let bytes = page.len().saturating_mul(72).saturating_add(96);
                     self.tuner.on_success(elapsed, bytes);
                     self.log(format!(
-                        "[{purpose}] adaptive page {} stream={stream_hex} limit={page_size} records={} bytes={} elapsed={}ms {}",
+                        "[{purpose}] ids page {} stream={} limit={page_size} records={} more={has_more} elapsed={elapsed}ms {}",
                         pages + 1,
+                        stream_hex,
                         page.len(),
-                        bytes,
-                        elapsed,
                         self.tuner.parameters()
                     ));
-                    page
+                    (page, has_more)
                 }
                 Err(error) => {
                     self.tuner.on_failure();
                     self.log(format!(
-                        "[{purpose}] adaptive page {} failed stream={stream_hex} limit={page_size} after {} ms: {error}; backoff {}",
+                        "[{purpose}] ids page {} failed stream={} limit={page_size} after {}ms: {error}; {}",
                         pages + 1,
+                        stream_hex,
                         started.elapsed().as_millis(),
                         self.tuner.parameters()
                     ));
@@ -692,19 +902,16 @@ impl Worker {
             }
             let mut oldest_timestamp = None;
             let mut added = false;
-            for record in page {
-                if oldest_timestamp.is_none_or(|ts: u64| record.timestamp_ms < ts) {
-                    oldest_timestamp = Some(record.timestamp_ms);
+            for entry in page {
+                if oldest_timestamp.is_none_or(|ts: u64| entry.timestamp_ms < ts) {
+                    oldest_timestamp = Some(entry.timestamp_ms);
                 }
-                if seen.insert(record.eid) {
-                    records.push(record);
+                if seen.insert(entry.eid) {
+                    ids.push(entry);
                     added = true;
                 }
             }
-            if !added {
-                break;
-            }
-            if records.len() >= usize::from(limit) {
+            if !added || !has_more || ids.len() >= usize::from(limit) {
                 break;
             }
             match oldest_timestamp {
@@ -714,9 +921,34 @@ impl Worker {
                 _ => break,
             }
         }
-        records.sort_by_key(|record| (record.timestamp_ms, record.eid));
-        let record_count = records.len();
-        let byte_count: usize = records.iter().map(|record| record.bytes.len()).sum();
+        ids.sort_by_key(|entry| (entry.timestamp_ms, entry.eid));
+        let mut envelopes = Vec::with_capacity(ids.len());
+        for entry in ids {
+            let bytes =
+                self.history_record_bytes(stream_id, entry.timestamp_ms, &entry.eid, purpose)?;
+            envelopes.push(RoomHistoryEnvelope {
+                eid: entry.eid,
+                timestamp_ms: entry.timestamp_ms,
+                bytes,
+            });
+        }
+        let record_count = envelopes.len();
+        let byte_count: usize = envelopes.iter().map(|record| record.bytes.len()).sum();
+        self.log(format!(
+            "[{purpose}] RoomHistory compact response stream={stream_hex} records={record_count} pages={pages} bytes={byte_count} elapsed={} ms {}",
+            started.elapsed().as_millis(),
+            self.tuner.parameters()
+        ));
+        Ok(envelopes)
+    }
+
+    fn history_messages(
+        &mut self,
+        stream_id: &[u8; 32],
+        limit: u16,
+        purpose: &'static str,
+    ) -> Result<(Vec<WireMessage>, Vec<[u8; 32]>), String> {
+        let records = self.history_envelopes(stream_id, limit, purpose)?;
         let mut messages = Vec::new();
         let mut eids = Vec::with_capacity(records.len());
         for record in records {
@@ -733,11 +965,6 @@ impl Worker {
             }
         }
         messages.sort_by_key(|message| (message.timestamp_ms, message.eid));
-        self.log(format!(
-            "[{purpose}] RoomHistory adaptive response stream={stream_hex} records={record_count} pages={pages} bytes={byte_count} elapsed={} ms {}",
-            started.elapsed().as_millis(),
-            self.tuner.parameters()
-        ));
         Ok((messages, eids))
     }
 
@@ -765,39 +992,7 @@ impl Worker {
             return Ok(());
         }
         let stream = statement_stream_id(public_key, TYPE_IDENTITY);
-        let started = Instant::now();
-        let result = {
-            let Some(client) = self.client.as_mut() else {
-                return Err("not connected".to_owned());
-            };
-            let _ = client.set_io_timeout(self.tuner.request_timeout());
-            client.room_history(&stream, 1)
-        };
-        let records = match result {
-            Ok(records) => {
-                let elapsed = started.elapsed().as_millis() as u64;
-                let bytes: usize = records.iter().map(|record| record.bytes.len()).sum();
-                self.tuner.on_success(elapsed, bytes);
-                self.log(format!(
-                    "[profile] RoomHistory stream={} records={} elapsed={}ms {}",
-                    crate::api::encode_hex(&stream),
-                    records.len(),
-                    elapsed,
-                    self.tuner.parameters()
-                ));
-                records
-            }
-            Err(error) => {
-                self.tuner.on_failure();
-                self.log(format!(
-                    "[profile] RoomHistory failed stream={} after {}ms: {error}; {}",
-                    crate::api::encode_hex(&stream),
-                    started.elapsed().as_millis(),
-                    self.tuner.parameters()
-                ));
-                return Err(error);
-            }
-        };
+        let records = self.history_envelopes(&stream, 1, "profile")?;
         self.profile_attempts.insert(public_key, Instant::now());
         for record in records.into_iter().rev() {
             match parse_wire_profile(&record.bytes) {
@@ -863,9 +1058,11 @@ impl Worker {
         full_limit: u16,
         purpose: &'static str,
     ) -> Result<(), String> {
-        let (probe_messages, probe_eids) =
-            self.history_messages(&stream_id, HISTORY_PROBE_LIMIT, "probe")?;
-        let latest = probe_eids.last().copied().unwrap_or([0u8; 32]);
+        let probe_entries = self.history_ids_probe(stream_id, HISTORY_PROBE_LIMIT, "probe")?;
+        let latest = probe_entries
+            .last()
+            .map(|entry| entry.eid)
+            .unwrap_or([0u8; 32]);
         if self.seen_streams.contains(&stream_id)
             && self.latest_eids.get(&stream_id) == Some(&latest)
         {
@@ -873,12 +1070,16 @@ impl Worker {
         }
         self.latest_eids.insert(stream_id, latest);
         if full_limit <= HISTORY_PROBE_LIMIT {
+            let (messages, eids) =
+                self.history_messages(stream_id, HISTORY_PROBE_LIMIT, purpose)?;
+            let latest = eids.last().copied().unwrap_or([0u8; 32]);
+            self.latest_eids.insert(stream_id, latest);
             self.log(format!(
                 "[{purpose}] latest changed stream={} records={} -> updating preview",
                 crate::api::encode_hex(&stream_id),
-                probe_messages.len()
+                messages.len()
             ));
-            self.emit_history(stream_id, probe_messages);
+            self.emit_history(stream_id, messages);
             return Ok(());
         }
         self.log(format!(
@@ -948,13 +1149,14 @@ impl Worker {
         self.active_stream = stream_id;
         self.streams.insert(stream_id);
         self.status("Sending", "Waiting for relay history acknowledgement…");
-        match self.history_messages(&stream_id, HISTORY_PROBE_LIMIT, "send-verify") {
-            Ok((_messages, eids)) => {
-                let accepted = eids.contains(&eid);
+        match self.history_ids_probe(&stream_id, HISTORY_PROBE_LIMIT, "send-verify") {
+            Ok(entries) => {
+                let accepted = entries.iter().any(|entry| entry.eid == eid);
                 self.log(format!(
                     "[send] acknowledgement eid={eid_hex} accepted={accepted} latest={}",
-                    eids.last()
-                        .map(|latest| crate::api::encode_hex(latest))
+                    entries
+                        .last()
+                        .map(|latest| crate::api::encode_hex(&latest.eid))
                         .unwrap_or_else(|| "none".to_owned())
                 ));
                 if !accepted {

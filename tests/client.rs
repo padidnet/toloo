@@ -2051,18 +2051,30 @@ mod adaptive_path {
             tuner.on_success(100, 3_000);
         }
         assert_eq!(tuner.page_limit(), 4);
+        assert_eq!(tuner.chunk_bytes(), 512);
         tuner.on_failure();
         assert_eq!(tuner.page_limit(), 1);
+        assert_eq!(tuner.chunk_bytes(), 256);
         assert_eq!(tuner.poll_interval().as_millis(), 1_500);
         assert!(tuner.request_timeout().as_millis() >= 9_000);
+        for _ in 0..4 {
+            tuner.on_success(100, 1_000);
+        }
+        assert_eq!(
+            tuner.page_limit(),
+            1,
+            "learned cap holds immediately after a failure"
+        );
+        assert_eq!(tuner.chunk_bytes(), 512);
         for _ in 0..64 {
             tuner.on_success(100, 1_000);
         }
         assert_eq!(
             tuner.page_limit(),
-            2,
-            "failed larger page size must not be probed again"
+            8,
+            "sustained recovery must restore larger response sizing"
         );
+        assert_eq!(tuner.chunk_bytes(), 1024);
         assert!(tuner.failure_count() == 0);
     }
 
@@ -2073,8 +2085,9 @@ mod adaptive_path {
             tuner.on_success(50, 900);
         }
         assert_eq!(tuner.page_limit(), 1);
+        assert_eq!(tuner.chunk_bytes(), 32);
         assert_eq!(tuner.poll_interval().as_millis(), 1_500);
-        assert_eq!(tuner.request_timeout().as_millis(), 20_000);
+        assert_eq!(tuner.request_timeout().as_millis(), 60_000);
     }
 }
 

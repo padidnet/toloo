@@ -8,7 +8,8 @@ use crate::api::hello::Hello;
 use crate::api::push::{PushAckCursor, PushDeviceRegistration};
 use crate::api::sync::{
     FetchByEidRequest, FetchSeqRangeRequest, GapReset, RawChunkRangeHeader, RawChunkRangeRequest,
-    RefillBatch, RefillBatchAck, RoomChunkHeader, RoomChunkRequest, RoomHistoryRecord,
+    RefillBatch, RefillBatchAck, RoomChunkHeader, RoomChunkRequest, RoomHistoryChunk,
+    RoomHistoryChunkRequest, RoomHistoryIdsRequest, RoomHistoryIdsStatus, RoomHistoryRecord,
     RoomHistoryRequest, RoomHistoryStatus, SyncSliceRecord, SyncSliceRequest, SyncSliceStatus,
 };
 use crate::api::transfer::{MAX_API_CHUNK_BYTES, decode_hex, validate_hash32};
@@ -409,6 +410,18 @@ pub enum ApiMessage {
     RoomHistoryStatus {
         status: RoomHistoryStatus,
     },
+    RoomHistoryIdsRequest {
+        request: RoomHistoryIdsRequest,
+    },
+    RoomHistoryIdsStatus {
+        status: RoomHistoryIdsStatus,
+    },
+    RoomHistoryChunkRequest {
+        request: RoomHistoryChunkRequest,
+    },
+    RoomHistoryChunk {
+        chunk: RoomHistoryChunk,
+    },
     RoomChunkRequest {
         request: RoomChunkRequest,
     },
@@ -458,6 +471,10 @@ impl ApiMessage {
             Self::RoomHistoryRequest { request } => request.validate(),
             Self::RoomHistoryRecord { record } => record.validate(),
             Self::RoomHistoryStatus { status } => status.validate(),
+            Self::RoomHistoryIdsRequest { request } => request.validate(),
+            Self::RoomHistoryIdsStatus { status } => status.validate(),
+            Self::RoomHistoryChunkRequest { request } => request.validate(),
+            Self::RoomHistoryChunk { chunk } => chunk.validate(),
             Self::RoomChunkRequest { request } => request.validate(),
             Self::RoomChunkHeader { header } => header.validate(),
             Self::RawChunkRangeRequest { request } => request.validate(),
@@ -559,6 +576,8 @@ pub fn is_idempotent_flight1_message(message: &ApiMessage) -> bool {
             | ApiMessage::FetchSeqRange { .. }
             | ApiMessage::FetchByEid { .. }
             | ApiMessage::RoomHistoryRequest { .. }
+            | ApiMessage::RoomHistoryIdsRequest { .. }
+            | ApiMessage::RoomHistoryChunkRequest { .. }
     )
 }
 
