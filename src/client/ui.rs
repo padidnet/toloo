@@ -1119,11 +1119,6 @@ impl ChatView {
             .into_any_element()
     }
 
-    fn reload_identities(&mut self, cx: &mut Context<Self>) {
-        self.identities = BootstrapState::list_identities().unwrap_or_default();
-        cx.notify();
-    }
-
     fn set_bootstrap_nav_page(&mut self, page: BootstrapListPage, cx: &mut Context<Self>) {
         self.bootstrap_list_page = page;
         self.menu_open = false;
@@ -1204,7 +1199,7 @@ impl ChatView {
             .filter(|profile| Some(profile.public_key) != self.local_public_key)
             .cloned()
             .collect::<Vec<_>>();
-        contacts.sort_by(|left, right| left.label().cmp(&right.label()));
+        contacts.sort_by_key(|profile| profile.label());
         let mut list = div().flex().flex_col().gap(px(4.));
         if contacts.is_empty() {
             list = list.child(

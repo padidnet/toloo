@@ -91,13 +91,12 @@ impl UpdateStatus {
             }
             | Self::Paused {
                 downloaded, total, ..
-            } => {
-                if *total == 0 {
-                    0
-                } else {
-                    ((*downloaded).min(*total).saturating_mul(100) / *total) as u8
-                }
-            }
+            } => (*downloaded)
+                .min(*total)
+                .saturating_mul(100)
+                .checked_div(*total)
+                .unwrap_or(0)
+                .min(100) as u8,
             Self::Verifying { .. } => 100,
             _ => 0,
         }
