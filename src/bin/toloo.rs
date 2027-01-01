@@ -104,6 +104,10 @@ mod cli {
         }
 
         toloo::client::bootstrap_worker::set_bootstrap_verbose(cli.verbose > 0);
+        toloo::client::bootstrap_worker::set_bootstrap_transport(cli.transport);
+        if cli.verbose > 0 {
+            eprintln!("toloo: transport={}", cli.transport.name());
+        }
         if let Some(proxy_path) = &cli.proxy_list {
             let proxies = toloo::transport::ProxyList::load(proxy_path).map_err(|error| {
                 format!("cannot load proxy list {}: {error}", proxy_path.display())

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 use crate::api::hello::{Hello, local_hello, negotiate};
@@ -24,11 +24,18 @@ use crate::transport::ws::WebSocket;
 use crate::transport::ws_client::WsNoiseClient;
 use crate::transport::ws_codec::ws_path_for;
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+use socket2::{Domain, Protocol, Socket, Type};
+
 /// Transport stream ID used for raw envelope submission (not API stream 0).
 pub const ENVELOPE_STREAM_ID: u16 = 1;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
-const IO_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(25);
+const IO_TIMEOUT: Duration = Duration::from_secs(25);
+/// Advertised TCP MSS for direct relay connections. Keeps TLS certificates
+/// and RoomHistory responses below common tunnel/PPPoE path MTUs.
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+const DEFAULT_TCP_MSS: u16 = 1200;
 
 /// One assembled envelope returned by a RoomHistory request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,10 +122,11 @@ impl NodeClient {
         let init = write_init_packet_with_payload(&relay.stealth, &mut handshake, device_id, &[])
             .map_err(|error| format!("noise first flight: {error}"))?;
         let mask = tcp_length_mask(&relay.stealth);
-        write_tcp_packet(&mut stream, &init, mask)
-            .map_err(|error| format!("handshake send: {}", io_message(&error)))?;
+        write_tcp_packet(&mut stream, &init, mask).map_err(|error| {
+            format!("handshake send: {}", io_message(&error, HANDSHAKE_TIMEOUT))
+        })?;
         let response = read_tcp_packet(&mut stream, mask)
-            .map_err(|error| format!("handshake read: {}", io_message(&error)))?
+            .map_err(|error| format!("handshake read: {}", io_message(&error, HANDSHAKE_TIMEOUT)))?
             .ok_or_else(|| "relay closed connection during handshake".to_owned())?;
         read_response_packet(&relay.stealth, &mut handshake, &response)
             .map_err(|error| format!("noise response: {error}"))?;
@@ -185,11 +193,20 @@ impl NodeClient {
             .map_err(|error| format!("websocket timeout: {error}"))?;
         ws.set_write_timeout(Some(HANDSHAKE_TIMEOUT))
             .map_err(|error| format!("websocket timeout: {error}"))?;
-        ws.send_binary(&first)
-            .map_err(|error| format!("websocket send handshake: {}", io_message(&error)))?;
+        ws.send_binary(&first).map_err(|error| {
+            format!(
+                "websocket send handshake: {}",
+                io_message(&error, HANDSHAKE_TIMEOUT)
+            )
+        })?;
         let response = ws
             .recv_binary()
-            .map_err(|error| format!("websocket read handshake: {}", io_message(&error)))?
+            .map_err(|error| {
+                format!(
+                    "websocket read handshake: {}",
+                    io_message(&error, HANDSHAKE_TIMEOUT)
+                )
+            })?
             .ok_or_else(|| "websocket closed during handshake".to_owned())?;
         session
             .accept_handshake_response(&response)
@@ -361,8 +378,9 @@ impl NodeClient {
                     payload,
                     &mut local_buffer,
                 ) {
-                    Ok(packet) => write_tcp_packet(stream, packet, *tcp_mask)
-                        .map_err(|error| format!("frame write: {}", io_message(&error))),
+                    Ok(packet) => write_tcp_packet(stream, packet, *tcp_mask).map_err(|error| {
+                        format!("frame write: {}", io_message(&error, IO_TIMEOUT))
+                    }),
                     Err(error) => Err(format!("frame seal: {error}")),
                 };
                 *buffer = local_buffer;
@@ -373,7 +391,7 @@ impl NodeClient {
                     .seal_frame(frame_type, stream_id, payload)
                     .map_err(|error| format!("ws frame seal: {error}"))?;
                 ws.send_binary(&encrypted)
-                    .map_err(|error| format!("ws frame write: {}", io_message(&error)))
+                    .map_err(|error| format!("ws frame write: {}", io_message(&error, IO_TIMEOUT)))
             }
         }
     }
@@ -393,7 +411,7 @@ impl NodeClient {
                 ..
             } => loop {
                 let packet = read_tcp_packet(stream, *tcp_mask)
-                    .map_err(|error| format!("frame read: {}", io_message(&error)))?
+                    .map_err(|error| format!("frame read: {}", io_message(&error, IO_TIMEOUT)))?
                     .ok_or_else(|| "relay closed connection".to_owned())?;
                 let (header, payload) =
                     read_data_packet_with_cipher(stealth, *cipher, transport, &packet)
@@ -405,7 +423,7 @@ impl NodeClient {
             NodeTransport::WebSocket { ws, session } => loop {
                 let message = ws
                     .recv_binary()
-                    .map_err(|error| format!("ws frame read: {}", io_message(&error)))?
+                    .map_err(|error| format!("ws frame read: {}", io_message(&error, IO_TIMEOUT)))?
                     .ok_or_else(|| "relay closed connection".to_owned())?;
                 let frames = session
                     .open_message(&message)
@@ -448,13 +466,62 @@ fn parse_authority(authority: &str, default_port: u16) -> Result<(String, u16), 
     }
 }
 
-fn io_message(error: &io::Error) -> String {
+fn io_message(error: &io::Error, timeout: Duration) -> String {
     match error.kind() {
         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
-            format!("timed out after {}s ({error})", IO_TIMEOUT.as_secs())
+            format!("timed out after {}s ({error})", timeout.as_secs())
         }
         _ => error.to_string(),
     }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+fn configured_tcp_mss() -> Option<u16> {
+    let mss = match std::env::var("TOLOO_TCP_MSS") {
+        Ok(value) => value.trim().parse::<u16>().ok()?,
+        Err(_) => DEFAULT_TCP_MSS,
+    };
+    if mss == 0 { None } else { Some(mss.max(536)) }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+fn connect_addr(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    apply_tcp_maxseg(&socket);
+    socket.connect_timeout(&addr.into(), timeout)?;
+    Ok(socket.into())
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+fn apply_tcp_maxseg(socket: &Socket) {
+    use std::os::unix::io::AsRawFd;
+    let Some(mss) = configured_tcp_mss() else {
+        return;
+    };
+    let value = libc::c_int::from(mss);
+    let _ = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_MAXSEG,
+            (&value as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+}
+
+#[cfg(all(
+    not(unix),
+    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+))]
+fn apply_tcp_maxseg(_socket: &Socket) {}
+
+#[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+fn connect_addr(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    TcpStream::connect_timeout(&addr, timeout)
 }
 
 fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
@@ -463,10 +530,13 @@ fn connect_tcp(host: &str, port: u16) -> Result<TcpStream, String> {
         .map_err(|error| format!("cannot resolve relay {host}:{port}: {error}"))?;
     let mut last_error = None;
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+        match connect_addr(addr, CONNECT_TIMEOUT) {
             Ok(stream) => return Ok(stream),
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
-                last_error = Some(format!("connect to {addr} timed out"));
+                last_error = Some(format!(
+                    "connect to {addr} timed out after {}s",
+                    CONNECT_TIMEOUT.as_secs()
+                ));
             }
             Err(error) => {
                 last_error = Some(format!("connect to {addr} failed: {error}"));

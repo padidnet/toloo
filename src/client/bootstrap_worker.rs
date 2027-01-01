@@ -20,6 +20,7 @@ use crate::client::bootstrap_wire::{
     WireMessage, WireProfile, build_identity_envelope, build_message_envelope, parse_wire_message,
     parse_wire_profile,
 };
+use crate::client::cli::BootstrapTransport;
 use crate::client::node::NodeClient;
 use crate::protocol::envelope::statement_stream_id;
 use crate::protocol::types::TYPE_IDENTITY;
@@ -37,10 +38,25 @@ type HistorySignature = ([u8; 32], u64, usize);
 
 static VERBOSE: AtomicBool = AtomicBool::new(false);
 static PROXY_ENDPOINTS: RwLock<Vec<ProxyEndpoint>> = RwLock::new(Vec::new());
+static TRANSPORT: RwLock<BootstrapTransport> = RwLock::new(BootstrapTransport::Auto);
 
 /// Enable verbose bootstrap transport diagnostics from the CLI.
 pub fn set_bootstrap_verbose(enabled: bool) {
     VERBOSE.store(enabled, Ordering::Relaxed);
+}
+
+/// Force a specific bootstrap transport (or `Auto` to try all in order).
+pub fn set_bootstrap_transport(transport: BootstrapTransport) {
+    if let Ok(mut guard) = TRANSPORT.write() {
+        *guard = transport;
+    }
+}
+
+fn selected_transport() -> BootstrapTransport {
+    TRANSPORT
+        .read()
+        .map(|guard| *guard)
+        .unwrap_or(BootstrapTransport::Auto)
 }
 
 /// Install configured `--proxy-list` endpoints for bootstrap dialing.
@@ -84,6 +100,15 @@ impl ConnectAttempt {
                 endpoint.port
             ),
             Self::Native => format!("native-tcp {BOOTSTRAP_RELAY_HOST}:{BOOTSTRAP_RELAY_PORT}"),
+        }
+    }
+
+    fn kind(&self) -> BootstrapTransport {
+        match self {
+            Self::WebSocket { base } if base.starts_with("wss://") => BootstrapTransport::Wss,
+            Self::WebSocket { .. } => BootstrapTransport::Ws,
+            Self::Proxy { .. } => BootstrapTransport::Proxy,
+            Self::Native => BootstrapTransport::Native,
         }
     }
 }
@@ -269,6 +294,10 @@ impl Worker {
             .unwrap_or_else(|| BOOTSTRAP_RELAY_WS_URL.to_owned());
         attempts.push(ConnectAttempt::WebSocket { base: ws_base });
         attempts.push(ConnectAttempt::Native);
+        let selected = selected_transport();
+        if selected != BootstrapTransport::Auto {
+            attempts.retain(|attempt| attempt.kind() == selected);
+        }
         attempts
     }
 

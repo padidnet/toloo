@@ -19,6 +19,7 @@ Options:
   --mock                 Launch with the deterministic offline mock corpus
   --data-dir <path>      Override the data directory (default: XDG data dir/toloo)
   --proxy-list <path>    Multi-proxy list (direct/socks5/socks5h/http)
+  --transport <mode>     auto | proxy | wss | ws | native (default: auto)
   -v, --verbose          Increase diagnostic logging (repeatable: -vv, -vvv)
   -V, --version          Print version and exit
   -h, --help             Show this help message and exit
@@ -77,6 +78,40 @@ pub enum ClientCommand {
     Paths,
 }
 
+/// Forced bootstrap transport selection from `--transport`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BootstrapTransport {
+    #[default]
+    Auto,
+    Proxy,
+    Wss,
+    Ws,
+    Native,
+}
+
+impl BootstrapTransport {
+    pub fn parse(value: &str) -> Result<Self, CliError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "proxy" => Ok(Self::Proxy),
+            "wss" => Ok(Self::Wss),
+            "ws" => Ok(Self::Ws),
+            "native" => Ok(Self::Native),
+            _ => Err(CliError::InvalidValue("--transport")),
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Proxy => "proxy",
+            Self::Wss => "wss",
+            Self::Ws => "ws",
+            Self::Native => "native",
+        }
+    }
+}
+
 /// Fully parsed client invocation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClientCli {
@@ -85,6 +120,7 @@ pub struct ClientCli {
     pub verbose: u8,
     pub data_dir: Option<PathBuf>,
     pub proxy_list: Option<PathBuf>,
+    pub transport: BootstrapTransport,
 }
 
 impl ClientCli {
@@ -105,6 +141,11 @@ impl ClientCli {
             }
             if let Some(value) = arg.strip_prefix("--proxy-list=") {
                 set_proxy_list(&mut cli, value)?;
+                index += 1;
+                continue;
+            }
+            if let Some(value) = arg.strip_prefix("--transport=") {
+                cli.transport = BootstrapTransport::parse(value)?;
                 index += 1;
                 continue;
             }
@@ -136,6 +177,13 @@ impl ClientCli {
                         return Err(CliError::MissingValue("--proxy-list"));
                     };
                     set_proxy_list(&mut cli, value)?;
+                }
+                "--transport" => {
+                    index += 1;
+                    let Some(value) = args.get(index) else {
+                        return Err(CliError::MissingValue("--transport"));
+                    };
+                    cli.transport = BootstrapTransport::parse(value)?;
                 }
                 other
                     if other.starts_with('-')

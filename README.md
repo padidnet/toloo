@@ -176,15 +176,19 @@ and private-chat support:
   then a TLS Noise-over-WebSocket ingress (`wss://netblocks-radar.com` on port
   443 with certificate/SNI validation, connected to the pinned DE relay IP),
   then plaintext WebSocket (`ws://138.199.236.120` port 80), then native
-  Stealth TCP on port 55501. On timeout/disconnect the client rotates to the
-  next transport and shortens per-request I/O timeout to 15s. The UI only
-  reports `Online` after the identity envelope and active `RoomHistory`
-  round-trip succeed. WebSocket binary messages distinguish coalesced frame
-  batches from single encrypted frames by validating the batch structure, so a
-  random single frame beginning with `0xFE` is no longer dropped. `--verbose`
-  logs each transport attempt, handshake stage, request timeout, and reconnect
-  error; `--proxy-list` can route through a local Trojan/SOCKS or HTTP proxy
-  when direct traffic is filtered.
+  Stealth TCP on port 55501. Direct connections clamp the advertised TCP MSS
+  to 1200 bytes by default (override with `TOLOO_TCP_MSS=<bytes>`, `0`
+  disables) so TLS certificates and RoomHistory responses fit reduced-MTU
+  paths, and handshake/I/O timeouts are 25s for lossy links. On disconnect the
+  client rotates to the next transport. Use `--transport auto|proxy|wss|ws|native`
+  to force a specific path. The UI only reports `Online` after the identity
+  envelope and active `RoomHistory` round-trip succeed. WebSocket binary
+  messages distinguish coalesced frame batches from single encrypted frames by
+  validating the batch structure, so a random single frame beginning with
+  `0xFE` is no longer dropped. `--verbose` logs each transport attempt,
+  handshake stage, request timeout, and reconnect error; `--proxy-list` can
+  route through a local Trojan/SOCKS or HTTP proxy when direct traffic is
+  filtered.
 
 The DE relay was provisioned with `/opt/toloo-test/toloo-server` as a systemd
 service `toloo-test.service`, persistent state under `/var/lib/toloo-test`, and
@@ -363,18 +367,18 @@ Release gates in `tests/performance.rs` fail if average scroll frames exceed 4 m
 Pushing a `v*` tag runs `.github/workflows/release.yml`. The workflow builds and packages release binaries for Linux x86_64, Android arm64 (test-signed APK), iOS arm64 (unsigned IPA), macOS x86_64 (runs on Apple Silicon via Rosetta 2), and Windows x86_64. As soon as the Linux build finishes, `publish-linux` creates (or updates) the GitHub release with the Linux archive and generated release notes, and the `sync-arch-package` job immediately updates the Arch package. Android publishes its unsigned APK to the same release; iOS, macOS, and Windows run in parallel as best-effort extras. If an extra fails or gets cancelled due to runner pressure, the Linux release and Arch package still complete:
 
 ```bash
-git tag v0.5.8
-git push origin v0.5.8
+git tag v0.5.9
+git push origin v0.5.9
 ```
 
-Expected assets for `v0.5.8`: `toloo-v0.5.8-linux-x86_64.tar.gz`, `toloo-v0.5.8-android-arm64.apk`, `toloo-v0.5.8-ios-arm64-unsigned.ipa`, `toloo-v0.5.8-macos-x86_64.tar.gz`, `toloo-v0.5.8-windows-x86_64.zip`, and the static `toloo-server-v0.5.8-linux-x86_64-musl.tar.gz`.
+Expected assets for `v0.5.9`: `toloo-v0.5.9-linux-x86_64.tar.gz`, `toloo-v0.5.9-android-arm64.apk`, `toloo-v0.5.9-ios-arm64-unsigned.ipa`, `toloo-v0.5.9-macos-x86_64.tar.gz`, `toloo-v0.5.9-windows-x86_64.zip`, and the static `toloo-server-v0.5.9-linux-x86_64-musl.tar.gz`.
 
 Manual releases can be started from the Actions tab (`Release` → `Run workflow`) or with `gh`. The `tag` input is created automatically by GitHub if it does not exist, and individual targets can be enabled or disabled:
 
 ```bash
-# Linux + Android test release: creates v0.5.8, publishes both artifacts and updates Arch package
+# Linux + Android test release: creates v0.5.9, publishes both artifacts and updates Arch package
 gh workflow run release.yml \
-  -f tag=v0.5.8 -f linux=true -f android=true -f ios=true \
+  -f tag=v0.5.9 -f linux=true -f android=true -f ios=true \
   -f macos=false -f windows=false -f server=true
 ```
 

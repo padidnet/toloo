@@ -1688,6 +1688,21 @@ fn proxy_list_cli_flag_parses_and_validates_values() {
     assert!(toloo::client::cli::ClientCli::parse(["--proxy-list=".to_owned()]).is_err());
 }
 
+#[test]
+fn transport_cli_flag_parses_and_validates_values() {
+    use toloo::client::cli::{BootstrapTransport, ClientCli};
+    assert_eq!(
+        ClientCli::parse(Vec::<String>::new()).unwrap().transport,
+        BootstrapTransport::Auto
+    );
+    let native = ClientCli::parse(["--transport".to_owned(), "native".to_owned()]).unwrap();
+    assert_eq!(native.transport, BootstrapTransport::Native);
+    let inline = ClientCli::parse(["--transport=wss".to_owned()]).unwrap();
+    assert_eq!(inline.transport, BootstrapTransport::Wss);
+    assert!(ClientCli::parse(["--transport".to_owned()]).is_err());
+    assert!(ClientCli::parse(["--transport=bogus".to_owned()]).is_err());
+}
+
 mod chunk_resume {
     use toloo::api::sync::{RawChunkFrameHeader, decode_raw_chunk_frame, encode_raw_chunk_frame};
     use toloo::client::chunk::{ChunkPartWriter, ChunkResumeError, decode_verified_chunk};

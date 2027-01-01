@@ -8168,7 +8168,7 @@ dependencies = [
 
 [[package]]
 name = "toloo"
-version = "0.5.8"
+version = "0.5.9"
 dependencies = [
  "android-activity",
  "android_logger",
@@ -8194,6 +8194,7 @@ dependencies = [
  "serde",
  "serde_json",
  "snow",
+ "socket2",
  "wasm-bindgen",
  "x25519-dalek",
  "zerocopy",
