@@ -214,6 +214,14 @@ and private-chat support:
   bootstrap chat identity synchronized with the CLI identity in `toloo.redb`
   (an existing `bootstrap_identity.txt` is preserved and used as the identity
   of record).
+- Bootstrap conversations are **local-first**: signed envelopes, resolved
+  profiles, private-chat mappings, and the outbox are persisted per identity in
+  `bootstrap_cache_<pubkey>.json`. The UI paints cached history, previews, and
+  pending/failed outbox bubbles immediately on launch, before any network
+  fetch completes. Failed sends stay in the outbox across restarts with
+  **Retry** and **Cancel** actions; retries reuse the exact signed envelope/EID
+  so an already-delivered message cannot be duplicated. Pending sends
+  interrupted by shutdown become failed outbox entries on the next launch.
 - Transport dialing tries configured `--proxy-list` SOCKS5/HTTP endpoints,
   then on desktop the built-in real-OpenSSH tunnel: it spawns
   `ssh -N -L 127.0.0.1:<ephemeral>:127.0.0.1:55502` to the o3 relay on port 22
@@ -485,18 +493,18 @@ release and shows a reactive update badge and Settings/Updates panel:
 Pushing a `v*` tag runs `.github/workflows/release.yml`. The workflow builds and packages release binaries for Linux x86_64, Android arm64 (test-signed APK), iOS arm64 (unsigned IPA), macOS x86_64 (runs on Apple Silicon via Rosetta 2), and Windows x86_64. As soon as the Linux build finishes, `publish-linux` creates (or updates) the GitHub release with the Linux archive and generated release notes, and the `sync-arch-package` job immediately updates the Arch package. Android publishes its unsigned APK to the same release; iOS, macOS, and Windows run in parallel as best-effort extras. If an extra fails or gets cancelled due to runner pressure, the Linux release and Arch package still complete:
 
 ```bash
-git tag v0.7.8
-git push origin v0.7.8
+git tag v0.7.9
+git push origin v0.7.9
 ```
 
-Expected assets for `v0.7.8`: `toloo-v0.7.8-linux-x86_64.tar.gz`, `toloo-v0.7.8-android-arm64.apk`, `toloo-v0.7.8-ios-arm64-unsigned.ipa`, `toloo-v0.7.8-macos-x86_64.tar.gz`, `toloo-v0.7.8-windows-x86_64.zip`, the static `toloo-server-v0.7.8-linux-x86_64-musl.tar.gz`, plus the signed `release-head.json` and `release-head.sig` update metadata.
+Expected assets for `v0.7.9`: `toloo-v0.7.9-linux-x86_64.tar.gz`, `toloo-v0.7.9-android-arm64.apk`, `toloo-v0.7.9-ios-arm64-unsigned.ipa`, `toloo-v0.7.9-macos-x86_64.tar.gz`, `toloo-v0.7.9-windows-x86_64.zip`, the static `toloo-server-v0.7.9-linux-x86_64-musl.tar.gz`, plus the signed `release-head.json` and `release-head.sig` update metadata.
 
 Manual releases can be started from the Actions tab (`Release` → `Run workflow`) or with `gh`. The `tag` input is created automatically by GitHub if it does not exist, and individual targets can be enabled or disabled:
 
 ```bash
-# Linux + Android test release: creates v0.7.8, publishes both artifacts and updates Arch package
+# Linux + Android test release: creates v0.7.9, publishes both artifacts and updates Arch package
 gh workflow run release.yml \
-  -f tag=v0.7.8 -f linux=true -f android=true -f ios=true \
+  -f tag=v0.7.9 -f linux=true -f android=true -f ios=true \
   -f macos=false -f windows=false -f server=true
 ```
 

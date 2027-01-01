@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::bootstrap::{
     BOOTSTRAP_CHANNELS, BOOTSTRAP_RELAY_HOST, BOOTSTRAP_RELAY_PORT, BOOTSTRAP_RELAY_SSH_PORT,
@@ -17,8 +17,7 @@ use crate::bootstrap::{
 };
 use crate::client::bootstrap_state::BootstrapState;
 use crate::client::bootstrap_wire::{
-    WireMessage, WireProfile, build_identity_envelope, build_message_envelope, parse_wire_message,
-    parse_wire_profile,
+    WireMessage, WireProfile, build_identity_envelope, parse_wire_message, parse_wire_profile,
 };
 use crate::client::cli::BootstrapTransport;
 use crate::client::node::{NodeClient, RoomHistoryEnvelope, RoomHistoryIdEntry};
@@ -397,11 +396,23 @@ impl ConnectAttempt {
 /// Commands sent from the GPUI view to the bootstrap network worker.
 #[derive(Clone, Debug)]
 pub enum BootstrapCommand {
-    SetActive { stream_id: [u8; 32] },
-    Subscribe { stream_id: [u8; 32] },
-    SendMessage { stream_id: [u8; 32], text: String },
-    FetchProfile { public_key: [u8; 32] },
-    ReloadIdentity { initial_stream: [u8; 32] },
+    SetActive {
+        stream_id: [u8; 32],
+    },
+    Subscribe {
+        stream_id: [u8; 32],
+    },
+    SendMessage {
+        stream_id: [u8; 32],
+        eid: [u8; 32],
+        envelope: Vec<u8>,
+    },
+    FetchProfile {
+        public_key: [u8; 32],
+    },
+    ReloadIdentity {
+        initial_stream: [u8; 32],
+    },
 }
 
 /// Events sent from the bootstrap network worker back to the GPUI view.
@@ -1176,22 +1187,17 @@ impl Worker {
         Ok(())
     }
 
-    fn send_and_emit(&mut self, stream_id: [u8; 32], text: String) {
+    fn send_and_emit(&mut self, stream_id: [u8; 32], eid: [u8; 32], envelope: Vec<u8>) {
         if let Err(error) = self.ensure_connected() {
-            self.error(format!("connect failed: {error}"));
+            let message = format!("connect failed: {error}");
+            self.send(BootstrapEvent::SendFailed {
+                stream_id,
+                eid,
+                error: message.clone(),
+            });
+            self.error(message);
             return;
         }
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        let (envelope, eid) = match build_message_envelope(&self.state, stream_id, &text, now_ms) {
-            Ok(value) => value,
-            Err(error) => {
-                self.error(format!("build message failed: {error}"));
-                return;
-            }
-        };
         let eid_hex = crate::api::encode_hex(&eid);
         let stream_hex = crate::api::encode_hex(&stream_id);
         let send_started = Instant::now();
@@ -1204,13 +1210,12 @@ impl Worker {
             "[send] sending signed envelope eid={eid_hex} stream={stream_hex} bytes={} transport={transport}",
             envelope.len()
         ));
-        let send_result = {
-            let Some(client) = self.client.as_mut() else {
-                self.error("not connected");
-                return;
-            };
-            let _ = client.set_io_timeout(self.tuner.request_timeout());
-            client.send_envelope(&envelope)
+        let send_result = match self.client.as_mut() {
+            Some(client) => {
+                let _ = client.set_io_timeout(self.tuner.request_timeout());
+                client.send_envelope(&envelope)
+            }
+            None => Err("not connected".to_owned()),
         };
         if let Err(error) = send_result {
             self.log(format!(
@@ -1242,21 +1247,20 @@ impl Worker {
                         .map(|latest| crate::api::encode_hex(&latest.eid))
                         .unwrap_or_else(|| "none".to_owned())
                 ));
-                if !accepted {
+                if accepted {
+                    self.send(BootstrapEvent::Sent {
+                        stream_id,
+                        eid,
+                        accepted: true,
+                        messages: Vec::new(),
+                    });
+                } else {
                     self.send(BootstrapEvent::SendFailed {
                         stream_id,
                         eid,
                         error: "relay history did not contain the sent message".to_owned(),
                     });
                 }
-                // Do not update latest_eids here: the next active probe will
-                // fetch the full page and replace the optimistic gray bubble.
-                self.send(BootstrapEvent::Sent {
-                    stream_id,
-                    eid,
-                    accepted,
-                    messages: Vec::new(),
-                });
             }
             Err(error) => {
                 self.log(format!(
@@ -1293,8 +1297,12 @@ impl Worker {
                     self.last_background_poll = Instant::now() - self.tuner.poll_interval();
                 }
             }
-            BootstrapCommand::SendMessage { stream_id, text } => {
-                self.send_and_emit(stream_id, text);
+            BootstrapCommand::SendMessage {
+                stream_id,
+                eid,
+                envelope,
+            } => {
+                self.send_and_emit(stream_id, eid, envelope);
             }
             BootstrapCommand::FetchProfile { public_key } => {
                 if let Err(error) = self.ensure_connected() {

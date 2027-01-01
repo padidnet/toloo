@@ -29,14 +29,17 @@ use gpui_kit::{
 
 use crate::api::sparks::{EARNED_HOLD_MS, SparksError, SparksWalletDelta, SparksWalletSnapshot};
 use crate::bootstrap::{
-    BOOTSTRAP_CHANNELS, BOOTSTRAP_RELAY_HOST, BOOTSTRAP_RELAY_PORT, BOOTSTRAP_ROOMS,
-    private_stream_id, room_for_thread, thread_pin_rank, thread_range_for_room,
+    BOOTSTRAP_CHANNELS, BOOTSTRAP_RELAY_HOST, BOOTSTRAP_ROOMS, private_stream_id, room_for_thread,
+    thread_pin_rank, thread_range_for_room,
 };
 use crate::client::avatar::{Identicon, identicon, identicon_key_for_label};
 use crate::client::badges::{AFFILIATE_MINI_BADGE_SVG, badge_color, badge_svg};
 use crate::client::bidi::{first_strong_direction, is_single_emoji};
+use crate::client::bootstrap_cache::{BootstrapCache, OutboxEntry, OutboxStatus};
 use crate::client::bootstrap_state::{BootstrapPrefs, BootstrapState, IdentitySummary};
-use crate::client::bootstrap_wire::{WireMessage, WireProfile};
+use crate::client::bootstrap_wire::{
+    WireMessage, WireProfile, build_message_envelope, normalize_text, parse_wire_message,
+};
 use crate::client::bootstrap_worker::{BootstrapCommand, BootstrapEvent, spawn_bootstrap_worker};
 use crate::client::data::{Message, MessageMedia, initial_of};
 use crate::client::media::ThumbhashCache;
@@ -64,6 +67,10 @@ const COMPOSER_MAX_ROWS_DESKTOP: usize = 12;
 const COMPOSER_MAX_ROWS_MOBILE: usize = 6;
 const SEND_ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 12 3.269 3.125A59.769 59.769 0 0 1 21.485 12 59.768 59.768 0 0 1 3.27 20.875L5.999 12Zm0 0h7.5"/></svg>"#;
 const BACK_ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.8" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M15.75 19.5 8.25 12l7.5-7.5"/></svg>"#;
+const CHAT_ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.7" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M8.625 12a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm3.75 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0Zm3.75 0a.375.375 0 1 1-.75 0 .375.375 0 0 1 .75 0ZM21 12c0 4.556-4.03 8.25-9 8.25a9.764 9.764 0 0 1-2.555-.337A5.972 5.972 0 0 1 5.41 20.97a5.969 5.969 0 0 1-.474-.065 4.48 4.48 0 0 0 .978-2.025c.09-.457-.133-.901-.467-1.226C3.93 16.178 3 14.189 3 12c0-4.556 4.03-8.25 9-8.25s9 3.694 9 8.25Z"/></svg>"#;
+const CONTACTS_ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.7" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M15 19.128a9.38 9.38 0 0 0 2.625.372 9.337 9.337 0 0 0 4.121-.952 4.125 4.125 0 0 0-7.533-2.493M15 19.128v-.003c0-1.113-.285-2.16-.786-3.07M15 19.128v.106A12.318 12.318 0 0 1 8.624 21c-2.331 0-4.512-.645-6.374-1.766l-.001-.109a6.375 6.375 0 0 1 11.964-3.07M12 6.375a3.375 3.375 0 1 1-6.75 0 3.375 3.375 0 0 1 6.75 0Zm8.25 2.25a2.625 2.625 0 1 1-5.25 0 2.625 2.625 0 0 1 5.25 0Z"/></svg>"#;
+const SETTINGS_ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.7" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M10.5 6h9.75M10.5 6a1.5 1.5 0 1 1-3 0m3 0a1.5 1.5 0 1 0-3 0M3.75 6H7.5m3 12h9.75m-9.75 0a1.5 1.5 0 0 1-3 0m3 0a1.5 1.5 0 0 0-3 0m-3.75 0H7.5m3-6h9.75m-9.75 0a1.5 1.5 0 0 1-3 0m3 0a1.5 1.5 0 0 0-3 0m-3.75 0H7.5"/></svg>"#;
+const PROFILE_ICON_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.7" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M15.75 6a3.75 3.75 0 1 1-7.5 0 3.75 3.75 0 0 1 7.5 0ZM4.501 20.118a7.5 7.5 0 0 1 14.998 0A17.933 17.933 0 0 1 12 21.75c-2.676 0-5.216-.584-7.499-1.632Z"/></svg>"#;
 const MOCK_SPARKS_SUBJECT: [u8; 32] = [0x24; 32];
 const MOCK_SERVER_TIME_MS: u64 = 1_800_000_000_000;
 const MOCK_CUSTOM_AUTHORITY_KEY: [u8; 32] = [0x5A; 32];
@@ -134,6 +141,7 @@ pub struct ChatView {
     authority_warning: Option<String>,
     show_mock_status: bool,
     bootstrap_mode: bool,
+    bootstrap_state: Option<BootstrapState>,
     bootstrap_commands: Option<Sender<BootstrapCommand>>,
     bootstrap_active_room: usize,
     bootstrap_active_stream: [u8; 32],
@@ -157,6 +165,8 @@ pub struct ChatView {
     relay_detail: SharedString,
     identity_label: SharedString,
     local_public_key: Option<[u8; 32]>,
+    outbox: BTreeMap<u64, OutboxEntry>,
+    next_outbox_id: u64,
     compact_layout: bool,
     mobile_sidebar_open: bool,
     menu_open: bool,
@@ -189,6 +199,45 @@ impl ChatView {
         options: ClientOptions,
     ) -> Self {
         let bootstrap_mode = options.bootstrap && !options.mock;
+        let bootstrap_state = if bootstrap_mode {
+            BootstrapState::load_or_create().ok()
+        } else {
+            None
+        };
+        let bootstrap_cache = bootstrap_state
+            .as_ref()
+            .map(|state| BootstrapCache::load(&state.public_key_hex()))
+            .unwrap_or_default();
+        let bootstrap_local_public_key = bootstrap_state
+            .as_ref()
+            .map(|state| state.identity().public_key);
+        let mut initial_outbox = BTreeMap::new();
+        let mut next_outbox_id = bootstrap_cache.next_outbox_id.max(1);
+        for entry in &bootstrap_cache.outbox {
+            next_outbox_id = next_outbox_id.max(entry.id.saturating_add(1));
+            initial_outbox.insert(entry.id, entry.clone());
+        }
+        let initial_identity_label = if bootstrap_mode {
+            bootstrap_state
+                .as_ref()
+                .map(|state| format!("@{} · local identity", state.handle))
+                .unwrap_or_else(|| "Preparing local identity…".to_owned())
+        } else {
+            String::new()
+        };
+        let initial_relay_detail = if bootstrap_mode {
+            if bootstrap_cache
+                .envelopes
+                .values()
+                .any(|raws| !raws.is_empty())
+            {
+                "Saved history loaded · connecting…".to_owned()
+            } else {
+                "Connecting to relay…".to_owned()
+            }
+        } else {
+            String::new()
+        };
         let mut bootstrap_prefs = BootstrapPrefs::default();
         let mut bootstrap_active_room = 0usize;
         let mut bootstrap_active_stream = [0u8; 32];
@@ -325,7 +374,7 @@ impl ChatView {
         } else {
             String::new()
         };
-        let view = Self {
+        let mut view = Self {
             store,
             input,
             message_list,
@@ -339,13 +388,18 @@ impl ChatView {
             authority_warning,
             show_mock_status: options.mock,
             bootstrap_mode,
+            bootstrap_state,
             bootstrap_commands,
             bootstrap_active_room,
             bootstrap_active_stream,
             bootstrap_prefs,
             bootstrap_streams,
             bootstrap_private_peers: BTreeMap::new(),
-            bootstrap_profiles: BTreeMap::new(),
+            bootstrap_profiles: if bootstrap_mode {
+                bootstrap_cache.profiles.clone()
+            } else {
+                BTreeMap::new()
+            },
             bootstrap_activity_ms: BTreeMap::new(),
             bootstrap_loaded_streams: BTreeSet::new(),
             wire_event_envelopes: BTreeMap::new(),
@@ -359,20 +413,11 @@ impl ChatView {
             identicon_cache: RefCell::new(BTreeMap::new()),
             profile_panel: None,
             relay_status: SharedString::from(if bootstrap_mode { "Connecting" } else { "" }),
-            relay_detail: SharedString::from(if bootstrap_mode {
-                format!(
-                    "relay {}:{} · Noise_IKpsk2 TCP",
-                    BOOTSTRAP_RELAY_HOST, BOOTSTRAP_RELAY_PORT
-                )
-            } else {
-                String::new()
-            }),
-            identity_label: SharedString::from(if bootstrap_mode {
-                "Registering identity…"
-            } else {
-                ""
-            }),
-            local_public_key: None,
+            relay_detail: SharedString::from(initial_relay_detail),
+            identity_label: SharedString::from(initial_identity_label),
+            local_public_key: bootstrap_local_public_key,
+            outbox: initial_outbox,
+            next_outbox_id,
             compact_layout: false,
             mobile_sidebar_open: initial_mobile_listing,
             menu_open: false,
@@ -384,6 +429,9 @@ impl ChatView {
             thumbhash_cache: RefCell::new(ThumbhashCache::new()),
             _subscriptions: vec![subscription, key_interceptor],
         };
+        if bootstrap_mode {
+            view.hydrate_bootstrap_cache(bootstrap_cache, cx);
+        }
         if let Some(events) = bootstrap_events {
             cx.spawn(async move |this, cx| {
                 loop {
@@ -482,9 +530,9 @@ impl ChatView {
                 let short = crate::api::encode_hex(&eid);
                 let short = &short[..12];
                 self.identity_label = SharedString::from(if accepted {
-                    format!("{} · registered {short}…", profile.handle)
+                    format!("@{} · registered ({short}…)", profile.handle)
                 } else {
-                    format!("{} · registration unconfirmed ({short}…)", profile.handle)
+                    format!("@{} · unconfirmed ({short}…)", profile.handle)
                 });
                 self.identities = BootstrapState::list_identities().unwrap_or_default();
                 let profiles = self
@@ -495,11 +543,13 @@ impl ChatView {
                 for profile in profiles {
                     self.add_or_update_private_chat(&profile);
                 }
+                self.persist_bootstrap_cache();
             }
             BootstrapEvent::Profile { profile } => {
                 self.bootstrap_profiles
                     .insert(profile.public_key, profile.clone());
                 self.add_or_update_private_chat(&profile);
+                self.persist_bootstrap_cache();
             }
             BootstrapEvent::History {
                 stream_id,
@@ -516,36 +566,33 @@ impl ChatView {
                 if !messages.is_empty() {
                     self.apply_wire_history(stream_id, messages, cx);
                 }
-                if !accepted && let Some(index) = self.bootstrap_streams.get(&stream_id).copied() {
-                    self.store.mark_pending_failed(index);
-                }
                 let short = crate::api::encode_hex(&eid);
                 let short = &short[..12];
-                self.relay_status =
-                    SharedString::from(if accepted { "Online" } else { "Unconfirmed" });
-                self.relay_detail = SharedString::from(if accepted {
-                    format!("Relay accepted message {short}…; refreshing history")
+                if accepted {
+                    self.relay_status = SharedString::from("Online");
+                    self.relay_detail = SharedString::from(format!(
+                        "Message {short}… accepted · refreshing history"
+                    ));
                 } else {
-                    format!("Relay history did not contain message {short}…")
-                });
+                    self.mark_outbox_failed(
+                        eid,
+                        "Relay history did not contain the message".to_owned(),
+                        cx,
+                    );
+                    self.relay_status = SharedString::from("Send failed");
+                    self.relay_detail = SharedString::from(format!(
+                        "Message {short}… was not confirmed by the relay"
+                    ));
+                }
             }
             BootstrapEvent::SendFailed {
-                stream_id,
+                stream_id: _,
                 eid,
                 error,
             } => {
                 let short = crate::api::encode_hex(&eid);
                 let short = &short[..12];
-                if let Some(index) = self.bootstrap_streams.get(&stream_id).copied() {
-                    self.store.mark_pending_failed(index);
-                    if self.store.active_index() == index {
-                        let count = self.store.active_room().messages.len();
-                        self.message_list
-                            .reset_with_uniform_height(count, px(MESSAGE_HEIGHT_HINT));
-                        self.message_list.set_follow_mode(FollowMode::Tail);
-                        self.message_list.scroll_to_end();
-                    }
-                }
+                self.mark_outbox_failed(eid, error.clone(), cx);
                 self.relay_status = SharedString::from("Send failed");
                 self.relay_detail =
                     SharedString::from(format!("Message {short}… not delivered: {error}"));
@@ -1148,14 +1195,23 @@ impl ChatView {
         self.bootstrap_activity_ms.clear();
         self.bootstrap_loaded_streams.clear();
         self.wire_event_envelopes.clear();
+        self.outbox.clear();
+        self.next_outbox_id = 1;
         self.fresh_message_ids.clear();
         self.selected_messages.clear();
         self.selection_anchor = None;
         self.profile_panel = None;
-        self.local_public_key = None;
-        self.identity_label = SharedString::from(format!("{} · switching identity…", state.handle));
+        self.bootstrap_state = Some(state.clone());
+        self.local_public_key = Some(state.identity().public_key);
+        self.identity_label =
+            SharedString::from(format!("@{} · switching identity…", state.handle));
         self.bootstrap_list_page = BootstrapListPage::Profile;
         self.identities = BootstrapState::list_identities().unwrap_or_default();
+        if let Some(commands) = &self.bootstrap_commands {
+            let _ = commands.send(BootstrapCommand::ReloadIdentity { initial_stream });
+        }
+        let cache = BootstrapCache::load(&state.public_key_hex());
+        self.hydrate_bootstrap_cache(cache, cx);
         let count = self
             .store
             .active_room_opt()
@@ -1164,9 +1220,6 @@ impl ChatView {
             .reset_with_uniform_height(count, px(MESSAGE_HEIGHT_HINT));
         self.message_list.set_follow_mode(FollowMode::Tail);
         self.message_list.scroll_to_end();
-        if let Some(commands) = &self.bootstrap_commands {
-            let _ = commands.send(BootstrapCommand::ReloadIdentity { initial_stream });
-        }
         cx.notify();
     }
 
@@ -1300,10 +1353,7 @@ impl ChatView {
                     ))
                     .child(profile_fact(
                         "Relay",
-                        format!(
-                            "{}:{} · Noise_IKpsk2 · WebSocket/TCP",
-                            BOOTSTRAP_RELAY_HOST, BOOTSTRAP_RELAY_PORT
-                        ),
+                        format!("{} · Noise_IKpsk2 · encrypted", BOOTSTRAP_RELAY_HOST),
                     ))
                     .child(profile_fact("Identity", self.identity_label.to_string()))
                     .child(profile_fact(
@@ -1453,10 +1503,10 @@ impl ChatView {
 
     fn render_mobile_nav_island(&self, cx: &mut Context<Self>) -> AnyElement {
         let tabs = [
-            ("Chats", "Chats", BootstrapListPage::Root),
-            ("Contacts", "Contacts", BootstrapListPage::Contacts),
-            ("Settings", "Settings", BootstrapListPage::Settings),
-            ("Profile", "Profile", BootstrapListPage::Profile),
+            ("Chats", CHAT_ICON_SVG, BootstrapListPage::Root),
+            ("Contacts", CONTACTS_ICON_SVG, BootstrapListPage::Contacts),
+            ("Settings", SETTINGS_ICON_SVG, BootstrapListPage::Settings),
+            ("Profile", PROFILE_ICON_SVG, BootstrapListPage::Profile),
         ];
         let current = match self.bootstrap_list_page {
             BootstrapListPage::RoomThreads(_) => BootstrapListPage::Root,
@@ -1482,6 +1532,11 @@ impl ChatView {
             .border_color(theme::border_strong());
         for (label, icon, page) in tabs {
             let active = current == page;
+            let color = if active {
+                theme::accent()
+            } else {
+                theme::text_muted()
+            };
             bar = bar.child(
                 div()
                     .id(SharedString::from(format!("mobile-nav-tab-{label}")))
@@ -1492,7 +1547,7 @@ impl ChatView {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(1.))
+                    .gap(px(2.))
                     .when(active, |item| item.bg(theme::accent_soft()))
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::sidebar_hover()))
@@ -1503,27 +1558,27 @@ impl ChatView {
                     ))
                     .child(
                         div()
+                            .w(px(18.))
+                            .h(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                gpui_kit::svg()
+                                    .data(icon.as_bytes())
+                                    .size(px(17.))
+                                    .text_color(color),
+                            ),
+                    )
+                    .child(
+                        div()
                             .text_xs()
                             .font_weight(if active {
                                 FontWeight::BOLD
                             } else {
                                 FontWeight::MEDIUM
                             })
-                            .text_color(if active {
-                                theme::accent()
-                            } else {
-                                theme::text_muted()
-                            })
-                            .child(icon),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if active {
-                                theme::accent()
-                            } else {
-                                theme::text_muted()
-                            })
+                            .text_color(color)
                             .child(label),
                     ),
             );
@@ -1561,7 +1616,7 @@ impl ChatView {
             .flex_col()
             .gap(px(2.))
             .child(
-                item("Identities (User Switcher)", "menu-identities").on_click(cx.listener(
+                item("Switch identity", "menu-identities").on_click(cx.listener(
                     |this: &mut ChatView, _: &ClickEvent, _window, cx| {
                         this.set_bootstrap_nav_page(BootstrapListPage::Profile, cx);
                     },
@@ -1572,13 +1627,11 @@ impl ChatView {
                     this.set_bootstrap_nav_page(BootstrapListPage::Contacts, cx);
                 },
             )))
-            .child(
-                item("Settings & Updates", "menu-settings").on_click(cx.listener(
-                    |this: &mut ChatView, _: &ClickEvent, _window, cx| {
-                        this.set_bootstrap_nav_page(BootstrapListPage::Settings, cx);
-                    },
-                )),
-            )
+            .child(item("Settings", "menu-settings").on_click(cx.listener(
+                |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                    this.set_bootstrap_nav_page(BootstrapListPage::Settings, cx);
+                },
+            )))
             .child(
                 item("Check for updates", "menu-check-update").on_click(cx.listener(
                     |this: &mut ChatView, _: &ClickEvent, _window, cx| {
@@ -1590,22 +1643,26 @@ impl ChatView {
                     },
                 )),
             )
-            .child(item("Share bundle", "menu-share").on_click(cx.listener(
-                |this: &mut ChatView, _: &ClickEvent, _window, cx| {
-                    this.menu_open = false;
-                    this.share_offline_bundle(cx);
-                },
-            )))
-            .child(item("Scan bundle", "menu-scan").on_click(cx.listener(
-                |this: &mut ChatView, _: &ClickEvent, window, cx| {
-                    this.menu_open = false;
-                    this.bundle_scan_open = true;
-                    this.bundle_scan_input.update(cx, |input, cx| {
-                        input.focus(window, cx);
-                    });
-                    cx.notify();
-                },
-            )))
+            .child(
+                item("Share offline bundle", "menu-share").on_click(cx.listener(
+                    |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                        this.menu_open = false;
+                        this.share_offline_bundle(cx);
+                    },
+                )),
+            )
+            .child(
+                item("Scan offline bundle", "menu-scan").on_click(cx.listener(
+                    |this: &mut ChatView, _: &ClickEvent, window, cx| {
+                        this.menu_open = false;
+                        this.bundle_scan_open = true;
+                        this.bundle_scan_input.update(cx, |input, cx| {
+                            input.focus(window, cx);
+                        });
+                        cx.notify();
+                    },
+                )),
+            )
             .into_any_element()
     }
 
@@ -1624,16 +1681,76 @@ impl ChatView {
         self.identicon_for(&identicon_key_for_label(label))
     }
 
+    fn hydrate_bootstrap_cache(&mut self, cache: BootstrapCache, cx: &mut Context<Self>) {
+        if let Some(state) = &self.bootstrap_state {
+            self.local_public_key = Some(state.identity().public_key);
+            self.identity_label = SharedString::from(format!("@{} · local identity", state.handle));
+        }
+        self.bootstrap_profiles = cache.profiles.clone();
+        let profiles = self
+            .bootstrap_profiles
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for profile in profiles {
+            self.add_or_update_private_chat(&profile);
+        }
+        self.next_outbox_id = self.next_outbox_id.max(cache.next_outbox_id).max(1);
+        let now = ui_now_ms();
+        let mut changed_outbox = false;
+        for mut entry in cache.outbox {
+            self.next_outbox_id = self.next_outbox_id.max(entry.id.saturating_add(1));
+            if entry.status == OutboxStatus::Pending {
+                entry.status = OutboxStatus::Failed;
+                entry.last_error = Some("Interrupted before confirmation".to_owned());
+                entry.updated_at_ms = now;
+                changed_outbox = true;
+            }
+            self.outbox.insert(entry.id, entry);
+        }
+        self.wire_event_envelopes = cache.envelopes;
+        let mut streams = self
+            .wire_event_envelopes
+            .keys()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        for entry in self.outbox.values() {
+            streams.insert(entry.stream_id);
+        }
+        let had_history = self
+            .wire_event_envelopes
+            .values()
+            .any(|raws| !raws.is_empty());
+        for stream_id in streams {
+            self.rebuild_stream(stream_id, cx);
+        }
+        if had_history {
+            self.relay_detail = SharedString::from("Saved history loaded · connecting…");
+        }
+        if changed_outbox {
+            self.persist_bootstrap_cache();
+        }
+    }
+
+    fn persist_bootstrap_cache(&self) {
+        let Some(state) = &self.bootstrap_state else {
+            return;
+        };
+        let cache = BootstrapCache {
+            envelopes: self.wire_event_envelopes.clone(),
+            profiles: self.bootstrap_profiles.clone(),
+            outbox: self.outbox.values().cloned().collect(),
+            next_outbox_id: self.next_outbox_id,
+        };
+        let _ = cache.save(&state.public_key_hex());
+    }
+
     fn apply_wire_history(
         &mut self,
         stream_id: [u8; 32],
         wire_messages: Vec<WireMessage>,
         cx: &mut Context<Self>,
     ) {
-        let Some(index) = self.bootstrap_streams.get(&stream_id).copied() else {
-            return;
-        };
-        self.bootstrap_loaded_streams.insert(stream_id);
         self.wire_event_envelopes.insert(
             stream_id,
             wire_messages
@@ -1641,18 +1758,85 @@ impl ChatView {
                 .map(|message| message.raw.clone())
                 .collect(),
         );
-        let active = self.store.active_index() == index;
-        let ui_messages = wire_messages
+        self.rebuild_stream(stream_id, cx);
+        self.persist_bootstrap_cache();
+    }
+
+    fn rebuild_stream(&mut self, stream_id: [u8; 32], cx: &mut Context<Self>) {
+        let Some(index) = self.bootstrap_streams.get(&stream_id).copied() else {
+            return;
+        };
+        self.bootstrap_loaded_streams.insert(stream_id);
+        let server_messages = self
+            .wire_event_envelopes
+            .get(&stream_id)
+            .map(|raws| {
+                raws.iter()
+                    .filter_map(|raw| parse_wire_message(raw).ok().flatten())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let server_eids = server_messages
+            .iter()
+            .map(|message| message.eid)
+            .collect::<BTreeSet<_>>();
+        let before = self.outbox.len();
+        self.outbox
+            .retain(|_, entry| entry.stream_id != stream_id || !server_eids.contains(&entry.eid));
+        let removed_outbox = self.outbox.len() != before;
+        let mut ui_messages = server_messages
             .iter()
             .map(|message| self.wire_to_ui_message(message))
             .collect::<Vec<_>>();
+        let local_pk = self.local_public_key;
+        let local_author = local_pk
+            .and_then(|pk| self.bootstrap_profiles.get(&pk))
+            .map(|profile| profile.label())
+            .unwrap_or_else(|| "You".to_owned());
+        let mut outbox_entries = self
+            .outbox
+            .values()
+            .filter(|entry| entry.stream_id == stream_id)
+            .cloned()
+            .collect::<Vec<_>>();
+        outbox_entries.sort_by_key(|entry| (entry.timestamp_ms, entry.id));
+        for entry in outbox_entries {
+            let pending = entry.status == OutboxStatus::Pending;
+            let failed = entry.status == OutboxStatus::Failed;
+            let direction = first_strong_direction(&entry.text);
+            let single_emoji = is_single_emoji(&entry.text);
+            ui_messages.push(Message {
+                id: entry.message_id(),
+                author: SharedString::from(local_author.clone()),
+                sender_initial: initial_of(&local_author),
+                text: SharedString::from(entry.text.clone()),
+                time: SharedString::from(format_wire_time(entry.timestamp_ms)),
+                own: true,
+                direction,
+                single_emoji,
+                sender_kind: IdentityKind::Standard,
+                affiliate: false,
+                media: None,
+                sender_pk: local_pk,
+                timestamp_ms: Some(entry.timestamp_ms),
+                pending,
+                failed,
+            });
+        }
+        ui_messages.sort_by_key(|message| (message.timestamp_ms.unwrap_or_default(), message.id));
+        if let Some(last) = ui_messages.last()
+            && let Some(timestamp) = last.timestamp_ms
+        {
+            let entry = self.bootstrap_activity_ms.entry(index).or_insert(0);
+            *entry = (*entry).max(timestamp);
+        }
+        let active = self.store.active_index() == index;
         let update = self.store.apply_wire_messages(index, ui_messages, active);
+        if removed_outbox {
+            self.persist_bootstrap_cache();
+        }
         if !update.changed {
             return;
-        }
-        if let Some(last) = wire_messages.last() {
-            let entry = self.bootstrap_activity_ms.entry(index).or_insert(0);
-            *entry = (*entry).max(last.timestamp_ms);
         }
         if active {
             self.selected_messages.clear();
@@ -1692,6 +1876,66 @@ impl ChatView {
                 .detach();
             }
         }
+    }
+
+    fn mark_outbox_failed(&mut self, eid: [u8; 32], error: String, cx: &mut Context<Self>) {
+        let mut stream_id = None;
+        for entry in self.outbox.values_mut() {
+            if entry.eid == eid {
+                entry.status = OutboxStatus::Failed;
+                entry.last_error = Some(error.clone());
+                entry.updated_at_ms = ui_now_ms();
+                stream_id = Some(entry.stream_id);
+                break;
+            }
+        }
+        if let Some(stream_id) = stream_id {
+            self.rebuild_stream(stream_id, cx);
+            self.persist_bootstrap_cache();
+        }
+    }
+
+    fn retry_outbox(&mut self, eid: [u8; 32], cx: &mut Context<Self>) {
+        let Some(entry) = self.outbox.values_mut().find(|entry| entry.eid == eid) else {
+            return;
+        };
+        entry.status = OutboxStatus::Pending;
+        entry.last_error = None;
+        entry.attempts = entry.attempts.saturating_add(1);
+        entry.updated_at_ms = ui_now_ms();
+        let stream_id = entry.stream_id;
+        let envelope = entry.envelope.clone();
+        self.rebuild_stream(stream_id, cx);
+        self.persist_bootstrap_cache();
+        let send_result: Result<(), String> = match &self.bootstrap_commands {
+            Some(commands) => commands
+                .send(BootstrapCommand::SendMessage {
+                    stream_id,
+                    eid,
+                    envelope,
+                })
+                .map_err(|_| "Bootstrap network worker stopped".to_owned()),
+            None => Err("Bootstrap network worker is not running".to_owned()),
+        };
+        if let Err(error) = send_result {
+            self.mark_outbox_failed(eid, error, cx);
+            self.relay_status = SharedString::from("Send failed");
+            self.relay_detail = SharedString::from("Network worker is not running");
+        } else {
+            self.relay_status = SharedString::from("Sending");
+            self.relay_detail = SharedString::from("Retrying queued message…");
+        }
+        cx.notify();
+    }
+
+    fn cancel_outbox(&mut self, eid: [u8; 32], cx: &mut Context<Self>) {
+        let Some(entry) = self.outbox.values().find(|entry| entry.eid == eid).cloned() else {
+            return;
+        };
+        self.outbox.retain(|_, entry| entry.eid != eid);
+        self.rebuild_stream(entry.stream_id, cx);
+        self.persist_bootstrap_cache();
+        cx.notify();
     }
 
     fn wire_to_ui_message(&self, message: &WireMessage) -> Message {
@@ -2171,30 +2415,66 @@ impl ChatView {
 
     fn send_message(&mut self, raw: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.bootstrap_mode {
-            let Some(text) = crate::client::bootstrap_wire::normalize_text(raw) else {
+            let Some(text) = normalize_text(raw) else {
+                return;
+            };
+            let Some(state) = self.bootstrap_state.clone() else {
+                self.relay_status = SharedString::from("Error");
+                self.relay_detail = SharedString::from("Local identity is not loaded");
+                cx.notify();
                 return;
             };
             let stream_id = self.bootstrap_active_stream;
             let label = self.active_bootstrap_label();
-            if self.store.queue_pending_to_active(&text).is_none() {
-                return;
-            }
-            let new_len = self.store.active_room().messages.len();
-            let old_len = new_len.saturating_sub(1);
-            self.message_list.splice(old_len..old_len, 1);
-            self.message_list.set_follow_mode(FollowMode::Tail);
-            self.message_list.scroll_to_end();
-            if let Some(commands) = &self.bootstrap_commands {
-                if commands
-                    .send(BootstrapCommand::SendMessage { stream_id, text })
-                    .is_err()
-                {
+            let now_ms = ui_now_ms().max(1);
+            let (envelope, eid) = match build_message_envelope(&state, stream_id, &text, now_ms) {
+                Ok(value) => value,
+                Err(error) => {
                     self.relay_status = SharedString::from("Error");
-                    self.relay_detail = SharedString::from("Bootstrap network worker stopped");
-                } else {
+                    self.relay_detail = SharedString::from(format!("Cannot sign message: {error}"));
+                    cx.notify();
+                    return;
+                }
+            };
+            let id = self.next_outbox_id;
+            self.next_outbox_id = self.next_outbox_id.saturating_add(1);
+            self.outbox.insert(
+                id,
+                OutboxEntry {
+                    id,
+                    stream_id,
+                    eid,
+                    text,
+                    timestamp_ms: now_ms,
+                    envelope: envelope.clone(),
+                    status: OutboxStatus::Pending,
+                    attempts: 1,
+                    last_error: None,
+                    updated_at_ms: now_ms,
+                },
+            );
+            self.rebuild_stream(stream_id, cx);
+            self.persist_bootstrap_cache();
+            let send_result: Result<(), String> = match &self.bootstrap_commands {
+                Some(commands) => commands
+                    .send(BootstrapCommand::SendMessage {
+                        stream_id,
+                        eid,
+                        envelope,
+                    })
+                    .map_err(|_| "Bootstrap network worker stopped".to_owned()),
+                None => Err("Bootstrap network worker is not running".to_owned()),
+            };
+            match send_result {
+                Ok(()) => {
                     self.relay_status = SharedString::from("Sending");
                     self.relay_detail =
-                        SharedString::from(format!("Signing and sending to {label}…"));
+                        SharedString::from(format!("Sending queued message to {label}…"));
+                }
+                Err(error) => {
+                    self.mark_outbox_failed(eid, error.clone(), cx);
+                    self.relay_status = SharedString::from("Send failed");
+                    self.relay_detail = SharedString::from(error);
                 }
             }
             self.input.update(cx, |input, cx| {
@@ -2312,11 +2592,7 @@ impl ChatView {
                             .gap(px(8.))
                             .when(compact, |row| row.child(close_button))
                             .child(badge(
-                                if self.bootstrap_mode {
-                                    "DE Test"
-                                } else {
-                                    "Mock"
-                                },
+                                if self.bootstrap_mode { "o3" } else { "Mock" },
                                 theme::accent_soft(),
                                 theme::accent(),
                             )),
@@ -2653,7 +2929,7 @@ impl ChatView {
                                 |row, pill| row.child(pill),
                             )
                             .when(compact, |row| row.child(close_button))
-                            .child(badge("DE Test", theme::accent_soft(), theme::accent())),
+                            .child(badge("o3", theme::accent_soft(), theme::accent())),
                     )
             }
             BootstrapListPage::Contacts
@@ -3183,7 +3459,7 @@ impl ChatView {
         let status_label = self.relay_status.to_string();
         let status_color = if status_label == "Online" {
             theme::accent()
-        } else if status_label == "Error" {
+        } else if matches!(status_label.as_str(), "Error" | "Send failed" | "Offline") {
             theme::danger()
         } else {
             theme::warm()
@@ -3208,7 +3484,7 @@ impl ChatView {
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text_soft())
-                            .child("DE bootstrap relay"),
+                            .child("Relay"),
                     )
                     .child(
                         div()
@@ -3222,8 +3498,8 @@ impl ChatView {
                     .text_xs()
                     .text_color(theme::text_muted())
                     .child(format!(
-                        "{}:{} · Noise_IKpsk2 TCP",
-                        BOOTSTRAP_RELAY_HOST, BOOTSTRAP_RELAY_PORT
+                        "{} · Noise_IKpsk2 · encrypted",
+                        BOOTSTRAP_RELAY_HOST
                     )),
             )
             .child(
@@ -3880,7 +4156,13 @@ impl ChatView {
     }
 
     fn render_messages(&self, cx: &mut Context<Self>) -> AnyElement {
+        let status_label = self.relay_status.to_string();
+        let remote_loading = matches!(
+            status_label.as_str(),
+            "Connecting" | "Registering" | "Sending"
+        );
         if self.bootstrap_mode
+            && remote_loading
             && !self
                 .bootstrap_loaded_streams
                 .contains(&self.bootstrap_active_stream)
@@ -4909,6 +5191,11 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
     let is_own = message.own;
     let pending = message.pending;
     let failed = message.failed;
+    let outbox_entry = this
+        .outbox
+        .values()
+        .find(|entry| entry.message_id() == id)
+        .cloned();
     let is_rtl = message.direction.is_rtl();
     let is_single_emoji = message.single_emoji;
     let sending_messages = &this.store.active_room().messages;
@@ -5135,25 +5422,82 @@ fn render_message(this: &ChatView, ix: usize, weak: &WeakEntity<ChatView>) -> An
             bubble.child(panel.child(SharedString::from(label)))
         })
         .when(pending, |bubble| {
-            bubble.child(
+            let mut row = div().flex().items_center().gap(px(8.)).child(
                 div()
                     .id(("message-pending", ix))
                     .test_support()
                     .text_xs()
                     .text_color(theme::text_dim())
                     .child("Sending… waiting for relay"),
-            )
+            );
+            if let Some(entry) = outbox_entry.clone() {
+                let eid = entry.eid;
+                let weak_cancel = weak.clone();
+                row = row.child(
+                    div()
+                        .id(("message-cancel-pending", ix))
+                        .test_support()
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::text_soft())
+                        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            let _ = weak_cancel.update(cx, |this, cx| {
+                                this.cancel_outbox(eid, cx);
+                            });
+                        })
+                        .child("Cancel"),
+                );
+            }
+            bubble.child(row)
         })
         .when(failed, |bubble| {
-            bubble.child(
+            let mut row = div().flex().items_center().gap(px(8.)).child(
                 div()
                     .id(("message-failed", ix))
                     .test_support()
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme::danger())
-                    .child("Not delivered — relay did not acknowledge"),
-            )
+                    .child("Not delivered"),
+            );
+            if let Some(entry) = outbox_entry.clone() {
+                let eid = entry.eid;
+                let weak_retry = weak.clone();
+                let weak_cancel = weak.clone();
+                row = row
+                    .child(
+                        div()
+                            .id(("message-retry", ix))
+                            .test_support()
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::accent())
+                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                let _ = weak_retry.update(cx, |this, cx| {
+                                    this.retry_outbox(eid, cx);
+                                });
+                            })
+                            .child("Retry"),
+                    )
+                    .child(
+                        div()
+                            .id(("message-cancel", ix))
+                            .test_support()
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_soft())
+                            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                                let _ = weak_cancel.update(cx, |this, cx| {
+                                    this.cancel_outbox(eid, cx);
+                                });
+                            })
+                            .child("Cancel"),
+                    );
+            }
+            bubble.child(row)
         });
     let bubble: AnyElement = if this.fresh_message_ids.contains(&id) {
         bubble

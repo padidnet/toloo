@@ -7,6 +7,7 @@
 pub mod avatar;
 pub mod badges;
 pub mod bidi;
+pub mod bootstrap_cache;
 pub mod bootstrap_state;
 pub mod bootstrap_wire;
 pub mod bootstrap_worker;

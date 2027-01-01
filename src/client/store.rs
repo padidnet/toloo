@@ -158,11 +158,14 @@ impl ChatStore {
                     || old.pending != new.pending
                     || old.failed != new.failed
             });
-        let appended_only =
-            old_len <= messages.len()
-                && room.messages.iter().zip(&messages).all(|(old, new)| {
-                    old.id == new.id && old.text == new.text && old.time == new.time
-                });
+        let appended_only = old_len <= messages.len()
+            && room.messages.iter().zip(&messages).all(|(old, new)| {
+                old.id == new.id
+                    && old.text == new.text
+                    && old.time == new.time
+                    && old.pending == new.pending
+                    && old.failed == new.failed
+            });
         if !changed {
             if active {
                 room.unread = 0;
