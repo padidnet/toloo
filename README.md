@@ -451,18 +451,18 @@ release and shows a reactive update badge and Settings/Updates panel:
 Pushing a `v*` tag runs `.github/workflows/release.yml`. The workflow builds and packages release binaries for Linux x86_64, Android arm64 (test-signed APK), iOS arm64 (unsigned IPA), macOS x86_64 (runs on Apple Silicon via Rosetta 2), and Windows x86_64. As soon as the Linux build finishes, `publish-linux` creates (or updates) the GitHub release with the Linux archive and generated release notes, and the `sync-arch-package` job immediately updates the Arch package. Android publishes its unsigned APK to the same release; iOS, macOS, and Windows run in parallel as best-effort extras. If an extra fails or gets cancelled due to runner pressure, the Linux release and Arch package still complete:
 
 ```bash
-git tag v0.7.0
-git push origin v0.7.0
+git tag v0.7.1
+git push origin v0.7.1
 ```
 
-Expected assets for `v0.7.0`: `toloo-v0.7.0-linux-x86_64.tar.gz`, `toloo-v0.7.0-android-arm64.apk`, `toloo-v0.7.0-ios-arm64-unsigned.ipa`, `toloo-v0.7.0-macos-x86_64.tar.gz`, `toloo-v0.7.0-windows-x86_64.zip`, the static `toloo-server-v0.7.0-linux-x86_64-musl.tar.gz`, plus the signed `release-head.json` and `release-head.sig` update metadata.
+Expected assets for `v0.7.1`: `toloo-v0.7.1-linux-x86_64.tar.gz`, `toloo-v0.7.1-android-arm64.apk`, `toloo-v0.7.1-ios-arm64-unsigned.ipa`, `toloo-v0.7.1-macos-x86_64.tar.gz`, `toloo-v0.7.1-windows-x86_64.zip`, the static `toloo-server-v0.7.1-linux-x86_64-musl.tar.gz`, plus the signed `release-head.json` and `release-head.sig` update metadata.
 
 Manual releases can be started from the Actions tab (`Release` → `Run workflow`) or with `gh`. The `tag` input is created automatically by GitHub if it does not exist, and individual targets can be enabled or disabled:
 
 ```bash
-# Linux + Android test release: creates v0.7.0, publishes both artifacts and updates Arch package
+# Linux + Android test release: creates v0.7.1, publishes both artifacts and updates Arch package
 gh workflow run release.yml \
-  -f tag=v0.7.0 -f linux=true -f android=true -f ios=true \
+  -f tag=v0.7.1 -f linux=true -f android=true -f ios=true \
   -f macos=false -f windows=false -f server=true
 ```
 

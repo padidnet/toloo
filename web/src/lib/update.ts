@@ -1,7 +1,7 @@
 import { loadTolooWasm } from './tolooWasm';
 
 const RELEASE_BASE =
-  'https://github.com/padidnet/toloo/releases/latest/download';
+  'https://raw.githubusercontent.com/padidnet/toloo/refs/heads/release-channel';
 
 export interface ReleaseAssetInfo {
   name: string;
@@ -48,8 +48,8 @@ export async function checkSignedWebUpdate(): Promise<AvailableWebUpdate | null>
     // fall through with conservative comparison
   }
   const [headResponse, proofResponse] = await Promise.all([
-    fetch(`${RELEASE_BASE}/release-head.json`, { cache: 'no-store' }),
-    fetch(`${RELEASE_BASE}/release-head.sig`, { cache: 'no-store' }),
+    fetch(`${RELEASE_BASE}/release-head.json?ts=${Date.now()}`, { cache: 'no-store' }),
+    fetch(`${RELEASE_BASE}/release-head.sig?ts=${Date.now()}`, { cache: 'no-store' }),
   ]);
   if (!headResponse.ok || !proofResponse.ok) return null;
   const [headText, proofText] = await Promise.all([

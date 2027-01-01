@@ -779,6 +779,19 @@ jobs:
         run: |
           set -euo pipefail
           gh release upload "$TAG" release-head.json release-head.sig --clobber
+          # Publish the same signed head on a canonical CORS-friendly branch
+          # for the browser client (raw.githubusercontent.com sends ACAO *).
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          cp release-head.json /tmp/toloo-release-head.json
+          cp release-head.sig /tmp/toloo-release-head.sig
+          git checkout --orphan release-channel-tmp
+          git rm -rf --ignore-unmatch . >/dev/null 2>&1 || true
+          cp /tmp/toloo-release-head.json release-head.json
+          cp /tmp/toloo-release-head.sig release-head.sig
+          git add -f release-head.json release-head.sig
+          git commit -m "Publish signed release head for $TAG"
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GH_REPO}.git" HEAD:refs/heads/release-channel
 
   verify-release:
     name: Verify published release proof and assets
