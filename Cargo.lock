@@ -8174,8 +8174,9 @@ dependencies = [
 
 [[package]]
 name = "toloo"
-version = "0.7.9"
+version = "0.8.0"
 dependencies = [
+ "aes-gcm",
  "android-activity",
  "android_logger",
  "blake3",
@@ -8201,6 +8202,7 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "sha2",
  "snow",
  "socket2",
  "wasm-bindgen",

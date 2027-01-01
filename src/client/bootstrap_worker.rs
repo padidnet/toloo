@@ -345,17 +345,10 @@ fn configured_proxies() -> Vec<ProxyEndpoint> {
 }
 
 enum ConnectAttempt {
-    WebSocket {
-        base: String,
-    },
-    Proxy {
-        endpoint: ProxyEndpoint,
-    },
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    WebSocket { base: String },
+    Proxy { endpoint: ProxyEndpoint },
     SshTunnel,
-    SshMimic {
-        port: u16,
-    },
+    SshMimic { port: u16 },
     Native,
 }
 
@@ -369,7 +362,6 @@ impl ConnectAttempt {
                 endpoint.host,
                 endpoint.port
             ),
-            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
             Self::SshTunnel => {
                 format!("ssh-tunnel {BOOTSTRAP_RELAY_HOST}:{BOOTSTRAP_RELAY_SSH_PORT}")
             }
@@ -385,7 +377,6 @@ impl ConnectAttempt {
             Self::WebSocket { base } if base.starts_with("wss://") => BootstrapTransport::Wss,
             Self::WebSocket { .. } => BootstrapTransport::Ws,
             Self::Proxy { .. } => BootstrapTransport::Proxy,
-            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
             Self::SshTunnel => BootstrapTransport::Ssh,
             Self::SshMimic { .. } => BootstrapTransport::Ssh,
             Self::Native => BootstrapTransport::Native,
@@ -514,7 +505,6 @@ impl Worker {
                 self.state.device_id,
                 endpoint,
             ),
-            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
             ConnectAttempt::SshTunnel => NodeClient::connect_via_ssh_tunnel(
                 BOOTSTRAP_RELAY_URI,
                 BOOTSTRAP_RELAY_HOST,
@@ -607,7 +597,6 @@ impl Worker {
         for endpoint in configured_proxies() {
             attempts.push(ConnectAttempt::Proxy { endpoint });
         }
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
         attempts.push(ConnectAttempt::SshTunnel);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {

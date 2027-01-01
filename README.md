@@ -89,12 +89,16 @@ example code.
 - Mobile layout adapts the same palette and components for phone widths: a
   full-width room drawer opened from the header, compact header/composer
   spacing, wider bubbles, and safe-area insets on both platforms.
-- On the mobile rooms + privates listing an island navigation bar provides
-  **Chats, Contacts, Settings, and Profile**; it is hidden inside thread/chat
-  views. **Profile** (and the chat header Profile button on mobile) opens the
-  identity switcher; desktop exposes the same destinations through a hamburger
-  menu before the "Toloo" sidebar title (Identities/User Switcher, Contacts,
-  Settings & Updates, update check, Share, Scan).
+- Mobile uses a fixed bottom navigation bar for **Chats, Contacts, Settings,
+  and Profile**; top-level pages do not render redundant back or Close buttons,
+  and the navigation bar is hidden inside thread/chat views. The chat header
+  has a single back arrow on mobile and tapping the avatar/title opens the
+  profile panel. Connection state is a small fixed indicator dot in the header
+  (details live in Settings) instead of a moving relay footer. While a chat is
+  syncing, “Loading new messages…” appears as the subtitle under the chat name;
+  cached messages render immediately and never wait on the network or spinner.
+  Desktop exposes the same destinations through a menu before the "Toloo"
+  sidebar title.
 - Local identities are stored under `<state_dir>/identities/`; the identity
   switcher can activate any stored identity or create a new one, and the
   bootstrap worker reconnects with the selected seed.
@@ -223,12 +227,16 @@ and private-chat support:
   so an already-delivered message cannot be duplicated. Pending sends
   interrupted by shutdown become failed outbox entries on the next launch.
 - Transport dialing tries configured `--proxy-list` SOCKS5/HTTP endpoints,
-  then on desktop the built-in real-OpenSSH tunnel: it spawns
-  `ssh -N -L 127.0.0.1:<ephemeral>:127.0.0.1:55502` to the o3 relay on port 22
-  using the restricted `toloo-tunnel` account/key (authorized only for
-  forwarding to the internal WebSocket listener; the key lives in
-  `assets/toloo_ssh_tunnel_ed25519`, override the ssh binary with
-  `TOLOO_SSH_BINARY`) and runs Noise_IKpsk2-over-WebSocket over that tunnel.
+  then the real-SSH tunnel to the o3 relay on port 22 using the restricted
+  `toloo-tunnel` account/key (authorized only for forwarding to the internal
+  WebSocket listener; key material lives in `assets/` and
+  `src/client/ssh_native.rs`) and runs Noise_IKpsk2-over-WebSocket over that
+  tunnel. Desktop spawns `ssh -N -L ...` when available (override with
+  `TOLOO_SSH_BINARY`) and falls back to the built-in native SSH-2 client;
+  Android/iOS always use the built-in native SSH client
+  (`curve25519-sha256`, `ssh-ed25519`, `aes128-gcm@openssh.com`, public-key
+  auth, one `direct-tcpip` channel) so SSH works on mobile without a system
+  `ssh` binary. Set `TOLOO_SSH_NATIVE=1` on desktop to test the native client.
   Next it tries the TLS Noise-over-WebSocket ingress
   (`wss://o3-relay.w4r.app` on port 443 through Cloudflare's edge in front of
   o3, with real TLS and certificate/SNI validation; override with
@@ -493,18 +501,18 @@ release and shows a reactive update badge and Settings/Updates panel:
 Pushing a `v*` tag runs `.github/workflows/release.yml`. The workflow builds and packages release binaries for Linux x86_64, Android arm64 (test-signed APK), iOS arm64 (unsigned IPA), macOS x86_64 (runs on Apple Silicon via Rosetta 2), and Windows x86_64. As soon as the Linux build finishes, `publish-linux` creates (or updates) the GitHub release with the Linux archive and generated release notes, and the `sync-arch-package` job immediately updates the Arch package. Android publishes its unsigned APK to the same release; iOS, macOS, and Windows run in parallel as best-effort extras. If an extra fails or gets cancelled due to runner pressure, the Linux release and Arch package still complete:
 
 ```bash
-git tag v0.7.9
-git push origin v0.7.9
+git tag v0.8.0
+git push origin v0.8.0
 ```
 
-Expected assets for `v0.7.9`: `toloo-v0.7.9-linux-x86_64.tar.gz`, `toloo-v0.7.9-android-arm64.apk`, `toloo-v0.7.9-ios-arm64-unsigned.ipa`, `toloo-v0.7.9-macos-x86_64.tar.gz`, `toloo-v0.7.9-windows-x86_64.zip`, the static `toloo-server-v0.7.9-linux-x86_64-musl.tar.gz`, plus the signed `release-head.json` and `release-head.sig` update metadata.
+Expected assets for `v0.8.0`: `toloo-v0.8.0-linux-x86_64.tar.gz`, `toloo-v0.8.0-android-arm64.apk`, `toloo-v0.8.0-ios-arm64-unsigned.ipa`, `toloo-v0.8.0-macos-x86_64.tar.gz`, `toloo-v0.8.0-windows-x86_64.zip`, the static `toloo-server-v0.8.0-linux-x86_64-musl.tar.gz`, plus the signed `release-head.json` and `release-head.sig` update metadata.
 
 Manual releases can be started from the Actions tab (`Release` → `Run workflow`) or with `gh`. The `tag` input is created automatically by GitHub if it does not exist, and individual targets can be enabled or disabled:
 
 ```bash
-# Linux + Android test release: creates v0.7.9, publishes both artifacts and updates Arch package
+# Linux + Android test release: creates v0.8.0, publishes both artifacts and updates Arch package
 gh workflow run release.yml \
-  -f tag=v0.7.9 -f linux=true -f android=true -f ios=true \
+  -f tag=v0.8.0 -f linux=true -f android=true -f ios=true \
   -f macos=false -f windows=false -f server=true
 ```
 

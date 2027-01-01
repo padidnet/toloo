@@ -7,6 +7,8 @@
 //! internal WebSocket listener. Toloo then runs its normal Noise_IKpsk2-over-
 //! WebSocket protocol over that local tunnel.
 
+#![cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -14,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::client::ssh_native::NativeTunnel;
 
 /// Restricted relay SSH account; authorized only for TCP forwarding to the
 /// internal relay WebSocket listener.
@@ -37,14 +41,54 @@ const NULL_DEVICE: &str = "NUL";
 /// The child is killed and the temporary key file removed when this value is
 /// dropped.
 pub struct SshTunnel {
-    child: Child,
-    key_path: PathBuf,
+    child: Option<Child>,
+    key_path: Option<PathBuf>,
+    native: Option<NativeTunnel>,
     local_port: u16,
 }
 
 impl SshTunnel {
-    /// Spawn `ssh -N -L 127.0.0.1:<ephemeral>:127.0.0.1:55502` to `host`.
+    /// Spawn the real-SSH tunnel. Mobile platforms use the built-in native
+    /// SSH-2 client; desktop tries the system `ssh` binary first and falls
+    /// back to the native client when unavailable.
     pub fn spawn(host: &str, ssh_port: u16) -> Result<Self, String> {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            Self::spawn_native(host, ssh_port)
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            if std::env::var("TOLOO_SSH_NATIVE")
+                .ok()
+                .is_some_and(|value| !value.trim().is_empty() && value.trim() != "0")
+            {
+                return Self::spawn_native(host, ssh_port);
+            }
+            match Self::spawn_system(host, ssh_port) {
+                Ok(tunnel) => Ok(tunnel),
+                Err(system_error) => match Self::spawn_native(host, ssh_port) {
+                    Ok(tunnel) => Ok(tunnel),
+                    Err(native_error) => Err(format!(
+                        "system ssh failed: {system_error}; native ssh failed: {native_error}"
+                    )),
+                },
+            }
+        }
+    }
+
+    fn spawn_native(host: &str, ssh_port: u16) -> Result<Self, String> {
+        let native = NativeTunnel::spawn(host, ssh_port)?;
+        let local_port = native.local_port();
+        Ok(Self {
+            child: None,
+            key_path: None,
+            native: Some(native),
+            local_port,
+        })
+    }
+
+    /// Spawn `ssh -N -L 127.0.0.1:<ephemeral>:127.0.0.1:55502` to `host`.
+    fn spawn_system(host: &str, ssh_port: u16) -> Result<Self, String> {
         let local_port = reserve_loopback_port()?;
         let key_path = write_key_file()?;
         let ssh = ssh_binary();
@@ -100,8 +144,9 @@ impl SshTunnel {
         loop {
             if TcpStream::connect_timeout(&local_addr, PROBE_CONNECT_TIMEOUT).is_ok() {
                 return Ok(Self {
-                    child,
-                    key_path,
+                    child: Some(child),
+                    key_path: Some(key_path),
+                    native: None,
                     local_port,
                 });
             }
@@ -139,9 +184,14 @@ impl SshTunnel {
 
 impl Drop for SshTunnel {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_file(&self.key_path);
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(path) = self.key_path.take() {
+            let _ = fs::remove_file(path);
+        }
+        self.native.take();
     }
 }
 
