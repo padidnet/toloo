@@ -14,6 +14,18 @@ pub mod updater;
 pub mod version;
 
 pub use crate::config::{RELEASE_HEAD_FILE, RELEASE_PROOF_FILE};
+
+/// Whether `name` is a safe single-component asset file name.
+pub fn is_safe_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name != "."
+        && name != ".."
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
 #[cfg(not(target_arch = "wasm32"))]
 pub use fetch::{
     DownloadControl, DownloadOutcome, DownloadPhase, DownloadProgress, FetchError, FetchResponse,

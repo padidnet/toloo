@@ -119,8 +119,8 @@ impl ReleaseHead {
         }
         let mut names = std::collections::BTreeSet::new();
         for asset in &self.assets {
-            if !crate::update::fetch::is_safe_file_name(&asset.name)
-                || !crate::update::fetch::is_safe_file_name(&asset.platform)
+            if !crate::update::is_safe_file_name(&asset.name)
+                || !crate::update::is_safe_file_name(&asset.platform)
                 || asset.platform.len() > 64
                 || asset.url.is_empty()
                 || asset.url.len() > 2048

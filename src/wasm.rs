@@ -122,7 +122,7 @@ pub fn runtime_info_json() -> String {
 /// compiled into this build and return its version/asset summary as JSON.
 #[wasm_bindgen]
 pub fn verify_release_head_json(head_json: &str, proof_json: &str) -> Result<String, JsValue> {
-    let head = ReleaseHead::parse(head_json.as_bytes()).map_err(js_error)?;
+    ReleaseHead::parse(head_json.as_bytes()).map_err(js_error)?;
     let verified = verify_release_head(
         head_json.as_bytes(),
         proof_json.as_bytes(),

@@ -427,17 +427,7 @@ fn parse_content_range(value: &str) -> (Option<u64>, Option<u64>) {
     (start, total)
 }
 
-/// Whether `name` is a safe single-component asset file name.
-pub fn is_safe_file_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name != "."
-        && name != ".."
-        && !name.starts_with('.')
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-}
+pub use crate::update::is_safe_file_name;
 
 /// Resolve a release base URL plus safe file name without trusting arbitrary
 /// URL paths from release heads.

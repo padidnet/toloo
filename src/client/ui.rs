@@ -957,7 +957,7 @@ impl ChatView {
         )
     }
 
-    fn render_update_panel(&self, cx: &mut Context<Self>) -> Div {
+    fn render_update_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut actions = div().flex().flex_wrap().items_center().gap(px(8.));
         match &self.update_status {
             UpdateStatus::Available { manual, .. } => {
@@ -1116,6 +1116,7 @@ impl ChatView {
                         .child(self.update_log.clone()),
                 )
             })
+            .into_any_element()
     }
 
     fn reload_identities(&mut self, cx: &mut Context<Self>) {
@@ -1320,7 +1321,7 @@ impl ChatView {
     fn render_bootstrap_identities(&self, cx: &mut Context<Self>) -> Div {
         let local_hex = self
             .local_public_key
-            .map(crate::api::encode_hex)
+            .map(|key| crate::api::encode_hex(&key))
             .unwrap_or_default();
         let current_title = self
             .bootstrap_profiles
@@ -1536,7 +1537,7 @@ impl ChatView {
         island.into_any_element()
     }
 
-    fn render_sidebar_menu(&self, cx: &mut Context<Self>) -> Div {
+    fn render_sidebar_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let item = |label: &'static str, id: &'static str| {
             div()
                 .id(id)
@@ -1610,6 +1611,7 @@ impl ChatView {
                     cx.notify();
                 },
             )))
+            .into_any_element()
     }
 
     fn identicon_for(&self, public_key: &[u8; 32]) -> Identicon {
@@ -4601,7 +4603,7 @@ fn update_action_button(
     action: UpdatePrimaryAction,
     primary: bool,
     cx: &mut Context<ChatView>,
-) -> gpui_kit::Stateful<Div> {
+) -> AnyElement {
     let (bg, fg) = if primary {
         (theme::accent(), theme::accent_ink())
     } else {
@@ -4654,6 +4656,7 @@ fn update_cancel_button(
             }),
         )
         .child(label)
+        .into_any_element()
 }
 
 fn unread_badge(unread: usize) -> Div {

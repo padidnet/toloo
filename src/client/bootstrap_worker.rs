@@ -644,15 +644,20 @@ impl Worker {
             let remaining = limit.saturating_sub(records.len() as u16).max(1);
             let page_size = self.tuner.page_limit().min(remaining).max(1);
             let request_started = Instant::now();
+            let timeout = self.tuner.request_timeout();
+            let timeout_error = match self.client.as_mut() {
+                Some(client) => client.set_io_timeout(timeout).err(),
+                None => return Err("not connected".to_owned()),
+            };
+            if let Some(error) = timeout_error {
+                self.log(format!(
+                    "[{purpose}] adaptive timeout update failed stream={stream_hex}: {error}"
+                ));
+            }
             let page_result = {
                 let Some(client) = self.client.as_mut() else {
                     return Err("not connected".to_owned());
                 };
-                if let Err(error) = client.set_io_timeout(self.tuner.request_timeout()) {
-                    self.log(format!(
-                        "[{purpose}] adaptive timeout update failed stream={stream_hex}: {error}"
-                    ));
-                }
                 client.room_history_before(stream_id, page_size, cursor)
             };
             let page = match page_result {
