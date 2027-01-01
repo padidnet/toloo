@@ -693,6 +693,7 @@ fn apply_platform(artifact: &Path, version: &str, root: &Path) -> Result<String,
     }
     #[cfg(target_os = "android")]
     {
+        let _ = version;
         open_android_installer(artifact)?;
         Ok("Confirm installation in the Android package installer.".to_owned())
     }

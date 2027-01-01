@@ -1058,7 +1058,7 @@ impl Worker {
         full_limit: u16,
         purpose: &'static str,
     ) -> Result<(), String> {
-        let probe_entries = self.history_ids_probe(stream_id, HISTORY_PROBE_LIMIT, "probe")?;
+        let probe_entries = self.history_ids_probe(&stream_id, HISTORY_PROBE_LIMIT, "probe")?;
         let latest = probe_entries
             .last()
             .map(|entry| entry.eid)
@@ -1071,7 +1071,7 @@ impl Worker {
         self.latest_eids.insert(stream_id, latest);
         if full_limit <= HISTORY_PROBE_LIMIT {
             let (messages, eids) =
-                self.history_messages(stream_id, HISTORY_PROBE_LIMIT, purpose)?;
+                self.history_messages(&stream_id, HISTORY_PROBE_LIMIT, purpose)?;
             let latest = eids.last().copied().unwrap_or([0u8; 32]);
             self.latest_eids.insert(stream_id, latest);
             self.log(format!(
