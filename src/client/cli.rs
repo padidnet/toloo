@@ -153,11 +153,66 @@ impl ClientCli {
         I: IntoIterator<Item = String>,
     {
         let args: Vec<String> = args.into_iter().collect();
-        if args.first().map(String::as_str) == Some("bundle") {
-            return Self::parse_bundle(&args[1..]);
-        }
-        if args.first().map(String::as_str) == Some("optical-export") {
-            return Self::parse_optical_export(&args[1..]);
+        if let Some(position) = args
+            .iter()
+            .position(|arg| arg == "bundle" || arg == "optical-export")
+        {
+            let mut prefix = Self::default();
+            let mut index = 0usize;
+            while index < position {
+                let arg = &args[index];
+                if let Some(value) = arg.strip_prefix("--data-dir=") {
+                    set_data_dir(&mut prefix, value)?;
+                } else if arg == "--data-dir" {
+                    index += 1;
+                    let Some(value) = args.get(index) else {
+                        return Err(CliError::MissingValue("--data-dir"));
+                    };
+                    set_data_dir(&mut prefix, value)?;
+                } else if let Some(value) = arg.strip_prefix("--proxy-list=") {
+                    set_proxy_list(&mut prefix, value)?;
+                } else if arg == "--proxy-list" {
+                    index += 1;
+                    let Some(value) = args.get(index) else {
+                        return Err(CliError::MissingValue("--proxy-list"));
+                    };
+                    set_proxy_list(&mut prefix, value)?;
+                } else if let Some(value) = arg.strip_prefix("--transport=") {
+                    prefix.transport = BootstrapTransport::parse(value)?;
+                } else if arg == "--transport" {
+                    index += 1;
+                    let Some(value) = args.get(index) else {
+                        return Err(CliError::MissingValue("--transport"));
+                    };
+                    prefix.transport = BootstrapTransport::parse(value)?;
+                } else if arg == "-v" || arg == "--verbose" {
+                    prefix.verbose = prefix.verbose.saturating_add(1);
+                } else if arg.starts_with('-')
+                    && arg.len() > 1
+                    && arg[1..].chars().all(|character| character == 'v')
+                {
+                    prefix.verbose = prefix.verbose.saturating_add((arg.len() - 1) as u8);
+                } else {
+                    return Err(CliError::UnknownArgument(arg.clone()));
+                }
+                index += 1;
+            }
+            let mut cli = if args[position] == "bundle" {
+                Self::parse_bundle(&args[position + 1..])?
+            } else {
+                Self::parse_optical_export(&args[position + 1..])?
+            };
+            if prefix.data_dir.is_some() {
+                cli.data_dir = prefix.data_dir;
+            }
+            if prefix.proxy_list.is_some() {
+                cli.proxy_list = prefix.proxy_list;
+            }
+            if prefix.transport != BootstrapTransport::Auto {
+                cli.transport = prefix.transport;
+            }
+            cli.verbose = cli.verbose.saturating_add(prefix.verbose);
+            return Ok(cli);
         }
         let mut cli = Self::default();
         let mut index = 0usize;
@@ -314,6 +369,17 @@ impl ClientCli {
                             out = Some(PathBuf::from(value));
                         }
                         "--uri" => uri = true,
+                        "--verbose" | "-v" => cli.verbose = cli.verbose.saturating_add(1),
+                        "--data-dir" => {
+                            index += 1;
+                            let Some(value) = args.get(index) else {
+                                return Err(CliError::MissingValue("--data-dir"));
+                            };
+                            set_data_dir(&mut cli, value)?;
+                        }
+                        other if other.starts_with("--data-dir=") => {
+                            set_data_dir(&mut cli, &other["--data-dir=".len()..])?;
+                        }
                         other => return Err(CliError::UnknownArgument(other.to_owned())),
                     }
                     index += 1;
