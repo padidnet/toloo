@@ -1019,7 +1019,7 @@ mod tests {
     fn mpint_is_big_endian_without_reversal() {
         // RFC 8731 reinterprets the X25519 output as a network-order integer.
         let encoded = mpint(&[0x01, 0x02, 0x80, 0xff]);
-        assert_eq!(encoded, vec![0, 0, 0, 5, 0, 0x01, 0x02, 0x80, 0xff]);
+        assert_eq!(encoded, vec![0, 0, 0, 4, 0x01, 0x02, 0x80, 0xff]);
     }
 
     #[test]
