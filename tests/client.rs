@@ -1968,6 +1968,18 @@ fn bundle_cli_commands_and_pending_bubble_state_parse() {
         inspect.command,
         ClientCommand::BundleInspect { .. }
     ));
+    let prefixed = ClientCli::parse([
+        "--data-dir".to_owned(),
+        "/tmp/bundle-profile".to_owned(),
+        "bundle".to_owned(),
+        "inspect".to_owned(),
+        "fanak://b/AAAA".to_owned(),
+    ])
+    .unwrap();
+    assert_eq!(
+        prefixed.data_dir.as_deref(),
+        Some(std::path::Path::new("/tmp/bundle-profile"))
+    );
     let optical = ClientCli::parse([
         "optical-export".to_owned(),
         "/tmp/room.fanak".to_owned(),
