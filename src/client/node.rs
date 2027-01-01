@@ -168,9 +168,10 @@ impl NodeClient {
         };
         let authority = authority.split('/').next().unwrap_or(authority);
         let (host, port) = parse_authority(authority, default_port)?;
-        // The release WSS endpoint is reached by IP with a valid certificate
-        // SNI/Host name so restrictive networks see ordinary HTTPS traffic.
-        let connect_host = if secure && host == "netblocks-radar.com" {
+        // The release WSS endpoint is reached by IP with the real resolvable
+        // relay hostname for SNI/Host/certificate validation, avoiding a DNS
+        // dependency while looking like ordinary HTTPS to restrictive networks.
+        let connect_host = if secure && host == "de-1.netblocks-radar.com" {
             relay.host.as_str()
         } else {
             host.as_str()

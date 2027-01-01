@@ -9,7 +9,9 @@
 pub const BOOTSTRAP_RELAY_URI: &str = "toloo://relay/138.199.236.120:55501?pk=wa780RjiLCHuz6blVMK9j2TfPIutNF1dVVEGUKLPnw0&psk=cs23iOv5AXgp9Xy5BrK6GVtAZSZY87mwZTP6BLcPF9g&h=1da774d6,18ad916a,5037ec0c,dcf18c18&s=110,107&j=3,107,291&i1=stun";
 
 /// Preferred TLS Noise-over-WebSocket ingress served through HTTPS port 443.
-pub const BOOTSTRAP_RELAY_WSS_URL: &str = "wss://netblocks-radar.com";
+/// `de-1.netblocks-radar.com` resolves to `138.199.236.120` and is covered by
+/// the relay's wildcard certificate.
+pub const BOOTSTRAP_RELAY_WSS_URL: &str = "wss://de-1.netblocks-radar.com";
 
 /// Fallback Noise-over-WebSocket ingress served through HTTP port 80.
 pub const BOOTSTRAP_RELAY_WS_URL: &str = "ws://138.199.236.120";
