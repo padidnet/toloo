@@ -21,6 +21,7 @@ pub mod paths;
 pub mod quarantine;
 pub mod server_pool;
 pub mod sparks;
+pub mod ssh_tunnel;
 pub mod store;
 pub mod theme;
 pub mod tunnel;

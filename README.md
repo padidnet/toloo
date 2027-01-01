@@ -215,13 +215,21 @@ and private-chat support:
   (an existing `bootstrap_identity.txt` is preserved and used as the identity
   of record).
 - Transport dialing tries configured `--proxy-list` SOCKS5/HTTP endpoints,
-  then the TLS Noise-over-WebSocket ingress (`wss://o3-relay.w4r.app` on port
-  443 through Cloudflare's edge in front of o3, with real TLS and
-  certificate/SNI validation; override with `TOLOO_BOOTSTRAP_WSS_URL`), then optional plaintext
-  WebSocket via `TOLOO_BOOTSTRAP_WS_URL`, then the SSH-2.0-shaped Noise
-  ingress (`ssh-mimic`, port 22 on the o3 relay through the SSH-aware mux;
-  override with `TOLOO_BOOTSTRAP_SSH_PORT`), then native Stealth TCP on port
-  55501. The SSH-mimic transport exchanges normal OpenSSH-style
+  then on desktop the built-in real-OpenSSH tunnel: it spawns
+  `ssh -N -L 127.0.0.1:<ephemeral>:127.0.0.1:55502` to the o3 relay on port 22
+  using the restricted `toloo-tunnel` account/key (authorized only for
+  forwarding to the internal WebSocket listener; the key lives in
+  `assets/toloo_ssh_tunnel_ed25519`, override the ssh binary with
+  `TOLOO_SSH_BINARY`) and runs Noise_IKpsk2-over-WebSocket over that tunnel.
+  Next it tries the TLS Noise-over-WebSocket ingress
+  (`wss://o3-relay.w4r.app` on port 443 through Cloudflare's edge in front of
+  o3, with real TLS and certificate/SNI validation; override with
+  `TOLOO_BOOTSTRAP_WSS_URL`), optional plaintext WebSocket via
+  `TOLOO_BOOTSTRAP_WS_URL`, the SSH-2.0-shaped Noise ingress (`ssh-mimic`,
+  port 22 on the o3 relay through the SSH-aware mux; override with
+  `TOLOO_BOOTSTRAP_SSH_PORT`), and native Stealth TCP on port 55501.
+  `--transport ssh` tries the real SSH tunnel first and then falls back to the
+  SSH mimic. The SSH-mimic transport exchanges normal OpenSSH-style
   identification banners, frames Noise_IKpsk2 handshake and data messages
   inside SSH binary packets (`uint32 packet_length`, padding length, random
   padding), and supports both ChaChaPoly payloads and auth-only `c=0`

@@ -12,6 +12,7 @@ use crate::api::sync::{
     RoomHistoryChunkRequest, RoomHistoryIdsRequest, RoomHistoryRequest, RoomHistoryStatus,
 };
 use crate::api::{API_STREAM_ID, decode_hash32, decode_hex, encode_hex};
+use crate::client::ssh_tunnel::SshTunnel;
 use crate::config::RELEASE_PUBLISHER;
 use crate::protocol::registry::verify_baseline_registry;
 use crate::transport::noise::{
@@ -112,6 +113,7 @@ pub struct NodeClient {
     pending_frames: VecDeque<(FrameHeader, Vec<u8>)>,
     next_request_id: u32,
     io_timeout: Duration,
+    ssh_tunnel: Option<SshTunnel>,
 }
 
 impl NodeClient {
@@ -185,6 +187,7 @@ impl NodeClient {
             pending_frames: VecDeque::new(),
             next_request_id: 1,
             io_timeout: IO_TIMEOUT,
+            ssh_tunnel: None,
         })
     }
 
@@ -267,7 +270,24 @@ impl NodeClient {
             pending_frames: VecDeque::new(),
             next_request_id: 1,
             io_timeout: IO_TIMEOUT,
+            ssh_tunnel: None,
         })
+    }
+
+    /// Connect through a real OpenSSH `-L` tunnel to the relay's internal
+    /// WebSocket listener, then run Noise_IKpsk2-over-WebSocket over it.
+    pub fn connect_via_ssh_tunnel(
+        relay_uri: &str,
+        ssh_host: &str,
+        local_private_key: &[u8; 32],
+        device_id: u64,
+    ) -> Result<Self, String> {
+        let tunnel = SshTunnel::spawn(ssh_host, crate::bootstrap::BOOTSTRAP_RELAY_SSH_PORT)?;
+        let base = tunnel.ws_base_url();
+        let mut client = Self::connect_websocket(relay_uri, &base, local_private_key, device_id)
+            .map_err(|error| format!("ssh tunnel websocket: {error}"))?;
+        client.ssh_tunnel = Some(tunnel);
+        Ok(client)
     }
 
     /// Connect over an SSH-2.0-shaped TCP transport carrying Noise_IKpsk2
@@ -327,6 +347,7 @@ impl NodeClient {
             pending_frames: VecDeque::new(),
             next_request_id: 1,
             io_timeout: IO_TIMEOUT,
+            ssh_tunnel: None,
         })
     }
 
