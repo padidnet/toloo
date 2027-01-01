@@ -215,9 +215,9 @@ and private-chat support:
   (an existing `bootstrap_identity.txt` is preserved and used as the identity
   of record).
 - Transport dialing tries configured `--proxy-list` SOCKS5/HTTP endpoints,
-  then the TLS Noise-over-WebSocket ingress (`wss://o3.w4r.app` on port 443
-  with real TLS and certificate/SNI validation, connected to the pinned o3
-  IP; override with `TOLOO_BOOTSTRAP_WSS_URL`), then optional plaintext
+  then the TLS Noise-over-WebSocket ingress (`wss://o3-relay.w4r.app` on port
+  443 through Cloudflare's edge in front of o3, with real TLS and
+  certificate/SNI validation; override with `TOLOO_BOOTSTRAP_WSS_URL`), then optional plaintext
   WebSocket via `TOLOO_BOOTSTRAP_WS_URL`, then the SSH-2.0-shaped Noise
   ingress (`ssh-mimic`, port 22 on the o3 relay through the SSH-aware mux;
   override with `TOLOO_BOOTSTRAP_SSH_PORT`), then native Stealth TCP on port

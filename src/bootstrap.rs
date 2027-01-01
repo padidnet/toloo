@@ -10,8 +10,9 @@
 pub const BOOTSTRAP_RELAY_URI: &str = "fanak://relay/85.17.146.101:55501?pk=j3c6_a1z4HCjJI3qdgUS-7coII7vlkdmF4ELqMEXAzo&psk=qreg59YfbhXS3mTFZmfif3EyL-826HCVx0mJWhh2rUY&h=6ad60b4d,b9697e0a,a4173f4b,a680f35e&s=92,142&j=4,124,199&i1=quic";
 
 /// Preferred TLS Noise-over-WebSocket ingress for the o3 relay. It is served
-/// through Caddy on HTTPS port 443 with a valid certificate and real TLS.
-pub const BOOTSTRAP_RELAY_WSS_URL: &str = "wss://o3.w4r.app";
+/// through Cloudflare's HTTPS edge in front of Caddy, using real TLS and the
+/// wildcard certificate for `*.w4r.app`.
+pub const BOOTSTRAP_RELAY_WSS_URL: &str = "wss://o3-relay.w4r.app";
 
 /// Optional plaintext Noise-over-WebSocket ingress override via
 /// `TOLOO_BOOTSTRAP_WS_URL`. No default WS ingress is pinned for o3.
