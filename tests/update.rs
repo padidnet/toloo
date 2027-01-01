@@ -47,7 +47,7 @@ fn config_identity_matches_developer_public_key() {
     assert!(DEFAULT_UPSTREAM_URL.starts_with("https://github.com/"));
     assert_eq!(
         encode_hex(&RELEASE_SIGNER),
-        "55b953a961ecf4290910f4da3f0b731aa04de43c7893ccaa407adbd312085cf2"
+        "b75ff00359b1ba03f896cbe958842f69c41d0a14e5f7324df49121700e10c791"
     );
 }
 
