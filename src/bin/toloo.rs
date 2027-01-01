@@ -378,7 +378,7 @@ mod cli {
             .as_millis() as u64
     }
 
-    fn parse_id_32(value: &str, label: &str) -> Result<[u8; 32], String> {
+    fn parse_id_32(value: &str, label: &'static str) -> Result<[u8; 32], String> {
         let bytes = toloo::api::decode_hex(value.trim(), label)
             .map_err(|error| format!("invalid {label}: {error}"))?;
         bytes
