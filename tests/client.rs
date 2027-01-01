@@ -2028,7 +2028,7 @@ mod adaptive_path {
         let mut tuner = PathTuner::new(false);
         assert_eq!(tuner.page_limit(), 1);
         assert_eq!(tuner.poll_interval().as_millis(), 600);
-        assert_eq!(tuner.request_timeout().as_millis(), 12_000);
+        assert_eq!(tuner.request_timeout().as_millis(), 300_000);
 
         for _ in 0..8 {
             tuner.on_success(120, 1_000);
@@ -2056,7 +2056,7 @@ mod adaptive_path {
         assert_eq!(tuner.page_limit(), 1);
         assert_eq!(tuner.chunk_bytes(), 256);
         assert_eq!(tuner.poll_interval().as_millis(), 1_500);
-        assert!(tuner.request_timeout().as_millis() >= 9_000);
+        assert!(tuner.request_timeout().as_millis() >= 120_000);
         for _ in 0..4 {
             tuner.on_success(100, 1_000);
         }
@@ -2091,7 +2091,7 @@ mod adaptive_path {
         assert_eq!(tuner.page_limit(), 1);
         assert_eq!(tuner.chunk_bytes(), 32);
         assert_eq!(tuner.poll_interval().as_millis(), 1_500);
-        assert_eq!(tuner.request_timeout().as_millis(), 60_000);
+        assert_eq!(tuner.request_timeout().as_millis(), 600_000);
     }
 }
 

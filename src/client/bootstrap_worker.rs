@@ -36,8 +36,9 @@ const SLOW_POLL_INTERVAL_MS: u64 = 1500;
 const FAST_POLL_INTERVAL_MS: u64 = 600;
 const RECOVERY_POLL_INTERVAL_MS: u64 = 900;
 const MIN_REQUEST_TIMEOUT_MS: u64 = 6_000;
-const INITIAL_REQUEST_TIMEOUT_MS: u64 = 12_000;
-const MAX_REQUEST_TIMEOUT_MS: u64 = 60_000;
+const INITIAL_REQUEST_TIMEOUT_MS: u64 = 300_000;
+const MIN_FAILURE_TIMEOUT_MS: u64 = 120_000;
+const MAX_REQUEST_TIMEOUT_MS: u64 = 600_000;
 const MAX_ADAPTIVE_PAGE_LIMIT: u16 = 8;
 const MIN_CHUNK_BYTES: u16 = 32;
 const MAX_CHUNK_BYTES: u16 = 1024;
@@ -282,8 +283,8 @@ impl PathTuner {
         self.poll_interval_ms = SLOW_POLL_INTERVAL_MS;
         self.request_timeout_ms = self
             .request_timeout_ms
-            .saturating_mul(3)
-            .saturating_div(2)
+            .saturating_mul(2)
+            .max(MIN_FAILURE_TIMEOUT_MS)
             .clamp(MIN_REQUEST_TIMEOUT_MS, MAX_REQUEST_TIMEOUT_MS);
     }
 }
@@ -435,6 +436,7 @@ struct Worker {
     last_connect_attempt: Instant,
     connect_cursor: usize,
     advance_connect_cursor: bool,
+    preferred_transport: Option<String>,
     tuner: PathTuner,
 }
 
@@ -600,9 +602,21 @@ impl Worker {
             self.advance_connect_cursor = false;
         }
         let start = self.connect_cursor % attempts.len();
+        let mut order = (0..attempts.len()).collect::<Vec<_>>();
+        order.rotate_left(start);
+        if let Some(preferred) = &self.preferred_transport
+            && let Some(position) = order
+                .iter()
+                .position(|index| attempts[*index].label() == *preferred)
+        {
+            let index = order.remove(position);
+            order.insert(0, index);
+            self.log(format!(
+                "retrying last reachable transport first: {preferred}"
+            ));
+        }
         let mut errors = Vec::new();
-        for offset in 0..attempts.len() {
-            let index = (start + offset) % attempts.len();
+        for index in order {
             let attempt = &attempts[index];
             let label = attempt.label();
             let started = Instant::now();
@@ -618,6 +632,7 @@ impl Worker {
                     continue;
                 }
             };
+            self.preferred_transport = Some(label.clone());
             if let Err(error) = client.set_io_timeout(self.tuner.request_timeout()) {
                 self.log(format!("{label} adaptive timeout setup failed: {error}"));
             }
@@ -1403,6 +1418,7 @@ pub fn spawn_bootstrap_worker(
                 last_connect_attempt: Instant::now() - RECONNECT_RETRY_INTERVAL,
                 connect_cursor: 0,
                 advance_connect_cursor: false,
+                preferred_transport: None,
                 tuner,
             };
             worker.streams.insert(initial_stream);
