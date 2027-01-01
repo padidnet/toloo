@@ -396,14 +396,15 @@ impl ClientCli {
         let preset = preset.ok_or(CliError::MissingValue("--preset"))?;
         let format = format.ok_or(CliError::MissingValue("--format"))?;
         let out = out.ok_or(CliError::MissingValue("--out"))?;
-        let mut cli = Self::default();
-        cli.command = ClientCommand::OpticalExport {
-            input,
-            preset,
-            format,
-            out,
-        };
-        Ok(cli)
+        Ok(Self {
+            command: ClientCommand::OpticalExport {
+                input,
+                preset,
+                format,
+                out,
+            },
+            ..Self::default()
+        })
     }
 }
 
