@@ -66,17 +66,9 @@ pub struct NativeTunnel {
 impl NativeTunnel {
     pub fn spawn(host: &str, port: u16) -> Result<Self, String> {
         let mut session = SshSession::connect(host, port)?;
-        let (session_id, mut read_cipher, mut write_cipher) = session.handshake()?;
-        session.read_cipher = Some(
-            read_cipher
-                .take()
-                .ok_or_else(|| "missing read cipher".to_owned())?,
-        );
-        session.write_cipher = Some(
-            write_cipher
-                .take()
-                .ok_or_else(|| "missing write cipher".to_owned())?,
-        );
+        let (session_id, read_cipher, write_cipher) = session.handshake()?;
+        session.read_cipher = Some(read_cipher);
+        session.write_cipher = Some(write_cipher);
         session.authenticate(&session_id)?;
         let (server_channel, remote_window, remote_max_packet) = session.open_direct_tcpip()?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -396,7 +388,7 @@ impl SshReadHalf {
             self.stream
                 .read_exact(&mut body)
                 .map_err(|error| format!("SSH read packet failed: {error}"))?;
-            let tag = Tag::from_slice(&body[packet_len..]).clone();
+            let tag = *Tag::from_slice(&body[packet_len..]);
             body.truncate(packet_len);
             cipher.decrypt_packet(&length, &mut body, &tag)
         } else {
@@ -502,9 +494,7 @@ impl SshSession {
         Ok(())
     }
 
-    fn handshake(
-        &mut self,
-    ) -> Result<([u8; 32], Option<AesGcmState>, Option<AesGcmState>), String> {
+    fn handshake(&mut self) -> Result<([u8; 32], AesGcmState, AesGcmState), String> {
         self.client_kexinit = build_kexinit()?;
         let client_kexinit = self.client_kexinit.clone();
         self.send_packet(&client_kexinit)?;
@@ -557,7 +547,7 @@ impl SshSession {
         if server_newkeys.is_empty() {
             return Err("empty SSH NEWKEYS".to_owned());
         }
-        Ok((session_id, Some(read_cipher), Some(write_cipher)))
+        Ok((session_id, read_cipher, write_cipher))
     }
 
     fn authenticate(&mut self, session_id: &[u8; 32]) -> Result<(), String> {
@@ -686,7 +676,7 @@ impl SshSession {
             self.stream
                 .read_exact(&mut body)
                 .map_err(|error| format!("SSH read packet failed: {error}"))?;
-            let tag = Tag::from_slice(&body[packet_len..]).clone();
+            let tag = *Tag::from_slice(&body[packet_len..]);
             body.truncate(packet_len);
             cipher.decrypt_packet(&length, &mut body, &tag)
         } else {

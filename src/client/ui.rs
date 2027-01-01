@@ -3728,7 +3728,7 @@ impl ChatView {
             let channel = &BOOTSTRAP_CHANNELS[thread_index];
             let title = channel.name.to_owned();
             let meta = format!("{} · {}", room_info.name, channel.subcategory_name);
-            let avatar = initial_of(&room_info.name);
+            let avatar = initial_of(room_info.name);
             (
                 title,
                 meta,
