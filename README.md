@@ -217,13 +217,18 @@ and private-chat support:
 - Transport dialing tries configured `--proxy-list` SOCKS5/HTTP endpoints,
   then a TLS Noise-over-WebSocket ingress (`wss://de-1.netblocks-radar.com` on port
   443 with certificate/SNI validation, connected to the pinned DE relay IP),
-  then plaintext WebSocket (`ws://138.199.236.120` port 80), then native
-  Stealth TCP on port 55501. Direct connections clamp the advertised TCP MSS
-  to 1200 bytes by default (override with `TOLOO_TCP_MSS=<bytes>`, `0`
-  disables) so TLS certificates and RoomHistory responses fit reduced-MTU
-  paths, and handshake/I/O timeouts are 25s for lossy links. On disconnect the
-  client rotates to the next transport. Use `--transport auto|proxy|wss|ws|native`
-  to force a specific path. The UI only reports `Online` after the identity
+  then plaintext WebSocket (`ws://138.199.236.120` port 80), then the
+  SSH-2.0-shaped Noise ingress (`ssh-mimic`, port 55503 on the DE relay), then
+  native Stealth TCP on port 55501. The SSH-mimic transport exchanges normal
+  OpenSSH-style identification banners, frames Noise_IKpsk2 handshake and data
+  messages inside SSH binary packets (`uint32 packet_length`, padding length,
+  random padding), and supports both ChaChaPoly payloads and auth-only `c=0`
+  (configure `listen_ssh` / `ssh_cipher` in `[node]`; self-hosters can place it
+  on port 22 or any SSH-reachable port). Direct connections clamp the advertised
+  TCP MSS to 1200 bytes by default (override with `TOLOO_TCP_MSS=<bytes>`, `0`
+  disables), and request timeouts grow adaptively up to 10 minutes to survive
+  long TCP retransmission stalls. Use
+  `--transport auto|proxy|wss|ws|ssh|native` to force a specific path. The UI only reports `Online` after the identity
   envelope and active `RoomHistory` round-trip succeed. WebSocket binary
   messages distinguish coalesced frame batches from single encrypted frames by
   validating the batch structure, so a random single frame beginning with
@@ -460,18 +465,18 @@ release and shows a reactive update badge and Settings/Updates panel:
 Pushing a `v*` tag runs `.github/workflows/release.yml`. The workflow builds and packages release binaries for Linux x86_64, Android arm64 (test-signed APK), iOS arm64 (unsigned IPA), macOS x86_64 (runs on Apple Silicon via Rosetta 2), and Windows x86_64. As soon as the Linux build finishes, `publish-linux` creates (or updates) the GitHub release with the Linux archive and generated release notes, and the `sync-arch-package` job immediately updates the Arch package. Android publishes its unsigned APK to the same release; iOS, macOS, and Windows run in parallel as best-effort extras. If an extra fails or gets cancelled due to runner pressure, the Linux release and Arch package still complete:
 
 ```bash
-git tag v0.7.4
-git push origin v0.7.4
+git tag v0.7.5
+git push origin v0.7.5
 ```
 
-Expected assets for `v0.7.4`: `toloo-v0.7.4-linux-x86_64.tar.gz`, `toloo-v0.7.4-android-arm64.apk`, `toloo-v0.7.4-ios-arm64-unsigned.ipa`, `toloo-v0.7.4-macos-x86_64.tar.gz`, `toloo-v0.7.4-windows-x86_64.zip`, the static `toloo-server-v0.7.4-linux-x86_64-musl.tar.gz`, plus the signed `release-head.json` and `release-head.sig` update metadata.
+Expected assets for `v0.7.5`: `toloo-v0.7.5-linux-x86_64.tar.gz`, `toloo-v0.7.5-android-arm64.apk`, `toloo-v0.7.5-ios-arm64-unsigned.ipa`, `toloo-v0.7.5-macos-x86_64.tar.gz`, `toloo-v0.7.5-windows-x86_64.zip`, the static `toloo-server-v0.7.5-linux-x86_64-musl.tar.gz`, plus the signed `release-head.json` and `release-head.sig` update metadata.
 
 Manual releases can be started from the Actions tab (`Release` → `Run workflow`) or with `gh`. The `tag` input is created automatically by GitHub if it does not exist, and individual targets can be enabled or disabled:
 
 ```bash
-# Linux + Android test release: creates v0.7.4, publishes both artifacts and updates Arch package
+# Linux + Android test release: creates v0.7.5, publishes both artifacts and updates Arch package
 gh workflow run release.yml \
-  -f tag=v0.7.4 -f linux=true -f android=true -f ios=true \
+  -f tag=v0.7.5 -f linux=true -f android=true -f ios=true \
   -f macos=false -f windows=false -f server=true
 ```
 

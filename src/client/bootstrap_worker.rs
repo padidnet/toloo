@@ -12,8 +12,8 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bootstrap::{
-    BOOTSTRAP_CHANNELS, BOOTSTRAP_RELAY_HOST, BOOTSTRAP_RELAY_PORT, BOOTSTRAP_RELAY_URI,
-    BOOTSTRAP_RELAY_WS_URL,
+    BOOTSTRAP_CHANNELS, BOOTSTRAP_RELAY_HOST, BOOTSTRAP_RELAY_PORT, BOOTSTRAP_RELAY_SSH_PORT,
+    BOOTSTRAP_RELAY_URI, BOOTSTRAP_RELAY_WS_URL,
 };
 use crate::client::bootstrap_state::BootstrapState;
 use crate::client::bootstrap_wire::{
@@ -348,6 +348,7 @@ fn configured_proxies() -> Vec<ProxyEndpoint> {
 enum ConnectAttempt {
     WebSocket { base: String },
     Proxy { endpoint: ProxyEndpoint },
+    SshMimic,
     Native,
 }
 
@@ -361,6 +362,9 @@ impl ConnectAttempt {
                 endpoint.host,
                 endpoint.port
             ),
+            Self::SshMimic => {
+                format!("ssh-mimic tcp {BOOTSTRAP_RELAY_HOST}:{BOOTSTRAP_RELAY_SSH_PORT}")
+            }
             Self::Native => format!("native-tcp {BOOTSTRAP_RELAY_HOST}:{BOOTSTRAP_RELAY_PORT}"),
         }
     }
@@ -370,6 +374,7 @@ impl ConnectAttempt {
             Self::WebSocket { base } if base.starts_with("wss://") => BootstrapTransport::Wss,
             Self::WebSocket { .. } => BootstrapTransport::Ws,
             Self::Proxy { .. } => BootstrapTransport::Proxy,
+            Self::SshMimic => BootstrapTransport::Ssh,
             Self::Native => BootstrapTransport::Native,
         }
     }
@@ -484,6 +489,12 @@ impl Worker {
                 self.state.device_id,
                 endpoint,
             ),
+            ConnectAttempt::SshMimic => NodeClient::connect_ssh_mimic_at(
+                BOOTSTRAP_RELAY_URI,
+                Some(BOOTSTRAP_RELAY_SSH_PORT),
+                &self.state.seed,
+                self.state.device_id,
+            ),
             ConnectAttempt::Native => {
                 NodeClient::connect(BOOTSTRAP_RELAY_URI, &self.state.seed, self.state.device_id)
             }
@@ -577,6 +588,7 @@ impl Worker {
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| BOOTSTRAP_RELAY_WS_URL.to_owned());
         attempts.push(ConnectAttempt::WebSocket { base: ws_base });
+        attempts.push(ConnectAttempt::SshMimic);
         attempts.push(ConnectAttempt::Native);
         let selected = selected_transport();
         if selected != BootstrapTransport::Auto {

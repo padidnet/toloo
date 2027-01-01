@@ -20,6 +20,8 @@ pub const BOOTSTRAP_RELAY_WS_URL: &str = "ws://138.199.236.120";
 pub const BOOTSTRAP_RELAY_HOST: &str = "138.199.236.120";
 /// Remote DE relay TCP port for display.
 pub const BOOTSTRAP_RELAY_PORT: u16 = 55501;
+/// Remote DE relay SSH-mimic TCP port.
+pub const BOOTSTRAP_RELAY_SSH_PORT: u16 = 55503;
 
 /// One bootstrap channel/room with its deterministic room/channel identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

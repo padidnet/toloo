@@ -19,7 +19,7 @@ Options:
   --mock                 Launch with the deterministic offline mock corpus
   --data-dir <path>      Override the data directory (default: XDG data dir/toloo)
   --proxy-list <path>    Multi-proxy list (direct/socks5/socks5h/http)
-  --transport <mode>     auto | proxy | wss | ws | native (default: auto)
+  --transport <mode>     auto | proxy | wss | ws | ssh | native (default: auto)
   --slow                 Force conservative cadence (auto-adaptive by default)
   -v, --verbose          Increase diagnostic logging (repeatable: -vv, -vvv)
   -V, --version          Print version and exit
@@ -110,6 +110,7 @@ pub enum BootstrapTransport {
     Proxy,
     Wss,
     Ws,
+    Ssh,
     Native,
 }
 
@@ -120,6 +121,7 @@ impl BootstrapTransport {
             "proxy" => Ok(Self::Proxy),
             "wss" => Ok(Self::Wss),
             "ws" => Ok(Self::Ws),
+            "ssh" | "ssh-mimic" | "ssh_mimic" => Ok(Self::Ssh),
             "native" => Ok(Self::Native),
             _ => Err(CliError::InvalidValue("--transport")),
         }
@@ -131,6 +133,7 @@ impl BootstrapTransport {
             Self::Proxy => "proxy",
             Self::Wss => "wss",
             Self::Ws => "ws",
+            Self::Ssh => "ssh",
             Self::Native => "native",
         }
     }

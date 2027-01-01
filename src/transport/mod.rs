@@ -22,6 +22,8 @@ pub mod path;
 pub mod proxy;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod proxy_dial;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod ssh_mimic;
 pub mod stealth;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tcp;

@@ -29,9 +29,9 @@ use toloo::transport::{
     ProxyList, ProxyReplayGuard, RelayConfig, ResumeBody, WebSocket, build_responder_with_cipher,
     decode_ws_message_frames, encode_ws_frame_batch, handshake_ephemeral_key, has_known_magic,
     read_data_packet_with_cipher, read_init_packet_with_payload, read_tcp_packet,
-    read_ws_data_frame_with_cipher, read_ws_handshake_init_with_payload, tcp_length_mask,
-    write_data_packet_buffered_with_cipher, write_response_packet, write_tcp_packet,
-    write_ws_data_frame_with_cipher, write_ws_handshake_response, ws_path_for,
+    read_ws_data_frame_with_cipher, read_ws_handshake_init_with_payload, ssh_mimic,
+    tcp_length_mask, write_data_packet_buffered_with_cipher, write_response_packet,
+    write_tcp_packet, write_ws_data_frame_with_cipher, write_ws_handshake_response, ws_path_for,
 };
 
 const HELP: &str = "\
@@ -148,6 +148,7 @@ struct Shared {
     udp_cipher: CipherMode,
     tcp_cipher: CipherMode,
     ws_cipher: CipherMode,
+    ssh_cipher: CipherMode,
 }
 
 struct UdpSession {
@@ -513,8 +514,10 @@ fn spawn_node_daemon(
     };
     let tui_stats = Arc::new(RwLock::new(stats));
     let default_addr = format!("{}:{}", options.bind, config.port);
-    let explicit_listeners =
-        section.listen_udp.is_some() || section.listen_tcp.is_some() || section.listen_ws.is_some();
+    let explicit_listeners = section.listen_udp.is_some()
+        || section.listen_tcp.is_some()
+        || section.listen_ws.is_some()
+        || section.listen_ssh.is_some();
     let udp_addr = if explicit_listeners {
         section.listen_udp.clone()
     } else {
@@ -526,7 +529,8 @@ fn spawn_node_daemon(
         Some(default_addr.clone())
     };
     let ws_addr = section.listen_ws.clone();
-    if udp_addr.is_none() && tcp_addr.is_none() && ws_addr.is_none() {
+    let ssh_addr = section.listen_ssh.clone();
+    if udp_addr.is_none() && tcp_addr.is_none() && ws_addr.is_none() && ssh_addr.is_none() {
         return Err("node role has no listeners configured".to_owned());
     }
     let tcp_mask = tcp_length_mask(&config.stealth);
@@ -551,6 +555,7 @@ fn spawn_node_daemon(
         udp_cipher: section.udp_cipher,
         tcp_cipher: section.tcp_cipher,
         ws_cipher: section.ws_cipher,
+        ssh_cipher: section.ssh_cipher,
     });
     if !shared.proxy_list.is_empty() {
         eprintln!(
@@ -579,6 +584,13 @@ fn spawn_node_daemon(
         let ws_shared = shared.clone();
         thread::spawn(move || run_ws_loop(ws_shared, listener));
         eprintln!("toloo-server node WebSocket listening on ws://{addr}");
+    }
+    if let Some(addr) = ssh_addr {
+        let listener = TcpListener::bind(&addr)
+            .map_err(|error| format!("cannot bind SSH mimic {addr}: {error}"))?;
+        let ssh_shared = shared.clone();
+        thread::spawn(move || run_ssh_loop(ssh_shared, listener));
+        eprintln!("toloo-server node SSH-mimic listening on ssh://{addr}");
     }
     let maintenance_shared = shared.clone();
     let metric_interval = options.metrics_interval_secs.max(1);
@@ -1660,6 +1672,223 @@ fn handle_ws_connection(shared: Arc<Shared>, stream: TcpStream) {
             } else {
                 increment_dropped(&shared);
             }
+        }
+    }
+    {
+        let mut router = shared
+            .router
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        router.remove_device(&sender_pk, device_id);
+    }
+    release_worker(&shared, worker_id);
+    publish_stats(&shared);
+}
+
+fn run_ssh_loop(shared: Arc<Shared>, listener: TcpListener) {
+    for stream in listener.incoming().flatten() {
+        let shared = shared.clone();
+        let _ = thread::Builder::new()
+            .name("toloo-ssh-conn".to_owned())
+            .stack_size(256 * 1024)
+            .spawn(move || handle_ssh_connection(shared, stream));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_ssh_frame(
+    shared: &Shared,
+    stream: &mut TcpStream,
+    transport: &mut TransportState,
+    cipher: CipherMode,
+    frame_type: u8,
+    payload: &[u8],
+) -> bool {
+    if payload.len() > u16::MAX as usize {
+        return false;
+    }
+    let header = FrameHeader {
+        frame_type,
+        stream_id: API_STREAM_ID,
+        payload_len: payload.len() as u16,
+        flags: 0,
+        reserved: 0,
+    };
+    match write_ws_data_frame_with_cipher(cipher, transport, &header, payload) {
+        Ok(message) if ssh_mimic::write_packet(stream, &message).is_ok() => {
+            record_network(shared, 0, (message.len() + 5) as u64, 1);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn send_ssh_api_outputs(
+    shared: &Shared,
+    stream: &mut TcpStream,
+    transport: &mut TransportState,
+    cipher: CipherMode,
+    outputs: Vec<ApiOutput>,
+) {
+    for output in outputs {
+        match output {
+            ApiOutput::Data(frame_type, response) => {
+                let _ = send_ssh_frame(shared, stream, transport, cipher, frame_type, &response);
+            }
+            ApiOutput::RawChunk(plan) => {
+                let timer = CostTimer::start(shared.metrics.as_ref());
+                stream_raw_plan(shared, &plan, |frame_type, bytes| {
+                    let _ = send_ssh_frame(shared, stream, transport, cipher, frame_type, bytes);
+                });
+                timer.finish(false);
+            }
+            ApiOutput::RawChunkRange(plan) => {
+                let timer = CostTimer::start(shared.metrics.as_ref());
+                stream_raw_range_plan(shared, &plan, |frame_type, bytes| {
+                    let _ = send_ssh_frame(shared, stream, transport, cipher, frame_type, bytes);
+                });
+                timer.finish(false);
+            }
+        }
+    }
+}
+
+fn handle_ssh_connection(shared: Arc<Shared>, mut stream: TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
+    if ssh_mimic::exchange_banners(&mut stream, false).is_err() {
+        increment_dropped(&shared);
+        return;
+    }
+    let first = match ssh_mimic::read_packet(&mut stream) {
+        Ok(packet) => packet,
+        Err(_) => {
+            increment_dropped(&shared);
+            return;
+        }
+    };
+    let Some(ephemeral) = first
+        .get(..32)
+        .and_then(|slice| <[u8; 32]>::try_from(slice).ok())
+    else {
+        increment_dropped(&shared);
+        return;
+    };
+    {
+        let mut router = shared
+            .router
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !router.accept_ephemeral_key(&ephemeral, now_secs()) {
+            increment_dropped(&shared);
+            return;
+        }
+    }
+    let mut handshake = match build_responder_with_cipher(
+        &shared.config.private_key,
+        &shared.config.psk,
+        shared.ssh_cipher,
+    ) {
+        Ok(handshake) => handshake,
+        Err(_) => {
+            increment_dropped(&shared);
+            return;
+        }
+    };
+    let (device_id, initial_payload) =
+        match read_ws_handshake_init_with_payload(&mut handshake, &first) {
+            Ok(values) => values,
+            Err(_) => {
+                increment_dropped(&shared);
+                return;
+            }
+        };
+    if !initial_payload.is_empty() && parse_idempotent_flight1_payload(&initial_payload).is_none() {
+        increment_dropped(&shared);
+        return;
+    }
+    let sender_pk: [u8; 32] = match handshake
+        .get_remote_static()
+        .and_then(|bytes| bytes.try_into().ok())
+    {
+        Some(bytes) => bytes,
+        None => {
+            increment_dropped(&shared);
+            return;
+        }
+    };
+    let response = match write_ws_handshake_response(&mut handshake, now_secs()) {
+        Ok(response) => response,
+        Err(_) => {
+            increment_dropped(&shared);
+            return;
+        }
+    };
+    if ssh_mimic::write_packet(&mut stream, &response).is_err() {
+        increment_dropped(&shared);
+        return;
+    }
+    let mut transport = match handshake.into_transport_mode() {
+        Ok(transport) => transport,
+        Err(_) => {
+            increment_dropped(&shared);
+            return;
+        }
+    };
+    let session_id = next_session_id(&shared);
+    let worker_id = {
+        let mut supervisor = shared
+            .supervisor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match supervisor.assign_session(now_ms()) {
+            Ok(assignment) => assignment.worker_id,
+            Err(_) => return,
+        }
+    };
+    {
+        let mut router = shared
+            .router
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        router.register_device(sender_pk, device_id, session_id, None, now_ms());
+    }
+    publish_stats(&shared);
+    if !initial_payload.is_empty() {
+        let responses = handle_api_payload(&shared, &initial_payload);
+        send_ssh_api_outputs(
+            &shared,
+            &mut stream,
+            &mut transport,
+            shared.ssh_cipher,
+            responses,
+        );
+    }
+    while let Ok(packet) = ssh_mimic::read_packet(&mut stream) {
+        record_network(&shared, (packet.len() + 5) as u64, 0, 1);
+        let (header, payload) =
+            match read_ws_data_frame_with_cipher(shared.ssh_cipher, &mut transport, &packet) {
+                Ok(frame) => frame,
+                Err(_) => continue,
+            };
+        if header.frame_type != FRAME_TYPE_DATA {
+            continue;
+        }
+        if header.stream_id == API_STREAM_ID {
+            let responses = handle_api_payload(&shared, &payload);
+            send_ssh_api_outputs(
+                &shared,
+                &mut stream,
+                &mut transport,
+                shared.ssh_cipher,
+                responses,
+            );
+        } else if shared.policy.admits(&payload) {
+            accept_wire_envelopes(&shared, "ssh", payload);
+            publish_stats(&shared);
+        } else {
+            increment_dropped(&shared);
         }
     }
     {

@@ -41,6 +41,7 @@ pub struct NodeSection {
     pub listen_udp: Option<String>,
     pub listen_tcp: Option<String>,
     pub listen_ws: Option<String>,
+    pub listen_ssh: Option<String>,
     pub workers: usize,
     pub pool_path: Option<PathBuf>,
     /// Default listener cipher (`chachapoly` unless overridden).
@@ -48,6 +49,7 @@ pub struct NodeSection {
     pub udp_cipher: CipherMode,
     pub tcp_cipher: CipherMode,
     pub ws_cipher: CipherMode,
+    pub ssh_cipher: CipherMode,
     pub max_pool_bytes: Option<u64>,
 }
 
@@ -58,12 +60,14 @@ impl Default for NodeSection {
             listen_udp: None,
             listen_tcp: None,
             listen_ws: None,
+            listen_ssh: None,
             workers: 4,
             pool_path: None,
             cipher: CipherMode::ChaChaPoly,
             udp_cipher: CipherMode::ChaChaPoly,
             tcp_cipher: CipherMode::ChaChaPoly,
             ws_cipher: CipherMode::ChaChaPoly,
+            ssh_cipher: CipherMode::ChaChaPoly,
             max_pool_bytes: None,
         }
     }
@@ -183,6 +187,9 @@ impl RelayTomlConfig {
                         "listen_ws" => {
                             node.listen_ws = Some(parse_string(value, line_number)?);
                         }
+                        "listen_ssh" => {
+                            node.listen_ssh = Some(parse_string(value, line_number)?);
+                        }
                         "workers" => {
                             node.workers = parse_usize(value, line_number)?;
                         }
@@ -195,6 +202,7 @@ impl RelayTomlConfig {
                             node.udp_cipher = cipher;
                             node.tcp_cipher = cipher;
                             node.ws_cipher = cipher;
+                            node.ssh_cipher = cipher;
                         }
                         "listen_udp_cipher" | "udp_cipher" | "cipher_udp" => {
                             node.udp_cipher = parse_cipher(value, line_number)?;
@@ -204,6 +212,9 @@ impl RelayTomlConfig {
                         }
                         "listen_ws_cipher" | "ws_cipher" | "cipher_ws" => {
                             node.ws_cipher = parse_cipher(value, line_number)?;
+                        }
+                        "listen_ssh_cipher" | "ssh_cipher" | "cipher_ssh" => {
+                            node.ssh_cipher = parse_cipher(value, line_number)?;
                         }
                         "max_pool_bytes" | "max_disk_bytes" => {
                             node.max_pool_bytes = Some(parse_u64(value, line_number)?);

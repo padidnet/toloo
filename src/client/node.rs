@@ -16,9 +16,12 @@ use crate::config::RELEASE_PUBLISHER;
 use crate::protocol::registry::verify_baseline_registry;
 use crate::transport::noise::{
     DataPacketBuffer, build_initiator_with_cipher, read_data_packet_with_cipher,
-    read_response_packet, write_data_packet_buffered_with_cipher, write_init_packet_with_payload,
+    read_response_packet, read_ws_data_frame_with_cipher, read_ws_handshake_response,
+    write_data_packet_buffered_with_cipher, write_init_packet_with_payload,
+    write_ws_data_frame_with_cipher, write_ws_handshake_init_with_payload,
 };
 use crate::transport::proxy::ProxyEndpoint;
+use crate::transport::ssh_mimic;
 use crate::transport::stealth::{
     CipherMode, FRAME_TYPE_DATA, FrameHeader, RelayUri, StealthConfig,
 };
@@ -90,6 +93,11 @@ enum NodeTransport {
         ws: WebSocket,
         session: Box<WsNoiseClient>,
     },
+    SshMimic {
+        stream: TcpStream,
+        transport: snow::TransportState,
+        cipher: CipherMode,
+    },
 }
 
 impl NodeTransport {
@@ -97,6 +105,7 @@ impl NodeTransport {
         match self {
             Self::Native { .. } => "native-tcp",
             Self::WebSocket { .. } => "websocket",
+            Self::SshMimic { .. } => "ssh-mimic",
         }
     }
 }
@@ -261,6 +270,66 @@ impl NodeClient {
         })
     }
 
+    /// Connect over an SSH-2.0-shaped TCP transport carrying Noise_IKpsk2
+    /// inside SSH binary packets. Uses the relay URI port.
+    pub fn connect_ssh_mimic(
+        relay_uri: &str,
+        local_private_key: &[u8; 32],
+        device_id: u64,
+    ) -> Result<Self, String> {
+        Self::connect_ssh_mimic_at(relay_uri, None, local_private_key, device_id)
+    }
+
+    /// Connect over the SSH-mimic transport, optionally overriding the TCP
+    /// port (used when the bootstrap relay exposes SSH mimic on another port).
+    pub fn connect_ssh_mimic_at(
+        relay_uri: &str,
+        port_override: Option<u16>,
+        local_private_key: &[u8; 32],
+        device_id: u64,
+    ) -> Result<Self, String> {
+        let mut relay = RelayUri::parse(relay_uri).map_err(|error| error.to_string())?;
+        if let Some(port) = port_override {
+            relay.port = port;
+        }
+        let mut stream = connect_tcp(&relay.host, relay.port)?;
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
+        ssh_mimic::exchange_banners(&mut stream, true)
+            .map_err(|error| format!("ssh banner exchange: {error}"))?;
+        let mut handshake = build_initiator_with_cipher(
+            local_private_key,
+            &relay.public_key,
+            &relay.psk,
+            relay.cipher,
+        )
+        .map_err(|error| format!("noise initiator: {error}"))?;
+        let init = write_ws_handshake_init_with_payload(&mut handshake, device_id, &[])
+            .map_err(|error| format!("noise first flight: {error}"))?;
+        ssh_mimic::write_packet(&mut stream, &init)
+            .map_err(|error| format!("ssh handshake send: {error}"))?;
+        let response = ssh_mimic::read_packet(&mut stream)
+            .map_err(|error| format!("ssh handshake read: {error}"))?;
+        read_ws_handshake_response(&mut handshake, &response)
+            .map_err(|error| format!("noise response: {error}"))?;
+        let transport = handshake
+            .into_transport_mode()
+            .map_err(|error| format!("noise transport: {error}"))?;
+        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+        Ok(Self {
+            transport: NodeTransport::SshMimic {
+                stream,
+                transport,
+                cipher: relay.cipher,
+            },
+            pending_frames: VecDeque::new(),
+            next_request_id: 1,
+            io_timeout: IO_TIMEOUT,
+        })
+    }
+
     /// Transport name for verbose diagnostics.
     pub fn transport_label(&self) -> &'static str {
         self.transport.label()
@@ -282,6 +351,14 @@ impl NodeClient {
                     .map_err(|error| format!("websocket read timeout: {error}"))?;
                 ws.set_write_timeout(Some(timeout))
                     .map_err(|error| format!("websocket write timeout: {error}"))?;
+            }
+            NodeTransport::SshMimic { stream, .. } => {
+                stream
+                    .set_read_timeout(Some(timeout))
+                    .map_err(|error| format!("ssh read timeout: {error}"))?;
+                stream
+                    .set_write_timeout(Some(timeout))
+                    .map_err(|error| format!("ssh write timeout: {error}"))?;
             }
         }
         self.io_timeout = timeout;
@@ -642,6 +719,24 @@ impl NodeClient {
                 ws.send_binary(&encrypted)
                     .map_err(|error| format!("ws frame write: {}", io_message(&error, io_timeout)))
             }
+            NodeTransport::SshMimic {
+                stream,
+                transport,
+                cipher,
+            } => {
+                let encrypted =
+                    write_ws_data_frame_with_cipher(*cipher, transport, &header, payload)
+                        .map_err(|error| format!("ssh frame seal: {error}"))?;
+                node_log(format!(
+                    "[{label}] send ssh packet bytes={} (stream={} type={} payload={})",
+                    encrypted.len() + 5,
+                    stream_id,
+                    frame_type,
+                    payload.len()
+                ));
+                ssh_mimic::write_packet(stream, &encrypted)
+                    .map_err(|error| format!("ssh frame write: {error}"))
+            }
         };
         if result.is_ok() {
             node_log(format!(
@@ -715,6 +810,27 @@ impl NodeClient {
                     ));
                     queued.extend(rest);
                     break Ok(first);
+                }
+            },
+            NodeTransport::SshMimic {
+                stream,
+                transport,
+                cipher,
+            } => loop {
+                let packet = ssh_mimic::read_packet(stream)
+                    .map_err(|error| format!("ssh frame read: {error}"))?;
+                let packet_len = packet.len();
+                let (header, payload) = read_ws_data_frame_with_cipher(*cipher, transport, &packet)
+                    .map_err(|error| format!("ssh frame open: {error}"))?;
+                if header.frame_type == FRAME_TYPE_DATA {
+                    node_log(format!(
+                        "[ssh-mimic] recv frame stream={} type={} payload={} wire={}",
+                        header.stream_id,
+                        header.frame_type,
+                        payload.len(),
+                        packet_len + 5
+                    ));
+                    break Ok((header, payload));
                 }
             },
         };

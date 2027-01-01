@@ -132,6 +132,9 @@ fn bootstrap_identity_and_message_roundtrip_over_native_tcp() {
     let ws_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let ws_port = ws_listener.local_addr().unwrap().port();
     drop(ws_listener);
+    let ssh_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ssh_port = ssh_listener.local_addr().unwrap().port();
+    drop(ssh_listener);
 
     let keygen = Command::new(server_exe)
         .args([
@@ -156,7 +159,7 @@ fn bootstrap_identity_and_message_roundtrip_over_native_tcp() {
     fs::write(
         &config_path,
         format!(
-            "[node]\nenabled = true\nlisten_tcp = \"127.0.0.1:{port}\"\nlisten_ws = \"127.0.0.1:{ws_port}\"\nworkers = 2\npool_path = \"{}\"\nmax_pool_bytes = 4194304\n",
+            "[node]\nenabled = true\nlisten_tcp = \"127.0.0.1:{port}\"\nlisten_ws = \"127.0.0.1:{ws_port}\"\nlisten_ssh = \"127.0.0.1:{ssh_port}\"\nssh_cipher = \"none\"\nworkers = 2\npool_path = \"{}\"\nmax_pool_bytes = 4194304\n",
             pool_path.display()
         ),
     )
@@ -260,6 +263,29 @@ fn bootstrap_identity_and_message_roundtrip_over_native_tcp() {
         .unwrap()
         .expect("stored websocket envelope is not a text message");
     assert_eq!(ws_message.text, "hello from websocket");
+
+    // Verify the SSH-2.0-shaped Noise ingress (including the auth-only
+    // `c=0` cipher option) works end to end.
+    let ssh_uri = format!("{relay_uri}&c=0");
+    let mut ssh_client =
+        NodeClient::connect_ssh_mimic_at(&ssh_uri, Some(ssh_port), &state.seed, state.device_id)
+            .unwrap();
+    assert_eq!(ssh_client.transport_label(), "ssh-mimic");
+    let ssh_hello = ssh_client.hello().unwrap();
+    assert_eq!(ssh_hello.api_version, toloo::api::TOLOO_API_VERSION);
+    let (ssh_message_bytes, ssh_message_eid) =
+        build_message_envelope(&state, channel.room_id, "hello from ssh mimic", now_ms()).unwrap();
+    ssh_client.send_envelope(&ssh_message_bytes).unwrap();
+    let ssh_history = ssh_client
+        .room_history_ids_before(&channel.room_id, 16, None)
+        .unwrap();
+    assert!(
+        ssh_history
+            .0
+            .iter()
+            .any(|entry| entry.eid == ssh_message_eid),
+        "ssh-mimic envelope was not returned by RoomHistoryIds"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

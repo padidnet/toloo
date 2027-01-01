@@ -1978,6 +1978,8 @@ fn bundle_cli_commands_and_pending_bubble_state_parse() {
     .unwrap();
     let slow = ClientCli::parse(["--slow".to_owned()]).unwrap();
     assert!(slow.slow);
+    let ssh = ClientCli::parse(["--transport".to_owned(), "ssh".to_owned()]).unwrap();
+    assert_eq!(ssh.transport, BootstrapTransport::Ssh);
     assert_eq!(
         prefixed.data_dir.as_deref(),
         Some(std::path::Path::new("/tmp/bundle-profile"))
