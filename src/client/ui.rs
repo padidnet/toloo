@@ -4627,12 +4627,10 @@ fn update_action_button(
             }),
         )
         .child(label)
+        .into_any_element()
 }
 
-fn update_cancel_button(
-    label: &'static str,
-    cx: &mut Context<ChatView>,
-) -> gpui_kit::Stateful<Div> {
+fn update_cancel_button(label: &'static str, cx: &mut Context<ChatView>) -> AnyElement {
     div()
         .id("update-cancel")
         .test_support()
