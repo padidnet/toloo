@@ -2065,7 +2065,11 @@ mod adaptive_path {
             1,
             "learned cap holds immediately after a failure"
         );
-        assert_eq!(tuner.chunk_bytes(), 512);
+        assert_eq!(
+            tuner.chunk_bytes(),
+            256,
+            "failed chunk size must not be probed again immediately"
+        );
         for _ in 0..64 {
             tuner.on_success(100, 1_000);
         }

@@ -64,6 +64,7 @@ pub struct PathTuner {
     smoothed_latency_ms: u64,
     last_bytes: usize,
     chunk_bytes: u16,
+    max_chunk_bytes: u16,
     chunk_success_streak: u32,
     recovery_successes: u32,
 }
@@ -89,6 +90,7 @@ impl PathTuner {
             smoothed_latency_ms: 0,
             last_bytes: 0,
             chunk_bytes: MIN_CHUNK_BYTES,
+            max_chunk_bytes: MAX_CHUNK_BYTES,
             chunk_success_streak: 0,
             recovery_successes: 0,
         }
@@ -99,7 +101,7 @@ impl PathTuner {
         if self.forced_slow {
             MIN_CHUNK_BYTES
         } else {
-            self.chunk_bytes
+            self.chunk_bytes.min(self.max_chunk_bytes)
         }
     }
 
@@ -137,7 +139,7 @@ impl PathTuner {
 
     pub fn parameters(&self) -> String {
         format!(
-            "mode={} page_limit={} max_page_limit={} chunk_bytes={} poll_ms={} timeout_ms={} latency_ms={} successes={} failures={} bytes={}",
+            "mode={} page_limit={} max_page_limit={} chunk_bytes={} max_chunk_bytes={} poll_ms={} timeout_ms={} latency_ms={} successes={} failures={} bytes={}",
             if self.forced_slow { "slow" } else { "adaptive" },
             self.page_limit(),
             if self.forced_slow {
@@ -146,6 +148,11 @@ impl PathTuner {
                 self.max_page_limit
             },
             self.chunk_bytes(),
+            if self.forced_slow {
+                MIN_CHUNK_BYTES
+            } else {
+                self.max_chunk_bytes
+            },
             self.poll_interval().as_millis(),
             self.request_timeout().as_millis(),
             self.smoothed_latency_ms,
@@ -209,17 +216,27 @@ impl PathTuner {
             self.chunk_bytes = self
                 .chunk_bytes
                 .saturating_mul(2)
-                .clamp(MIN_CHUNK_BYTES, MAX_CHUNK_BYTES);
+                .clamp(MIN_CHUNK_BYTES, MAX_CHUNK_BYTES)
+                .min(self.max_chunk_bytes);
         }
         self.recovery_successes = self.recovery_successes.saturating_add(1);
         if self.recovery_successes >= CAP_RECOVERY_SUCCESSES
-            && self.max_page_limit < MAX_ADAPTIVE_PAGE_LIMIT
+            && (self.max_page_limit < MAX_ADAPTIVE_PAGE_LIMIT
+                || self.max_chunk_bytes < MAX_CHUNK_BYTES)
         {
-            self.max_page_limit = match self.max_page_limit {
-                0 | 1 => 2,
-                2 => 4,
-                _ => 8,
-            };
+            if self.max_page_limit < MAX_ADAPTIVE_PAGE_LIMIT {
+                self.max_page_limit = match self.max_page_limit {
+                    0 | 1 => 2,
+                    2 => 4,
+                    _ => 8,
+                };
+            }
+            if self.max_chunk_bytes < MAX_CHUNK_BYTES {
+                self.max_chunk_bytes = self
+                    .max_chunk_bytes
+                    .saturating_mul(2)
+                    .clamp(MIN_CHUNK_BYTES, MAX_CHUNK_BYTES);
+            }
             self.recovery_successes = 0;
         }
         if self.poll_interval_ms <= FAST_POLL_INTERVAL_MS
@@ -242,10 +259,17 @@ impl PathTuner {
         self.success_streak = 0;
         self.chunk_success_streak = 0;
         self.recovery_successes = 0;
+        if self.chunk_bytes > MIN_CHUNK_BYTES {
+            self.max_chunk_bytes = self
+                .chunk_bytes
+                .saturating_div(2)
+                .clamp(MIN_CHUNK_BYTES, MAX_CHUNK_BYTES);
+        }
         self.chunk_bytes = self
             .chunk_bytes
             .saturating_div(2)
-            .clamp(MIN_CHUNK_BYTES, MAX_CHUNK_BYTES);
+            .clamp(MIN_CHUNK_BYTES, MAX_CHUNK_BYTES)
+            .min(self.max_chunk_bytes);
         if self.page_limit > 1 {
             self.max_page_limit = match self.page_limit {
                 2 => 1,
