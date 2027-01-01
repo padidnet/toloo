@@ -17,3 +17,6 @@ mobile/android/local.properties
 mobile/ios/*.xcodeproj
 mobile/ios/build
 *.ipa
+
+__pycache__/
+*.pyc
