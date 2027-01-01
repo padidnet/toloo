@@ -38,6 +38,7 @@ const HISTORY_PROBE_LIMIT: u16 = 1;
 type HistorySignature = ([u8; 32], u64, usize);
 
 static VERBOSE: AtomicBool = AtomicBool::new(false);
+static SLOW_MODE: AtomicBool = AtomicBool::new(false);
 static PROXY_ENDPOINTS: RwLock<Vec<ProxyEndpoint>> = RwLock::new(Vec::new());
 static TRANSPORT: RwLock<BootstrapTransport> = RwLock::new(BootstrapTransport::Auto);
 
@@ -70,6 +71,27 @@ pub fn set_bootstrap_proxy_endpoints(endpoints: Vec<ProxyEndpoint>) {
 
 fn bootstrap_verbose() -> bool {
     VERBOSE.load(Ordering::Relaxed)
+}
+
+/// Enable conservative polling cadence for extremely lossy links.
+pub fn set_bootstrap_slow(enabled: bool) {
+    SLOW_MODE.store(enabled, Ordering::Relaxed);
+}
+
+fn active_poll_interval() -> Duration {
+    if SLOW_MODE.load(Ordering::Relaxed) {
+        Duration::from_millis(1500)
+    } else {
+        ACTIVE_POLL_INTERVAL
+    }
+}
+
+fn background_poll_interval() -> Duration {
+    if SLOW_MODE.load(Ordering::Relaxed) {
+        Duration::from_millis(1500)
+    } else {
+        BACKGROUND_POLL_INTERVAL
+    }
 }
 
 fn configured_proxies() -> Vec<ProxyEndpoint> {
@@ -374,7 +396,7 @@ impl Worker {
                     ));
                     let now = Instant::now();
                     self.last_active_poll = now;
-                    self.last_background_poll = now - BACKGROUND_POLL_INTERVAL;
+                    self.last_background_poll = now - background_poll_interval();
                     self.last_connect_attempt = now;
                     self.status(
                         "Online",
@@ -422,24 +444,60 @@ impl Worker {
             .as_ref()
             .map(|client| client.transport_label())
             .unwrap_or("none");
+        let page_size = 1u16;
         self.log(format!(
-            "[{purpose}] RoomHistory request stream={stream_hex} limit={limit} transport={transport}"
+            "[{purpose}] RoomHistory paged request stream={stream_hex} total_limit={limit} page_limit={page_size} transport={transport}"
         ));
-        let records = {
-            let Some(client) = self.client.as_mut() else {
-                return Err("not connected".to_owned());
+        let mut records = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut cursor: Option<u64> = None;
+        let mut pages = 0usize;
+        while pages < usize::from(limit) {
+            let page = {
+                let Some(client) = self.client.as_mut() else {
+                    return Err("not connected".to_owned());
+                };
+                match client.room_history_before(stream_id, page_size, cursor) {
+                    Ok(page) => page,
+                    Err(error) => {
+                        self.log(format!(
+                            "[{purpose}] RoomHistory page {} failed stream={stream_hex} after {} ms: {error}",
+                            pages + 1,
+                            started.elapsed().as_millis()
+                        ));
+                        return Err(error);
+                    }
+                }
             };
-            match client.room_history(stream_id, limit) {
-                Ok(records) => records,
-                Err(error) => {
-                    self.log(format!(
-                        "[{purpose}] RoomHistory failed stream={stream_hex} after {} ms: {error}",
-                        started.elapsed().as_millis()
-                    ));
-                    return Err(error);
+            pages += 1;
+            if page.is_empty() {
+                break;
+            }
+            let mut oldest_timestamp = None;
+            let mut added = false;
+            for record in page {
+                if oldest_timestamp.is_none_or(|ts: u64| record.timestamp_ms < ts) {
+                    oldest_timestamp = Some(record.timestamp_ms);
+                }
+                if seen.insert(record.eid) {
+                    records.push(record);
+                    added = true;
                 }
             }
-        };
+            if !added {
+                break;
+            }
+            if records.len() >= usize::from(limit) {
+                break;
+            }
+            match oldest_timestamp {
+                Some(timestamp) if timestamp > 0 => {
+                    cursor = Some(timestamp.saturating_sub(1));
+                }
+                _ => break,
+            }
+        }
+        records.sort_by_key(|record| (record.timestamp_ms, record.eid));
         let record_count = records.len();
         let byte_count: usize = records.iter().map(|record| record.bytes.len()).sum();
         let mut messages = Vec::new();
@@ -459,7 +517,7 @@ impl Worker {
         }
         messages.sort_by_key(|message| (message.timestamp_ms, message.eid));
         self.log(format!(
-            "[{purpose}] RoomHistory response stream={stream_hex} records={record_count} bytes={byte_count} elapsed={} ms",
+            "[{purpose}] RoomHistory paged response stream={stream_hex} records={record_count} pages={pages} bytes={byte_count} elapsed={} ms",
             started.elapsed().as_millis()
         ));
         Ok((messages, eids))
@@ -732,7 +790,7 @@ impl Worker {
             return;
         }
 
-        if now.duration_since(self.last_active_poll) >= ACTIVE_POLL_INTERVAL {
+        if now.duration_since(self.last_active_poll) >= active_poll_interval() {
             self.last_active_poll = now;
             let stream_id = self.active_stream;
             if let Err(error) =
@@ -743,7 +801,7 @@ impl Worker {
             }
         }
 
-        if now.duration_since(self.last_background_poll) >= BACKGROUND_POLL_INTERVAL {
+        if now.duration_since(self.last_background_poll) >= background_poll_interval() {
             self.last_background_poll = now;
             let streams = self.streams.iter().copied().collect::<Vec<_>>();
             if streams.len() > 1 {
@@ -829,8 +887,8 @@ pub fn spawn_bootstrap_worker(
                 profiles: BTreeMap::new(),
                 profile_attempts: BTreeMap::new(),
                 pending_profiles: VecDeque::new(),
-                last_active_poll: Instant::now() - ACTIVE_POLL_INTERVAL,
-                last_background_poll: Instant::now() - BACKGROUND_POLL_INTERVAL,
+                last_active_poll: Instant::now() - active_poll_interval(),
+                last_background_poll: Instant::now() - background_poll_interval(),
                 last_connect_attempt: Instant::now() - RECONNECT_RETRY_INTERVAL,
                 connect_cursor: 0,
                 advance_connect_cursor: false,

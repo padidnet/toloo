@@ -301,22 +301,33 @@ impl NodeClient {
         room_id: &[u8; 32],
         limit: u16,
     ) -> Result<Vec<RoomHistoryEnvelope>, String> {
+        self.room_history_before(room_id, limit, None)
+    }
+
+    /// Request a RoomHistory page at or before `before_timestamp_ms` (inclusive).
+    pub fn room_history_before(
+        &mut self,
+        room_id: &[u8; 32],
+        limit: u16,
+        before_timestamp_ms: Option<u64>,
+    ) -> Result<Vec<RoomHistoryEnvelope>, String> {
         let request_id = self.next_request_id;
         self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
         let started = Instant::now();
         let stream_hex = crate::api::encode_hex(room_id);
         node_log(format!(
-            "[{}] RoomHistory request id={} stream={} limit={}",
+            "[{}] RoomHistory request id={} stream={} limit={} before={:?}",
             self.transport.label(),
             request_id,
             stream_hex,
-            limit
+            limit,
+            before_timestamp_ms
         ));
         self.send_api(&ApiMessage::RoomHistoryRequest {
             request: RoomHistoryRequest {
                 request_id,
                 room_or_tag: *room_id,
-                before_timestamp_ms: None,
+                before_timestamp_ms,
                 limit,
             },
         })?;

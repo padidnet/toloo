@@ -1976,6 +1976,8 @@ fn bundle_cli_commands_and_pending_bubble_state_parse() {
         "fanak://b/AAAA".to_owned(),
     ])
     .unwrap();
+    let slow = ClientCli::parse(["--slow".to_owned()]).unwrap();
+    assert!(slow.slow);
     assert_eq!(
         prefixed.data_dir.as_deref(),
         Some(std::path::Path::new("/tmp/bundle-profile"))

@@ -153,11 +153,14 @@ and private-chat support:
   for relay` bubble until RoomHistory acknowledges the signed envelope; failed
   sends turn into a red-accented `Not delivered — relay did not acknowledge`
   bubble instead of disappearing.
-- Steady-state polling uses one-record latest-EID probes (one thread per
-  600ms, active full page only on change), keeping responses small on
-  high-loss/reduced-MTU links. `--verbose` logs every RoomHistory request and
-  response (stream, limit, records, bytes, elapsed ms), frame send/receive sizes,
-  and send acknowledgement stage.
+- History pages use **one-record pagination** via `before_timestamp_ms` so the
+  active thread loads 8 messages as eight tiny request/response exchanges rather
+  than one multi-kilobyte response. Steady-state polling uses one-record
+  latest-EID probes (one thread per 600ms, active full refresh only on change).
+  `--slow` switches to a conservative 1500ms polling cadence for extremely
+  lossy links. `--verbose` logs every RoomHistory request and response (stream,
+  limit, cursor, records, bytes, elapsed ms), frame send/receive sizes, and send
+  acknowledgement stage.
 - The composer is a wrapping multi-line editor (12 lines desktop, 6 mobile,
   Enter sends, Shift+Enter inserts a newline) with a merged icon-only send
   action, and loads conversations behind an explicit spinner. Desktop sidebars
@@ -407,18 +410,18 @@ Relay and proxy invite links now use the `fanak://` scheme (`fanak://relay/` and
 Pushing a `v*` tag runs `.github/workflows/release.yml`. The workflow builds and packages release binaries for Linux x86_64, Android arm64 (test-signed APK), iOS arm64 (unsigned IPA), macOS x86_64 (runs on Apple Silicon via Rosetta 2), and Windows x86_64. As soon as the Linux build finishes, `publish-linux` creates (or updates) the GitHub release with the Linux archive and generated release notes, and the `sync-arch-package` job immediately updates the Arch package. Android publishes its unsigned APK to the same release; iOS, macOS, and Windows run in parallel as best-effort extras. If an extra fails or gets cancelled due to runner pressure, the Linux release and Arch package still complete:
 
 ```bash
-git tag v0.6.2
-git push origin v0.6.2
+git tag v0.6.3
+git push origin v0.6.3
 ```
 
-Expected assets for `v0.6.2`: `toloo-v0.6.2-linux-x86_64.tar.gz`, `toloo-v0.6.2-android-arm64.apk`, `toloo-v0.6.2-ios-arm64-unsigned.ipa`, `toloo-v0.6.2-macos-x86_64.tar.gz`, `toloo-v0.6.2-windows-x86_64.zip`, and the static `toloo-server-v0.6.2-linux-x86_64-musl.tar.gz`.
+Expected assets for `v0.6.3`: `toloo-v0.6.3-linux-x86_64.tar.gz`, `toloo-v0.6.3-android-arm64.apk`, `toloo-v0.6.3-ios-arm64-unsigned.ipa`, `toloo-v0.6.3-macos-x86_64.tar.gz`, `toloo-v0.6.3-windows-x86_64.zip`, and the static `toloo-server-v0.6.3-linux-x86_64-musl.tar.gz`.
 
 Manual releases can be started from the Actions tab (`Release` → `Run workflow`) or with `gh`. The `tag` input is created automatically by GitHub if it does not exist, and individual targets can be enabled or disabled:
 
 ```bash
-# Linux + Android test release: creates v0.6.2, publishes both artifacts and updates Arch package
+# Linux + Android test release: creates v0.6.3, publishes both artifacts and updates Arch package
 gh workflow run release.yml \
-  -f tag=v0.6.2 -f linux=true -f android=true -f ios=true \
+  -f tag=v0.6.3 -f linux=true -f android=true -f ios=true \
   -f macos=false -f windows=false -f server=true
 ```
 

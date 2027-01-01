@@ -20,6 +20,7 @@ Options:
   --data-dir <path>      Override the data directory (default: XDG data dir/toloo)
   --proxy-list <path>    Multi-proxy list (direct/socks5/socks5h/http)
   --transport <mode>     auto | proxy | wss | ws | native (default: auto)
+  --slow                 Conservative cadence for extremely lossy links
   -v, --verbose          Increase diagnostic logging (repeatable: -vv, -vvv)
   -V, --version          Print version and exit
   -h, --help             Show this help message and exit
@@ -144,6 +145,7 @@ pub struct ClientCli {
     pub data_dir: Option<PathBuf>,
     pub proxy_list: Option<PathBuf>,
     pub transport: BootstrapTransport,
+    pub slow: bool,
 }
 
 impl ClientCli {
@@ -185,6 +187,8 @@ impl ClientCli {
                         return Err(CliError::MissingValue("--transport"));
                     };
                     prefix.transport = BootstrapTransport::parse(value)?;
+                } else if arg == "--slow" {
+                    prefix.slow = true;
                 } else if arg == "-v" || arg == "--verbose" {
                     prefix.verbose = prefix.verbose.saturating_add(1);
                 } else if arg.starts_with('-')
@@ -211,6 +215,7 @@ impl ClientCli {
             if prefix.transport != BootstrapTransport::Auto {
                 cli.transport = prefix.transport;
             }
+            cli.slow |= prefix.slow;
             cli.verbose = cli.verbose.saturating_add(prefix.verbose);
             return Ok(cli);
         }
@@ -247,6 +252,7 @@ impl ClientCli {
                     });
                 }
                 "--mock" => cli.mock = true,
+                "--slow" => cli.slow = true,
                 "-v" | "--verbose" => cli.verbose = cli.verbose.saturating_add(1),
                 "--data-dir" => {
                     index += 1;
