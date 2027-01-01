@@ -1373,3 +1373,9 @@ select {
     scroll-behavior: auto !important;
   }
 }
+
+.pill-button.update-pill {
+  border-color: var(--accent, #42d9c8);
+  color: var(--accent, #42d9c8);
+  font-weight: 700;
+}

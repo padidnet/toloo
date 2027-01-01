@@ -22,7 +22,10 @@ use crate::config::{
 };
 use crate::protocol::PROTOCOL_VERSION;
 use crate::transport::TOLOO_TRANSPORT_VERSION;
-use crate::update::fetch::{FetchError, Fetcher, is_safe_file_name, resolve_source_url};
+use crate::update::fetch::{
+    DownloadControl, DownloadOutcome, DownloadPhase, DownloadProgress, FetchError, Fetcher,
+    is_safe_file_name, resolve_source_url,
+};
 use crate::update::head::{
     AcceptedRelease, ReleaseHead, UpdateError, VerifiedReleaseHead, encode_hex, verify_asset,
     verify_release_head, verify_transition,
@@ -150,6 +153,8 @@ pub enum UpdaterError {
     UnsupportedUpgradePath,
     InvalidAssetName(String),
     AssetVerification(String),
+    DownloadPaused { downloaded: u64, total: u64 },
+    DownloadCancelled,
     MissingArtifact,
     SelfReplaceDisabled,
     VersionConflict(String),
@@ -190,6 +195,10 @@ impl fmt::Display for UpdaterError {
             }
             Self::InvalidAssetName(name) => write!(f, "invalid release asset name `{name}`"),
             Self::AssetVerification(reason) => write!(f, "asset verification failed: {reason}"),
+            Self::DownloadPaused { downloaded, total } => {
+                write!(f, "download paused at {downloaded}/{total} bytes")
+            }
+            Self::DownloadCancelled => f.write_str("download cancelled"),
             Self::MissingArtifact => f.write_str("staged artifact file is missing"),
             Self::SelfReplaceDisabled => {
                 f.write_str("self-replacement is disabled for this package-managed installation")
@@ -422,6 +431,20 @@ impl UpdatePoller {
         &self,
         verified: &VerifiedReleaseHead,
     ) -> Result<StagedUpdate, UpdaterError> {
+        let control = DownloadControl::new();
+        self.download_and_stage_controlled(verified, &control, &mut |_| {})
+    }
+
+    /// Download the selected platform artifact with cooperative pause, resume
+    /// (HTTP Range from a persistent `.part` file), and cancel support. On
+    /// pause the partial file is kept and `DownloadPaused` is returned; call
+    /// again after resuming to continue. On cancel the partial file is deleted.
+    pub fn download_and_stage_controlled(
+        &self,
+        verified: &VerifiedReleaseHead,
+        control: &DownloadControl,
+        on_progress: &mut dyn FnMut(DownloadProgress),
+    ) -> Result<StagedUpdate, UpdaterError> {
         let head = &verified.head;
         if head.protocol_version != PROTOCOL_VERSION {
             return Err(UpdaterError::UnsupportedProtocolVersion {
@@ -471,11 +494,76 @@ impl UpdatePoller {
                 "asset size out of bounds".to_owned(),
             ));
         }
-        let max_bytes = usize::try_from(asset.size).map_err(|_| FetchError::TooLarge)?;
+        let downloads_dir = self.config.state_dir.join("downloads");
+        fs::create_dir_all(&downloads_dir)?;
+        let part_path = downloads_dir.join(format!("{}.part", asset.name));
+
+        if control.is_cancelled() {
+            let _ = fs::remove_file(&part_path);
+            return Err(UpdaterError::DownloadCancelled);
+        }
+        let mut offset = fs::metadata(&part_path).map(|meta| meta.len()).unwrap_or(0);
+        if offset > asset.size {
+            let _ = fs::remove_file(&part_path);
+            offset = 0;
+        }
+        // A previous run may have completed the download before pausing or
+        // before the process exited; verify and reuse it without re-fetching.
+        if offset == asset.size {
+            if let Ok(bytes) = fs::read(&part_path)
+                && verify_asset(asset, &bytes).is_ok()
+            {
+                on_progress(DownloadProgress {
+                    downloaded: asset.size,
+                    total: Some(asset.size),
+                    phase: DownloadPhase::Verifying,
+                });
+                let staged = self.stage_verified_bytes(verified, asset, &bytes)?;
+                let _ = fs::remove_file(&part_path);
+                on_progress(DownloadProgress {
+                    downloaded: asset.size,
+                    total: Some(asset.size),
+                    phase: DownloadPhase::Ready,
+                });
+                return Ok(staged);
+            }
+            let _ = fs::remove_file(&part_path);
+            offset = 0;
+        }
+        if control.is_paused() {
+            on_progress(DownloadProgress {
+                downloaded: offset,
+                total: Some(asset.size),
+                phase: DownloadPhase::Paused,
+            });
+            return Err(UpdaterError::DownloadPaused {
+                downloaded: offset,
+                total: asset.size,
+            });
+        }
+
         let sources = self.sources();
-        let mut bytes = None;
         let mut failures = Vec::new();
+        let mut offset_now = offset;
         for source in &sources {
+            if control.is_cancelled() {
+                let _ = fs::remove_file(&part_path);
+                return Err(UpdaterError::DownloadCancelled);
+            }
+            if control.is_paused() {
+                let downloaded = fs::metadata(&part_path)
+                    .map(|meta| meta.len())
+                    .unwrap_or(offset_now);
+                on_progress(DownloadProgress {
+                    downloaded,
+                    total: Some(asset.size),
+                    phase: DownloadPhase::Paused,
+                });
+                return Err(UpdaterError::DownloadPaused {
+                    downloaded,
+                    total: asset.size,
+                });
+            }
             let url = match resolve_source_url(source, &asset.name) {
                 Ok(url) => url,
                 Err(error) => {
@@ -483,24 +571,102 @@ impl UpdatePoller {
                     continue;
                 }
             };
-            match self.fetcher.fetch(&url, None, max_bytes) {
-                Ok(response) if (200..=299).contains(&response.status) => {
-                    match verify_asset(asset, &response.body) {
-                        Ok(()) => {
-                            bytes = Some(response.body);
-                            break;
+            match self.fetcher.download_to_file(
+                &url,
+                &part_path,
+                offset_now,
+                asset.size,
+                control,
+                on_progress,
+            ) {
+                Ok(DownloadOutcome::Complete { downloaded, .. }) => {
+                    offset_now = downloaded;
+                    let bytes = match fs::read(&part_path) {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            failures.push(format!("{url}: {error}"));
+                            continue;
                         }
-                        Err(error) => failures.push(format!("{url}: {error}")),
+                    };
+                    if bytes.len() as u64 != asset.size {
+                        failures.push(format!(
+                            "{url}: incomplete download ({} of {} bytes)",
+                            bytes.len(),
+                            asset.size
+                        ));
+                        offset_now = bytes.len() as u64;
+                        continue;
+                    }
+                    on_progress(DownloadProgress {
+                        downloaded: asset.size,
+                        total: Some(asset.size),
+                        phase: DownloadPhase::Verifying,
+                    });
+                    match verify_asset(asset, &bytes) {
+                        Ok(()) => {
+                            let staged = self.stage_verified_bytes(verified, asset, &bytes)?;
+                            let _ = fs::remove_file(&part_path);
+                            on_progress(DownloadProgress {
+                                downloaded: asset.size,
+                                total: Some(asset.size),
+                                phase: DownloadPhase::Ready,
+                            });
+                            return Ok(staged);
+                        }
+                        Err(error) => {
+                            let _ = fs::remove_file(&part_path);
+                            offset_now = 0;
+                            failures.push(format!("{url}: {error}"));
+                        }
                     }
                 }
-                Ok(response) => failures.push(format!("{url}: HTTP {}", response.status)),
-                Err(error) => failures.push(format!("{url}: {error}")),
+                Ok(DownloadOutcome::Paused { downloaded, total }) => {
+                    let total = total.unwrap_or(asset.size);
+                    on_progress(DownloadProgress {
+                        downloaded,
+                        total: Some(total),
+                        phase: DownloadPhase::Paused,
+                    });
+                    return Err(UpdaterError::DownloadPaused { downloaded, total });
+                }
+                Ok(DownloadOutcome::Cancelled { .. }) => {
+                    let _ = fs::remove_file(&part_path);
+                    return Err(UpdaterError::DownloadCancelled);
+                }
+                Err(error) => {
+                    if control.is_cancelled() {
+                        let _ = fs::remove_file(&part_path);
+                        return Err(UpdaterError::DownloadCancelled);
+                    }
+                    let downloaded = fs::metadata(&part_path)
+                        .map(|meta| meta.len())
+                        .unwrap_or(offset_now);
+                    offset_now = downloaded;
+                    if control.is_paused() {
+                        on_progress(DownloadProgress {
+                            downloaded,
+                            total: Some(asset.size),
+                            phase: DownloadPhase::Paused,
+                        });
+                        return Err(UpdaterError::DownloadPaused {
+                            downloaded,
+                            total: asset.size,
+                        });
+                    }
+                    failures.push(format!("{url}: {error}"));
+                }
             }
         }
-        let Some(bytes) = bytes else {
-            return Err(UpdaterError::AssetVerification(failures.join("; ")));
-        };
+        Err(UpdaterError::AssetVerification(failures.join("; ")))
+    }
 
+    fn stage_verified_bytes(
+        &self,
+        verified: &VerifiedReleaseHead,
+        asset: &crate::update::head::ReleaseAsset,
+        bytes: &[u8],
+    ) -> Result<StagedUpdate, UpdaterError> {
+        let head = &verified.head;
         let staging_parent = self.config.state_dir.join("staging");
         fs::create_dir_all(&staging_parent)?;
         let staged_dir = staging_parent.join(format!("{}-epoch{}", head.version, head.epoch));
@@ -510,7 +676,7 @@ impl UpdatePoller {
         fs::create_dir_all(&staged_dir)?;
         let artifact_path = staged_dir.join(&asset.name);
         let tmp_path = staged_dir.join(format!(".{}.tmp", asset.name));
-        write_file_sync(&tmp_path, &bytes)?;
+        write_file_sync(&tmp_path, bytes)?;
         fs::rename(&tmp_path, &artifact_path)?;
         let on_disk = fs::read(&artifact_path)?;
         verify_asset(asset, &on_disk).map_err(|error| {

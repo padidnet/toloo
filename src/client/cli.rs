@@ -20,7 +20,7 @@ Options:
   --data-dir <path>      Override the data directory (default: XDG data dir/toloo)
   --proxy-list <path>    Multi-proxy list (direct/socks5/socks5h/http)
   --transport <mode>     auto | proxy | wss | ws | native (default: auto)
-  --slow                 Conservative cadence for extremely lossy links
+  --slow                 Force conservative cadence (auto-adaptive by default)
   -v, --verbose          Increase diagnostic logging (repeatable: -vv, -vvv)
   -V, --version          Print version and exit
   -h, --help             Show this help message and exit

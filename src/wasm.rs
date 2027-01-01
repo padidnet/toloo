@@ -22,6 +22,7 @@ use crate::transport::optical::{
 };
 use crate::transport::stealth::{FRAME_TYPE_DATA, RelayUri};
 use crate::transport::ws_client::WsNoiseClient;
+use crate::update::head::{ReleaseHead, verify_release_head};
 
 fn js_error(error: impl fmt::Display) -> JsValue {
     JsValue::from_str(&error.to_string())
@@ -112,8 +113,43 @@ pub fn runtime_info_json() -> String {
         "transport_version": TOLOO_TRANSPORT_VERSION,
         "noise_pattern": crate::transport::NOISE_PATTERN,
         "wasm_target": true,
+        "version": env!("CARGO_PKG_VERSION"),
     })
     .to_string()
+}
+
+/// Verify a canonical signed release head against the developer identity
+/// compiled into this build and return its version/asset summary as JSON.
+#[wasm_bindgen]
+pub fn verify_release_head_json(head_json: &str, proof_json: &str) -> Result<String, JsValue> {
+    let head = ReleaseHead::parse(head_json.as_bytes()).map_err(js_error)?;
+    let verified = verify_release_head(
+        head_json.as_bytes(),
+        proof_json.as_bytes(),
+        &crate::config::RELEASE_SIGNER,
+    )
+    .map_err(js_error)?;
+    let assets = verified
+        .head
+        .assets
+        .iter()
+        .map(|asset| {
+            serde_json::json!({
+                "name": asset.name,
+                "platform": asset.platform,
+                "size": asset.size,
+                "blake3": asset.blake3,
+                "url": asset.url,
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_string(&serde_json::json!({
+        "version": verified.head.version,
+        "epoch": verified.head.epoch,
+        "created_at_ms": verified.head.created_at_ms,
+        "assets": assets,
+    }))
+    .map_err(js_error)
 }
 
 /// Outbound Noise_IKpsk2-over-WebSocket session.

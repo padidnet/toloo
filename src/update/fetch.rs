@@ -4,7 +4,10 @@
 //! the compiled developer identity and signed head hashes.
 
 use core::fmt;
-use std::io::Read;
+use std::fs::OpenOptions;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use reqwest::Url;
@@ -50,6 +53,70 @@ pub struct FetchResponse {
     pub body: Vec<u8>,
 }
 
+/// Cooperative pause/resume/cancel controls for resumable downloads.
+#[derive(Debug, Default)]
+pub struct DownloadControl {
+    paused: AtomicBool,
+    cancelled: AtomicBool,
+}
+
+impl DownloadControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+    }
+
+    pub fn resume(&self) {
+        self.cancelled.store(false, Ordering::SeqCst);
+        self.paused.store(false, Ordering::SeqCst);
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
+
+    pub fn reset(&self) {
+        self.cancelled.store(false, Ordering::SeqCst);
+        self.paused.store(false, Ordering::SeqCst);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+/// Download lifecycle phase reported to progress callbacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadPhase {
+    Downloading,
+    Paused,
+    Verifying,
+    Ready,
+}
+
+/// Progress snapshot emitted by resumable downloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DownloadProgress {
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub phase: DownloadPhase,
+}
+
+/// Outcome of one resumable download call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadOutcome {
+    Complete { downloaded: u64, total: Option<u64> },
+    Paused { downloaded: u64, total: Option<u64> },
+    Cancelled { downloaded: u64 },
+}
+
 /// Abstraction over HTTP fetch for test injection.
 pub trait Fetcher: Send + Sync {
     fn fetch(
@@ -58,6 +125,59 @@ pub trait Fetcher: Send + Sync {
         etag: Option<&str>,
         max_bytes: usize,
     ) -> Result<FetchResponse, FetchError>;
+
+    /// Download `url` into `dest`, optionally resuming from `offset` bytes.
+    ///
+    /// The default implementation uses [`Fetcher::fetch`] and restarts from
+    /// zero, ignoring Range; [`HttpFetcher`] streams and resumes with HTTP
+    /// Range requests. Partial files are left in place on pause or IO failure
+    /// so a later call can resume; cancellation also leaves cleanup to the
+    /// caller.
+    fn download_to_file(
+        &self,
+        url: &str,
+        dest: &Path,
+        offset: u64,
+        max_bytes: u64,
+        control: &DownloadControl,
+        on_progress: &mut dyn FnMut(DownloadProgress),
+    ) -> Result<DownloadOutcome, FetchError> {
+        if control.is_cancelled() {
+            return Ok(DownloadOutcome::Cancelled { downloaded: offset });
+        }
+        if control.is_paused() {
+            return Ok(DownloadOutcome::Paused {
+                downloaded: offset,
+                total: None,
+            });
+        }
+        let max = usize::try_from(max_bytes).map_err(|_| FetchError::TooLarge)?;
+        let response = self.fetch(url, None, max)?;
+        if !(200..=299).contains(&response.status) {
+            return Err(FetchError::Status(response.status));
+        }
+        if response.body.len() as u64 > max_bytes {
+            return Err(FetchError::TooLarge);
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(dest)
+            .map_err(|error| FetchError::Io(error.to_string()))?;
+        file.write_all(&response.body)
+            .map_err(|error| FetchError::Io(error.to_string()))?;
+        file.flush()
+            .map_err(|error| FetchError::Io(error.to_string()))?;
+        let downloaded = response.body.len() as u64;
+        let total = Some(downloaded);
+        on_progress(DownloadProgress {
+            downloaded,
+            total,
+            phase: DownloadPhase::Downloading,
+        });
+        Ok(DownloadOutcome::Complete { downloaded, total })
+    }
 }
 
 /// Blocking HTTPS-capable fetcher using rustls native roots.
@@ -69,6 +189,18 @@ impl HttpFetcher {
     pub fn new(timeout: Duration) -> Result<Self, FetchError> {
         let client = Client::builder()
             .timeout(timeout)
+            .redirect(Policy::limited(5))
+            .build()
+            .map_err(|error| FetchError::Http(error.to_string()))?;
+        Ok(Self { client })
+    }
+
+    /// Fetcher tuned for long resumable asset downloads: short connect timeout
+    /// but a generous total timeout for large APK/archive bodies.
+    pub fn new_download() -> Result<Self, FetchError> {
+        let client = Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(900))
             .redirect(Policy::limited(5))
             .build()
             .map_err(|error| FetchError::Http(error.to_string()))?;
@@ -133,6 +265,166 @@ impl Fetcher for HttpFetcher {
         }
         Ok(FetchResponse { status, etag, body })
     }
+
+    fn download_to_file(
+        &self,
+        url: &str,
+        dest: &Path,
+        offset: u64,
+        max_bytes: u64,
+        control: &DownloadControl,
+        on_progress: &mut dyn FnMut(DownloadProgress),
+    ) -> Result<DownloadOutcome, FetchError> {
+        if control.is_cancelled() {
+            return Ok(DownloadOutcome::Cancelled { downloaded: offset });
+        }
+        if control.is_paused() {
+            return Ok(DownloadOutcome::Paused {
+                downloaded: offset,
+                total: None,
+            });
+        }
+        let parsed = Url::parse(url).map_err(|error| FetchError::InvalidUrl(error.to_string()))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(FetchError::SchemeNotAllowed(parsed.scheme().to_owned()));
+        }
+        if parsed.host_str().is_none() {
+            return Err(FetchError::InvalidUrl("missing host".to_owned()));
+        }
+        let mut request = self
+            .client
+            .get(parsed)
+            .header("Accept-Encoding", "identity");
+        if offset > 0 {
+            request = request.header("Range", format!("bytes={offset}-"));
+        }
+        let mut response = request
+            .send()
+            .map_err(|error| FetchError::Http(error.to_string()))?;
+        let final_url = response.url().clone();
+        if !matches!(final_url.scheme(), "http" | "https") {
+            return Err(FetchError::SchemeNotAllowed(final_url.scheme().to_owned()));
+        }
+        let status = response.status().as_u16();
+        if !(200..=299).contains(&status) {
+            return Err(FetchError::Status(status));
+        }
+        let mut effective_offset = offset;
+        let mut total = None;
+        if status == 206 {
+            if let Some(range) = response
+                .headers()
+                .get("content-range")
+                .and_then(|value| value.to_str().ok())
+            {
+                let (start, parsed_total) = parse_content_range(range);
+                if let Some(start) = start
+                    && start != offset
+                {
+                    return Err(FetchError::Io(format!(
+                        "unexpected Content-Range start {start}, expected {offset}"
+                    )));
+                }
+                total = parsed_total;
+            }
+            if let Some(length) = response.content_length() {
+                let computed = offset.saturating_add(length);
+                if total.is_none() {
+                    total = Some(computed);
+                }
+            }
+        } else {
+            effective_offset = 0;
+            total = response.content_length();
+        }
+        if let Some(total) = total
+            && total > max_bytes
+        {
+            return Err(FetchError::TooLarge);
+        }
+        let mut file = if effective_offset == 0 {
+            OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(true)
+                .open(dest)
+                .map_err(|error| FetchError::Io(error.to_string()))?
+        } else {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(dest)
+                .map_err(|error| FetchError::Io(error.to_string()))?;
+            file.set_len(effective_offset)
+                .and_then(|_| file.seek(SeekFrom::Start(effective_offset)))
+                .map_err(|error| FetchError::Io(error.to_string()))?;
+            file
+        };
+        let mut downloaded = effective_offset;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            if control.is_cancelled() {
+                let _ = file.flush();
+                return Ok(DownloadOutcome::Cancelled { downloaded });
+            }
+            if control.is_paused() {
+                let _ = file.flush();
+                on_progress(DownloadProgress {
+                    downloaded,
+                    total,
+                    phase: DownloadPhase::Paused,
+                });
+                return Ok(DownloadOutcome::Paused { downloaded, total });
+            }
+            let read = response
+                .read(&mut buffer)
+                .map_err(|error| FetchError::Io(error.to_string()))?;
+            if read == 0 {
+                break;
+            }
+            downloaded = downloaded.saturating_add(read as u64);
+            if downloaded > max_bytes {
+                return Err(FetchError::TooLarge);
+            }
+            file.write_all(&buffer[..read])
+                .map_err(|error| FetchError::Io(error.to_string()))?;
+            on_progress(DownloadProgress {
+                downloaded,
+                total,
+                phase: DownloadPhase::Downloading,
+            });
+        }
+        file.flush()
+            .map_err(|error| FetchError::Io(error.to_string()))?;
+        if let Some(total) = total
+            && downloaded < total
+        {
+            return Err(FetchError::Io(format!(
+                "connection closed after {downloaded} of {total} bytes"
+            )));
+        }
+        Ok(DownloadOutcome::Complete { downloaded, total })
+    }
+}
+
+fn parse_content_range(value: &str) -> (Option<u64>, Option<u64>) {
+    let value = value.trim();
+    let rest = value.strip_prefix("bytes ").unwrap_or(value);
+    let (range_part, total_part) = match rest.split_once('/') {
+        Some(parts) => parts,
+        None => return (None, None),
+    };
+    let start = range_part
+        .split_once('-')
+        .and_then(|(start, _)| start.trim().parse::<u64>().ok());
+    let total = total_part
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|total| *total > 0);
+    (start, total)
 }
 
 /// Whether `name` is a safe single-component asset file name.

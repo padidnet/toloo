@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::sync::mpsc::{Sender, TryRecvError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -34,7 +35,7 @@ use crate::bootstrap::{
 use crate::client::avatar::{Identicon, identicon, identicon_key_for_label};
 use crate::client::badges::{AFFILIATE_MINI_BADGE_SVG, badge_color, badge_svg};
 use crate::client::bidi::{first_strong_direction, is_single_emoji};
-use crate::client::bootstrap_state::{BootstrapPrefs, BootstrapState};
+use crate::client::bootstrap_state::{BootstrapPrefs, BootstrapState, IdentitySummary};
 use crate::client::bootstrap_wire::{WireMessage, WireProfile};
 use crate::client::bootstrap_worker::{BootstrapCommand, BootstrapEvent, spawn_bootstrap_worker};
 use crate::client::data::{Message, MessageMedia, initial_of};
@@ -44,12 +45,14 @@ use crate::client::sparks::ClientSparks;
 use crate::client::store::ChatStore;
 use crate::client::store::LocalStore;
 use crate::client::theme;
+use crate::client::update::{UpdateCommand, UpdateEvent, UpdateStatus, spawn_update_worker};
 use crate::protocol::authority::{AuthorityError, AuthorityRole, AuthoritySet};
 use crate::protocol::bundle::Bundle;
 use crate::protocol::identity::IdentityKind;
 use crate::protocol::primitives::{EntityProfile, VerificationBadge};
 use crate::protocol::{BudgetStatus, ChatMode, measure_message_budget};
 use crate::transport::optical::{OpticalReassembler, ScanProgress};
+use crate::update::fetch::DownloadControl;
 use ed25519_dalek::SigningKey;
 
 const SIDEBAR_WIDTH: f32 = 312.0;
@@ -85,6 +88,20 @@ enum ProfileTarget {
 enum BootstrapListPage {
     Root,
     RoomThreads(usize),
+    Contacts,
+    Settings,
+    Profile,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdatePrimaryAction {
+    None,
+    Check,
+    Download,
+    Pause,
+    Resume,
+    Install,
+    Retry,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +159,12 @@ pub struct ChatView {
     local_public_key: Option<[u8; 32]>,
     compact_layout: bool,
     mobile_sidebar_open: bool,
+    menu_open: bool,
+    identities: Vec<IdentitySummary>,
+    update_commands: Option<Sender<UpdateCommand>>,
+    update_control: Option<Arc<DownloadControl>>,
+    update_status: UpdateStatus,
+    update_log: SharedString,
     thumbhash_cache: RefCell<ThumbhashCache>,
     _subscriptions: Vec<Subscription>,
 }
@@ -279,6 +302,29 @@ impl ChatView {
             }
         });
 
+        let update_handle = if bootstrap_mode {
+            Some(spawn_update_worker(true))
+        } else {
+            None
+        };
+        let (update_commands, update_control, update_events) = match update_handle {
+            Some(handle) => (
+                Some(handle.commands),
+                Some(handle.control),
+                Some(handle.events),
+            ),
+            None => (None, None, None),
+        };
+        let identities = if bootstrap_mode {
+            BootstrapState::list_identities().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let initial_update_log = if bootstrap_mode {
+            crate::client::update::take_last_install_result(None).unwrap_or_default()
+        } else {
+            String::new()
+        };
         let view = Self {
             store,
             input,
@@ -329,6 +375,12 @@ impl ChatView {
             local_public_key: None,
             compact_layout: false,
             mobile_sidebar_open: initial_mobile_listing,
+            menu_open: false,
+            identities,
+            update_commands,
+            update_control,
+            update_status: UpdateStatus::Idle,
+            update_log: SharedString::from(initial_update_log),
             thumbhash_cache: RefCell::new(ThumbhashCache::new()),
             _subscriptions: vec![subscription, key_interceptor],
         };
@@ -365,7 +417,52 @@ impl ChatView {
             })
             .detach();
         }
+        if let Some(events) = update_events {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let mut disconnected = false;
+                    loop {
+                        match events.try_recv() {
+                            Ok(event) => {
+                                if this
+                                    .update(cx, |view, cx| {
+                                        view.handle_update_event(event, cx);
+                                    })
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                    if disconnected {
+                        return;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(80))
+                        .await;
+                }
+            })
+            .detach();
+        }
         view
+    }
+
+    fn handle_update_event(&mut self, event: UpdateEvent, cx: &mut Context<Self>) {
+        match event {
+            UpdateEvent::Status(status) => {
+                self.update_status = status;
+            }
+            UpdateEvent::Log(message) => {
+                self.update_log = SharedString::from(message);
+            }
+        }
+        cx.notify();
     }
 
     fn handle_bootstrap_event(&mut self, event: BootstrapEvent, cx: &mut Context<Self>) {
@@ -389,6 +486,7 @@ impl ChatView {
                 } else {
                     format!("{} · registration unconfirmed ({short}…)", profile.handle)
                 });
+                self.identities = BootstrapState::list_identities().unwrap_or_default();
                 let profiles = self
                     .bootstrap_profiles
                     .values()
@@ -770,6 +868,750 @@ impl ChatView {
         cx.notify();
     }
 
+    fn primary_update_action(&self) -> UpdatePrimaryAction {
+        match &self.update_status {
+            UpdateStatus::Available { .. } => UpdatePrimaryAction::Download,
+            UpdateStatus::Downloading { .. } | UpdateStatus::Verifying { .. } => {
+                UpdatePrimaryAction::Pause
+            }
+            UpdateStatus::Paused { .. } => UpdatePrimaryAction::Resume,
+            UpdateStatus::Ready { .. } => UpdatePrimaryAction::Install,
+            UpdateStatus::Failed { .. } => UpdatePrimaryAction::Retry,
+            UpdateStatus::Checking | UpdateStatus::Installed { .. } => UpdatePrimaryAction::None,
+            UpdateStatus::Idle | UpdateStatus::UpToDate => UpdatePrimaryAction::Check,
+        }
+    }
+
+    fn perform_update_action(&mut self, action: UpdatePrimaryAction, cx: &mut Context<Self>) {
+        match action {
+            UpdatePrimaryAction::None => {}
+            UpdatePrimaryAction::Check => {
+                if let Some(commands) = &self.update_commands {
+                    let _ = commands.send(UpdateCommand::Check { announce: true });
+                }
+            }
+            UpdatePrimaryAction::Download | UpdatePrimaryAction::Retry => {
+                if let Some(control) = &self.update_control {
+                    control.reset();
+                }
+                if let Some(commands) = &self.update_commands {
+                    let _ = commands.send(UpdateCommand::Download);
+                }
+            }
+            UpdatePrimaryAction::Pause => {
+                if let Some(control) = &self.update_control {
+                    control.pause();
+                }
+                if let Some(commands) = &self.update_commands {
+                    let _ = commands.send(UpdateCommand::Pause);
+                }
+            }
+            UpdatePrimaryAction::Resume => {
+                if let Some(control) = &self.update_control {
+                    control.resume();
+                }
+                if let Some(commands) = &self.update_commands {
+                    let _ = commands.send(UpdateCommand::Resume);
+                }
+            }
+            UpdatePrimaryAction::Install => {
+                if let Some(commands) = &self.update_commands {
+                    let _ = commands.send(UpdateCommand::Install);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_update_pill(&self, id: &'static str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let label = self.update_status.pill_label()?;
+        let action = self.primary_update_action();
+        let (bg, fg) = match &self.update_status {
+            UpdateStatus::Failed { .. } => (theme::warm_soft(), theme::danger()),
+            UpdateStatus::Paused { .. } => (theme::warm_soft(), theme::warm()),
+            UpdateStatus::Ready { .. } | UpdateStatus::Installed { .. } => {
+                (theme::accent(), theme::accent_ink())
+            }
+            _ => (theme::accent_soft(), theme::accent()),
+        };
+        Some(
+            div()
+                .id(id)
+                .test_support()
+                .px(px(9.))
+                .py(px(5.))
+                .rounded(px(14.))
+                .bg(bg)
+                .text_color(fg)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .hover(|style| style.opacity(0.86))
+                .on_click(
+                    cx.listener(move |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                        this.perform_update_action(action, cx);
+                    }),
+                )
+                .child(label)
+                .into_any_element(),
+        )
+    }
+
+    fn render_update_panel(&self, cx: &mut Context<Self>) -> Div {
+        let mut actions = div().flex().flex_wrap().items_center().gap(px(8.));
+        match &self.update_status {
+            UpdateStatus::Available { manual, .. } => {
+                actions = actions.child(update_action_button(
+                    if *manual {
+                        "Open release page"
+                    } else {
+                        "Download update"
+                    },
+                    "update-download",
+                    UpdatePrimaryAction::Download,
+                    true,
+                    cx,
+                ));
+            }
+            UpdateStatus::Downloading { .. } | UpdateStatus::Verifying { .. } => {
+                actions = actions
+                    .child(update_action_button(
+                        "Pause",
+                        "update-pause",
+                        UpdatePrimaryAction::Pause,
+                        true,
+                        cx,
+                    ))
+                    .child(update_cancel_button("Cancel download", cx));
+            }
+            UpdateStatus::Paused { .. } => {
+                actions = actions
+                    .child(update_action_button(
+                        "Resume",
+                        "update-resume",
+                        UpdatePrimaryAction::Resume,
+                        true,
+                        cx,
+                    ))
+                    .child(update_cancel_button("Cancel download", cx));
+            }
+            UpdateStatus::Ready { .. } => {
+                actions = actions
+                    .child(update_action_button(
+                        "Install update",
+                        "update-install",
+                        UpdatePrimaryAction::Install,
+                        true,
+                        cx,
+                    ))
+                    .child(update_cancel_button("Discard", cx));
+            }
+            UpdateStatus::Failed { .. } => {
+                actions = actions
+                    .child(update_action_button(
+                        "Retry",
+                        "update-retry",
+                        UpdatePrimaryAction::Retry,
+                        true,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("update-dismiss")
+                            .test_support()
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(8.))
+                            .bg(theme::pill_bg())
+                            .text_color(theme::text_soft())
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .on_click(cx.listener(
+                                |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                                    if let Some(commands) = &this.update_commands {
+                                        let _ = commands.send(UpdateCommand::Dismiss);
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .child("Dismiss"),
+                    );
+            }
+            UpdateStatus::Idle | UpdateStatus::UpToDate => {
+                actions = actions.child(update_action_button(
+                    "Check for updates",
+                    "update-check",
+                    UpdatePrimaryAction::Check,
+                    true,
+                    cx,
+                ));
+            }
+            UpdateStatus::Checking | UpdateStatus::Installed { .. } => {}
+        }
+        let detail = self.update_status.detail();
+        div()
+            .id("update-panel")
+            .test_support()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(12.))
+            .rounded(px(12.))
+            .bg(theme::pill_bg())
+            .border_1()
+            .border_color(theme::border())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .child("Updates"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::text_muted())
+                            .child(format!("current v{}", env!("CARGO_PKG_VERSION"))),
+                    ),
+            )
+            .child(div().text_xs().text_color(theme::text_soft()).child(detail))
+            .when(
+                matches!(
+                    &self.update_status,
+                    UpdateStatus::Downloading { .. }
+                        | UpdateStatus::Paused { .. }
+                        | UpdateStatus::Verifying { .. }
+                ),
+                |panel| {
+                    let percent = f32::from(self.update_status.percent()) / 100.0;
+                    panel.child(
+                        div()
+                            .w_full()
+                            .h(px(6.))
+                            .rounded(px(3.))
+                            .bg(theme::input_bg())
+                            .child(
+                                div()
+                                    .h(px(6.))
+                                    .w(relative(percent.clamp(0.0, 1.0)))
+                                    .rounded(px(3.))
+                                    .bg(theme::accent()),
+                            ),
+                    )
+                },
+            )
+            .child(actions)
+            .when(!self.update_log.is_empty(), |panel| {
+                panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme::text_muted())
+                        .child(self.update_log.clone()),
+                )
+            })
+    }
+
+    fn reload_identities(&mut self, cx: &mut Context<Self>) {
+        self.identities = BootstrapState::list_identities().unwrap_or_default();
+        cx.notify();
+    }
+
+    fn set_bootstrap_nav_page(&mut self, page: BootstrapListPage, cx: &mut Context<Self>) {
+        self.bootstrap_list_page = page;
+        self.menu_open = false;
+        if matches!(page, BootstrapListPage::Profile) {
+            self.identities = BootstrapState::list_identities().unwrap_or_default();
+        }
+        cx.notify();
+    }
+
+    fn apply_active_identity(&mut self, state: BootstrapState, cx: &mut Context<Self>) {
+        let initial_room = 0usize;
+        let initial_thread = self
+            .bootstrap_prefs
+            .last_thread(initial_room)
+            .unwrap_or_else(|| BOOTSTRAP_ROOMS[initial_room].first_thread);
+        let initial_stream = BOOTSTRAP_CHANNELS[initial_thread].room_id;
+        self.store = ChatStore::bootstrap_catalog();
+        self.store.select_room(initial_thread);
+        self.bootstrap_active_room = initial_room;
+        self.bootstrap_active_stream = initial_stream;
+        self.bootstrap_streams.clear();
+        for (index, channel) in BOOTSTRAP_CHANNELS.iter().enumerate() {
+            self.bootstrap_streams.insert(channel.room_id, index);
+        }
+        self.bootstrap_private_peers.clear();
+        self.bootstrap_profiles.clear();
+        self.bootstrap_activity_ms.clear();
+        self.bootstrap_loaded_streams.clear();
+        self.wire_event_envelopes.clear();
+        self.fresh_message_ids.clear();
+        self.selected_messages.clear();
+        self.selection_anchor = None;
+        self.profile_panel = None;
+        self.local_public_key = None;
+        self.identity_label = SharedString::from(format!("{} · switching identity…", state.handle));
+        self.bootstrap_list_page = BootstrapListPage::Profile;
+        self.identities = BootstrapState::list_identities().unwrap_or_default();
+        let count = self
+            .store
+            .active_room_opt()
+            .map_or(0, |room| room.messages.len());
+        self.message_list
+            .reset_with_uniform_height(count, px(MESSAGE_HEIGHT_HINT));
+        self.message_list.set_follow_mode(FollowMode::Tail);
+        self.message_list.scroll_to_end();
+        if let Some(commands) = &self.bootstrap_commands {
+            let _ = commands.send(BootstrapCommand::ReloadIdentity { initial_stream });
+        }
+        cx.notify();
+    }
+
+    fn switch_identity_to(&mut self, public_key: [u8; 32], cx: &mut Context<Self>) {
+        match BootstrapState::switch_identity(public_key) {
+            Ok(state) => self.apply_active_identity(state, cx),
+            Err(error) => {
+                self.relay_status = SharedString::from("Identity error");
+                self.relay_detail = SharedString::from(error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn create_new_identity(&mut self, cx: &mut Context<Self>) {
+        match BootstrapState::create_new() {
+            Ok(state) => self.apply_active_identity(state, cx),
+            Err(error) => {
+                self.relay_status = SharedString::from("Identity error");
+                self.relay_detail = SharedString::from(error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn render_bootstrap_contacts(&self, cx: &mut Context<Self>) -> Div {
+        let mut contacts = self
+            .bootstrap_profiles
+            .values()
+            .filter(|profile| Some(profile.public_key) != self.local_public_key)
+            .cloned()
+            .collect::<Vec<_>>();
+        contacts.sort_by(|left, right| left.label().cmp(&right.label()));
+        let mut list = div().flex().flex_col().gap(px(4.));
+        if contacts.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(10.))
+                    .py(px(12.))
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child(
+                        "No contacts yet. Open a message author's profile to start a private chat; resolved identities appear here.",
+                    ),
+            );
+        }
+        for profile in contacts {
+            let public_key = profile.public_key;
+            let key_id = u64::from_le_bytes(public_key[..8].try_into().unwrap());
+            let title = profile.label();
+            let handle = format!("@{} · {}", profile.handle, profile.kind.name());
+            let ident = self.identicon_for(&public_key);
+            list = list.child(
+                div()
+                    .id(("bootstrap-contact", key_id))
+                    .test_support()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::sidebar_hover()))
+                    .on_click(cx.listener(
+                        move |this: &mut ChatView, _: &ClickEvent, window, cx| {
+                            if let Some(profile) = this.bootstrap_profiles.get(&public_key).cloned()
+                            {
+                                this.open_private_chat_with_profile(&profile, window, cx);
+                            }
+                        },
+                    ))
+                    .child(
+                        div()
+                            .w(px(34.))
+                            .h(px(34.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(17.))
+                            .bg(ident.background)
+                            .child(
+                                gpui_kit::svg()
+                                    .data(ident.svg.as_bytes())
+                                    .size(px(23.))
+                                    .text_color(theme::avatar_text()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .truncate()
+                                    .child(handle),
+                            ),
+                    ),
+            );
+        }
+        list
+    }
+
+    fn render_bootstrap_settings(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(self.render_update_panel(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(profile_fact(
+                        "Connection",
+                        format!("{} · {}", self.relay_status, self.relay_detail),
+                    ))
+                    .child(profile_fact(
+                        "Relay",
+                        format!(
+                            "{}:{} · Noise_IKpsk2 · WebSocket/TCP",
+                            BOOTSTRAP_RELAY_HOST, BOOTSTRAP_RELAY_PORT
+                        ),
+                    ))
+                    .child(profile_fact("Identity", self.identity_label.to_string()))
+                    .child(profile_fact(
+                        "Version",
+                        format!("Toloo {}", env!("CARGO_PKG_VERSION")),
+                    )),
+            )
+    }
+
+    fn render_bootstrap_identities(&self, cx: &mut Context<Self>) -> Div {
+        let local_hex = self
+            .local_public_key
+            .map(crate::api::encode_hex)
+            .unwrap_or_default();
+        let current_title = self
+            .bootstrap_profiles
+            .get(&self.local_public_key.unwrap_or([0u8; 32]))
+            .map(|profile| profile.label())
+            .or_else(|| {
+                self.identities
+                    .iter()
+                    .find(|identity| identity.active)
+                    .map(|identity| identity.handle.clone())
+            })
+            .unwrap_or_else(|| "Current identity".to_owned());
+        let current_handle = self
+            .bootstrap_profiles
+            .get(&self.local_public_key.unwrap_or([0u8; 32]))
+            .map(|profile| format!("@{}", profile.handle))
+            .unwrap_or_else(|| {
+                self.identities
+                    .iter()
+                    .find(|identity| identity.active)
+                    .map(|identity| format!("@{}", identity.handle))
+                    .unwrap_or_else(|| "Resolving identity…".to_owned())
+            });
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(profile_fact("Active identity", current_title))
+            .child(profile_fact("Handle", current_handle))
+            .when(!local_hex.is_empty(), |panel| {
+                panel.child(profile_fact("Public key", local_hex.clone()))
+            })
+            .child(sidebar_section_label("IDENTITIES · TAP TO SWITCH"));
+        if self.identities.is_empty() {
+            panel = panel.child(
+                div()
+                    .px(px(8.))
+                    .text_xs()
+                    .text_color(theme::text_muted())
+                    .child("No stored identities yet."),
+            );
+        }
+        for identity in &self.identities {
+            let summary = identity.clone();
+            let public_key = identity.public_key;
+            let key_id = u64::from_le_bytes(public_key[..8].try_into().unwrap());
+            let active = identity.active;
+            panel = panel.child(
+                div()
+                    .id(("identity-row", key_id))
+                    .test_support()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(10.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .when(active, |row| row.bg(theme::sidebar_active()))
+                    .when(!active, |row| row.bg(theme::pill_bg()))
+                    .hover(|style| style.bg(theme::sidebar_hover()))
+                    .on_click(cx.listener(
+                        move |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                            if !summary.active {
+                                this.switch_identity_to(public_key, cx);
+                            }
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if active {
+                                        theme::accent()
+                                    } else {
+                                        theme::text_primary()
+                                    })
+                                    .truncate()
+                                    .child(summary.handle.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .truncate()
+                                    .child(format!("{}…", &summary.public_key_hex[..12])),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if active {
+                                theme::accent()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .child(if active { "Active" } else { "Switch" }),
+                    ),
+            );
+        }
+        panel = panel.child(
+            div()
+                .id("identity-create")
+                .test_support()
+                .mt(px(4.))
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(9.))
+                .bg(theme::accent())
+                .text_color(theme::accent_ink())
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .on_click(
+                    cx.listener(|this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                        this.create_new_identity(cx);
+                    }),
+                )
+                .child("Add new identity"),
+        );
+        panel = panel.child(div().text_xs().text_color(theme::text_muted()).child(
+            "Tap Profile in the chat header or the Profile tab to switch identities on mobile.",
+        ));
+        panel
+    }
+
+    fn render_mobile_nav_island(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tabs = [
+            ("Chats", "Chats", BootstrapListPage::Root),
+            ("Contacts", "Contacts", BootstrapListPage::Contacts),
+            ("Settings", "Settings", BootstrapListPage::Settings),
+            ("Profile", "Profile", BootstrapListPage::Profile),
+        ];
+        let current = match self.bootstrap_list_page {
+            BootstrapListPage::RoomThreads(_) => BootstrapListPage::Root,
+            other => other,
+        };
+        let mut island = div()
+            .id("mobile-nav-island")
+            .test_support()
+            .w_full()
+            .px(px(10.))
+            .py(px(8.))
+            .flex()
+            .justify_center();
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .px(px(6.))
+            .py(px(5.))
+            .rounded(px(24.))
+            .bg(theme::pill_bg())
+            .border_1()
+            .border_color(theme::border_strong());
+        for (label, icon, page) in tabs {
+            let active = current == page;
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(format!("mobile-nav-tab-{label}")))
+                    .test_support()
+                    .px(px(12.))
+                    .py(px(7.))
+                    .rounded(px(18.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(1.))
+                    .when(active, |item| item.bg(theme::accent_soft()))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::sidebar_hover()))
+                    .on_click(cx.listener(
+                        move |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                            this.set_bootstrap_nav_page(page, cx);
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(if active {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active {
+                                theme::accent()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .child(icon),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if active {
+                                theme::accent()
+                            } else {
+                                theme::text_muted()
+                            })
+                            .child(label),
+                    ),
+            );
+        }
+        island = island.child(bar);
+        island.into_any_element()
+    }
+
+    fn render_sidebar_menu(&self, cx: &mut Context<Self>) -> Div {
+        let item = |label: &'static str, id: &'static str| {
+            div()
+                .id(id)
+                .test_support()
+                .px(px(12.))
+                .py(px(9.))
+                .rounded(px(8.))
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text_soft())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::sidebar_hover()))
+                .child(label)
+        };
+        div()
+            .id("sidebar-menu")
+            .test_support()
+            .mx(px(8.))
+            .mt(px(8.))
+            .p(px(6.))
+            .rounded(px(12.))
+            .bg(theme::pill_bg())
+            .border_1()
+            .border_color(theme::border_strong())
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                item("Identities (User Switcher)", "menu-identities").on_click(cx.listener(
+                    |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                        this.set_bootstrap_nav_page(BootstrapListPage::Profile, cx);
+                    },
+                )),
+            )
+            .child(item("Contacts", "menu-contacts").on_click(cx.listener(
+                |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                    this.set_bootstrap_nav_page(BootstrapListPage::Contacts, cx);
+                },
+            )))
+            .child(
+                item("Settings & Updates", "menu-settings").on_click(cx.listener(
+                    |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                        this.set_bootstrap_nav_page(BootstrapListPage::Settings, cx);
+                    },
+                )),
+            )
+            .child(
+                item("Check for updates", "menu-check-update").on_click(cx.listener(
+                    |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                        this.menu_open = false;
+                        if let Some(commands) = &this.update_commands {
+                            let _ = commands.send(UpdateCommand::Check { announce: true });
+                        }
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(item("Share bundle", "menu-share").on_click(cx.listener(
+                |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                    this.menu_open = false;
+                    this.share_offline_bundle(cx);
+                },
+            )))
+            .child(item("Scan bundle", "menu-scan").on_click(cx.listener(
+                |this: &mut ChatView, _: &ClickEvent, window, cx| {
+                    this.menu_open = false;
+                    this.bundle_scan_open = true;
+                    this.bundle_scan_input.update(cx, |input, cx| {
+                        input.focus(window, cx);
+                    });
+                    cx.notify();
+                },
+            )))
+    }
+
     fn identicon_for(&self, public_key: &[u8; 32]) -> Identicon {
         if let Some(found) = self.identicon_cache.borrow().get(public_key) {
             return found.clone();
@@ -1047,7 +1889,7 @@ impl ChatView {
             cx.notify();
             return true;
         }
-        if let BootstrapListPage::RoomThreads(_) = self.bootstrap_list_page {
+        if !matches!(self.bootstrap_list_page, BootstrapListPage::Root) {
             self.bootstrap_list_page = BootstrapListPage::Root;
             cx.notify();
             return true;
@@ -1728,22 +2570,80 @@ impl ChatView {
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(2.))
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
                             .child(
                                 div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::text_primary())
-                                    .child("Toloo"),
+                                    .id("sidebar-menu-toggle")
+                                    .test_support()
+                                    .w(px(32.))
+                                    .h(px(32.))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(9.))
+                                    .bg(theme::pill_bg())
+                                    .border_1()
+                                    .border_color(theme::border_strong())
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme::sidebar_hover()))
+                                    .on_click(cx.listener(
+                                        |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                                            this.menu_open = !this.menu_open;
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.))
+                                            .child(
+                                                div()
+                                                    .w(px(14.))
+                                                    .h(px(1.5))
+                                                    .rounded(px(1.))
+                                                    .bg(theme::text_soft()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(14.))
+                                                    .h(px(1.5))
+                                                    .rounded(px(1.))
+                                                    .bg(theme::text_soft()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(14.))
+                                                    .h(px(1.5))
+                                                    .rounded(px(1.))
+                                                    .bg(theme::text_soft()),
+                                            ),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .id("bootstrap-sidebar-summary")
-                                    .test_support()
-                                    .text_xs()
-                                    .text_color(theme::text_muted())
-                                    .child(summary),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_lg()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text_primary())
+                                            .child("Toloo"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("bootstrap-sidebar-summary")
+                                            .test_support()
+                                            .text_xs()
+                                            .text_color(theme::text_muted())
+                                            .child(summary),
+                                    ),
                             ),
                     )
                     .child(
@@ -1751,9 +2651,62 @@ impl ChatView {
                             .flex()
                             .items_center()
                             .gap(px(8.))
+                            .when_some(
+                                self.render_update_pill("sidebar-update-badge", cx),
+                                |row, pill| row.child(pill),
+                            )
                             .when(compact, |row| row.child(close_button))
                             .child(badge("DE Test", theme::accent_soft(), theme::accent())),
                     )
+            }
+            BootstrapListPage::Contacts
+            | BootstrapListPage::Settings
+            | BootstrapListPage::Profile => {
+                let (title, subtitle) = match self.bootstrap_list_page {
+                    BootstrapListPage::Contacts => ("Contacts", "Resolved identities"),
+                    BootstrapListPage::Settings => ("Settings", "Updates and relay"),
+                    _ => ("Profile", "Identity switcher"),
+                };
+                div()
+                    .px(px(14.))
+                    .pt(px(14.))
+                    .pb(px(12.))
+                    .border_b_1()
+                    .border_color(theme::border())
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(
+                        back_icon_button("bootstrap-page-back").on_click(cx.listener(
+                            |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                                this.set_bootstrap_nav_page(BootstrapListPage::Root, cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text_primary())
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::text_muted())
+                                    .truncate()
+                                    .child(subtitle),
+                            ),
+                    )
+                    .when(compact, |row| row.child(close_button))
             }
         };
 
@@ -1779,8 +2732,19 @@ impl ChatView {
                     list = list.child(self.render_bootstrap_thread_row(thread_index, cx));
                 }
             }
+            BootstrapListPage::Contacts => {
+                list = list.child(self.render_bootstrap_contacts(cx));
+            }
+            BootstrapListPage::Settings => {
+                list = list.child(self.render_bootstrap_settings(cx));
+            }
+            BootstrapListPage::Profile => {
+                list = list.child(self.render_bootstrap_identities(cx));
+            }
         }
 
+        let show_mobile_island =
+            compact && !matches!(self.bootstrap_list_page, BootstrapListPage::RoomThreads(_));
         div()
             .when(compact, |sidebar| sidebar.w_full().min_w(px(0.)))
             .when(!compact, |sidebar| sidebar.w_full().h_full())
@@ -1789,6 +2753,9 @@ impl ChatView {
             .flex_col()
             .bg(theme::sidebar())
             .child(header)
+            .when(self.menu_open, |sidebar| {
+                sidebar.child(self.render_sidebar_menu(cx))
+            })
             .child(
                 div()
                     .id("bootstrap-sidebar-scroll")
@@ -1799,6 +2766,9 @@ impl ChatView {
                     .overflow_y_scroll()
                     .child(list),
             )
+            .when(show_mobile_island, |sidebar| {
+                sidebar.child(self.render_mobile_nav_island(cx))
+            })
             .child(self.render_bootstrap_status())
     }
 
@@ -2631,6 +3601,9 @@ impl ChatView {
                             theme::text_secondary(),
                         ))
                     })
+                    .when_some(self.render_update_pill("update-badge", cx), |row, pill| {
+                        row.child(pill)
+                    })
                     .child(badge(direction_label, direction_bg, direction_fg))
                     .child(
                         div()
@@ -2687,6 +3660,11 @@ impl ChatView {
                             .hover(|style| style.bg(theme::sidebar_hover()))
                             .on_click(cx.listener(
                                 move |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                                    if this.compact_layout {
+                                        this.mobile_sidebar_open = true;
+                                        this.set_bootstrap_nav_page(BootstrapListPage::Profile, cx);
+                                        return;
+                                    }
                                     match profile_target_button {
                                         ProfileTarget::Room { room_index } => {
                                             this.open_room_profile(room_index, cx);
@@ -3614,6 +4592,67 @@ fn sidebar_section_label(label: &'static str) -> Div {
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::text_dim())
+        .child(label)
+}
+
+fn update_action_button(
+    label: &'static str,
+    id: &'static str,
+    action: UpdatePrimaryAction,
+    primary: bool,
+    cx: &mut Context<ChatView>,
+) -> gpui_kit::Stateful<Div> {
+    let (bg, fg) = if primary {
+        (theme::accent(), theme::accent_ink())
+    } else {
+        (theme::pill_bg(), theme::text_soft())
+    };
+    div()
+        .id(id)
+        .test_support()
+        .px(px(10.))
+        .py(px(7.))
+        .rounded(px(8.))
+        .bg(bg)
+        .text_color(fg)
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .hover(|style| style.opacity(0.86))
+        .on_click(
+            cx.listener(move |this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                this.perform_update_action(action, cx);
+            }),
+        )
+        .child(label)
+}
+
+fn update_cancel_button(
+    label: &'static str,
+    cx: &mut Context<ChatView>,
+) -> gpui_kit::Stateful<Div> {
+    div()
+        .id("update-cancel")
+        .test_support()
+        .px(px(10.))
+        .py(px(7.))
+        .rounded(px(8.))
+        .bg(theme::warm_soft())
+        .text_color(theme::warm())
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .on_click(
+            cx.listener(|this: &mut ChatView, _: &ClickEvent, _window, cx| {
+                if let Some(control) = &this.update_control {
+                    control.cancel();
+                }
+                if let Some(commands) = &this.update_commands {
+                    let _ = commands.send(UpdateCommand::Cancel);
+                }
+                cx.notify();
+            }),
+        )
         .child(label)
 }
 

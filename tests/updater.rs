@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
-use toloo::update::fetch::{FetchError, resolve_source_url};
+use toloo::update::fetch::{DownloadControl, DownloadPhase, FetchError, resolve_source_url};
 use toloo::update::{
     FetchResponse, Fetcher, HttpFetcher, RELEASE_HEAD_FILE, RELEASE_PROOF_FILE, ReleaseAsset,
     ReleaseHead, ReleaseVersion, UpdateConfig, UpdatePoller, UpdaterError, encode_hex,
@@ -25,6 +25,7 @@ fn test_key() -> SigningKey {
 struct RecordedRequest {
     path: String,
     if_none_match: Option<String>,
+    range: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -175,19 +176,23 @@ fn handle_http_connection(
         .unwrap_or("/")
         .to_owned();
     let mut if_none_match = None;
+    let mut range = None;
     for line in text.lines().skip(1) {
-        if let Some((name, value)) = line.split_once(':')
-            && name.trim().eq_ignore_ascii_case("if-none-match")
-        {
-            if_none_match = Some(value.trim().to_owned());
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("if-none-match") {
+                if_none_match = Some(value.trim().to_owned());
+            } else if name.trim().eq_ignore_ascii_case("range") {
+                range = Some(value.trim().to_owned());
+            }
         }
     }
     requests.lock().unwrap().push(RecordedRequest {
         path: path.clone(),
         if_none_match: if_none_match.clone(),
+        range: range.clone(),
     });
     let route = routes.lock().unwrap().get(&path).cloned();
-    let (status, body, etag) = match route {
+    let (mut status, mut body, etag) = match route {
         Some(route) => {
             if route.etag.is_some() && route.etag == if_none_match {
                 (304, Vec::new(), route.etag)
@@ -197,8 +202,27 @@ fn handle_http_connection(
         }
         None => (404, b"not found".to_vec(), None),
     };
+    let mut content_range = None;
+    if status == 200
+        && let Some(offset) = range
+            .as_deref()
+            .and_then(|value| value.strip_prefix("bytes="))
+            .and_then(|value| value.split('-').next())
+            .and_then(|value| value.parse::<u64>().ok())
+        && offset < body.len() as u64
+    {
+        let total = body.len();
+        content_range = Some(format!(
+            "bytes {offset}-{}/{}",
+            total.saturating_sub(1),
+            total
+        ));
+        body = body[offset as usize..].to_vec();
+        status = 206;
+    }
     let reason = match status {
         200 => "OK",
+        206 => "Partial Content",
         304 => "Not Modified",
         404 => "Not Found",
         _ => "Status",
@@ -209,6 +233,9 @@ fn handle_http_connection(
     );
     if let Some(etag) = etag {
         header.push_str(&format!("ETag: {etag}\r\n"));
+    }
+    if let Some(content_range) = content_range {
+        header.push_str(&format!("Content-Range: {content_range}\r\n"));
     }
     header.push_str("\r\n");
     let _ = stream.write_all(header.as_bytes());
@@ -618,6 +645,111 @@ fn download_stage_install_rollback_prune_and_fail_closed() {
     ));
     // Head1 was from epoch 1; keep variable used to avoid accidental dead code.
     assert_eq!(head1.epoch, 1);
+    server.stop();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn controlled_download_pauses_resumes_cancels_and_verifies_checksum() {
+    let bytes = (0..200_000usize)
+        .map(|index| (index % 251) as u8)
+        .collect::<Vec<_>>();
+    let (_head, head_bytes, proof_bytes, _digest) =
+        build_head(1, None, "1.0.0", 1, "artifact.bin", &bytes);
+    let mut server = MockServer::start();
+    server.serve_release(
+        "upstream",
+        &head_bytes,
+        &proof_bytes,
+        None,
+        &[("artifact.bin", &bytes)],
+    );
+    let base = temp_base("resumable");
+    let state_dir = base.join("state");
+    let mut config = UpdateConfig::new(
+        PLATFORM,
+        &state_dir,
+        base.join("versions"),
+        ReleaseVersion::parse("0.9.0").unwrap(),
+    );
+    config.upstream_url = server.base("upstream");
+    config.mirror_urls.clear();
+    config.developer_identity = TEST_IDENTITY;
+    let mut poller = http_poller(config);
+    let outcome = poller.poll(1).unwrap();
+    let verified = &outcome.verified;
+
+    let control = std::sync::Arc::new(DownloadControl::new());
+    let callback_control = control.clone();
+    let mut paused_once = false;
+    let mut phases = Vec::new();
+    let paused =
+        poller.download_and_stage_controlled(verified, control.as_ref(), &mut |progress| {
+            phases.push(progress.phase);
+            if progress.downloaded >= 64 * 1024 && !paused_once {
+                paused_once = true;
+                callback_control.pause();
+            }
+        });
+    let paused = match paused {
+        Err(UpdaterError::DownloadPaused { downloaded, total }) => {
+            assert!(downloaded >= 64 * 1024);
+            assert!(downloaded < bytes.len() as u64);
+            assert_eq!(total, bytes.len() as u64);
+            downloaded
+        }
+        other => panic!("expected paused download, got {other:?}"),
+    };
+    assert!(phases.contains(&DownloadPhase::Paused));
+    let part_path = state_dir.join("downloads").join("artifact.bin.part");
+    assert_eq!(
+        std::fs::metadata(&part_path).unwrap().len(),
+        paused,
+        "paused partial file remains resumable"
+    );
+
+    control.resume();
+    let staged = poller
+        .download_and_stage_controlled(verified, control.as_ref(), &mut |_| {})
+        .unwrap();
+    assert_eq!(std::fs::read(&staged.artifact_path).unwrap(), bytes);
+    let downloads = server
+        .requests()
+        .into_iter()
+        .filter(|request| request.path.ends_with("artifact.bin"))
+        .collect::<Vec<_>>();
+    assert!(
+        downloads.len() >= 2,
+        "resume must issue a second Range request"
+    );
+    assert_eq!(downloads[0].range, None);
+    assert_eq!(
+        downloads[1].range.as_deref(),
+        Some(format!("bytes={paused}-").as_str())
+    );
+    assert!(!part_path.exists());
+
+    // Cancel mid-download removes the partial file and never stages it.
+    let cancel_control = std::sync::Arc::new(DownloadControl::new());
+    let cancel_callback = cancel_control.clone();
+    let mut cancelled_once = false;
+    let cancelled =
+        poller.download_and_stage_controlled(verified, cancel_control.as_ref(), &mut |progress| {
+            if progress.downloaded >= 64 * 1024 && !cancelled_once {
+                cancelled_once = true;
+                cancel_callback.cancel();
+            }
+        });
+    assert!(matches!(cancelled, Err(UpdaterError::DownloadCancelled)));
+    assert!(!part_path.exists());
+
+    // Cancel before any byte is fetched also cleans up cleanly.
+    let pre_cancel = DownloadControl::new();
+    pre_cancel.cancel();
+    assert!(matches!(
+        poller.download_and_stage_controlled(verified, &pre_cancel, &mut |_| {}),
+        Err(UpdaterError::DownloadCancelled)
+    ));
     server.stop();
     let _ = std::fs::remove_dir_all(&base);
 }

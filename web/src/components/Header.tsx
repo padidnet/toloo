@@ -9,6 +9,9 @@ export interface HeaderProps {
   onCancelSelection: () => void;
   onCopySelected: () => void;
   onDeleteSelected: () => void;
+  updateVersion?: string;
+  updateChecksum?: string;
+  onReloadUpdate?: () => void;
 }
 
 export function Header(props: HeaderProps) {
@@ -57,6 +60,19 @@ export function Header(props: HeaderProps) {
         </Show>
       </div>
       <div class="header-right">
+        <Show when={props.updateVersion}>
+          {(version) => (
+            <button
+              type="button"
+              class="pill-button update-pill"
+              data-testid="web-update-badge"
+              title={props.updateChecksum ? `BLAKE3 ${props.updateChecksum}` : undefined}
+              onClick={() => props.onReloadUpdate?.()}
+            >
+              Update v{version()} · Reload
+            </button>
+          )}
+        </Show>
         <Show when={props.selectedCount > 0}>
           <button type="button" class="pill-button" onClick={props.onCopySelected}>
             Copy

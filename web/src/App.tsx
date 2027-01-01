@@ -21,6 +21,7 @@ import {
   type RelayLogEntry,
 } from './lib/relay';
 import { bytesToHex, hexToBytes, loadTolooWasm } from './lib/tolooWasm';
+import { checkSignedWebUpdate, type AvailableWebUpdate } from './lib/update';
 
 const SEED_KEY = 'toloo.web.seed';
 const DEVICE_ID_KEY = 'toloo.web.deviceId';
@@ -127,6 +128,7 @@ export default function App() {
   const [relayState, setRelayState] = createSignal<RelayConnectionState>('disconnected');
   const [relayDetail, setRelayDetail] = createSignal('Not connected');
   const [relayLogs, setRelayLogs] = createSignal<RelayLogEntry[]>([]);
+  const [updateInfo, setUpdateInfo] = createSignal<AvailableWebUpdate | null>(null);
   const relayConnection = new WebRelayConnection();
 
   let nextMessageId = nextMessageIdFor(initialRooms);
@@ -172,9 +174,22 @@ export default function App() {
     const onKeyDown = (event: KeyboardEvent) => handleGlobalKeyDown(event);
     window.addEventListener('keydown', onKeyDown);
     setTimeout(() => composerElement?.focus(), 0);
+    const checkUpdate = () => {
+      void checkSignedWebUpdate()
+        .then((available) => {
+          if (available) setUpdateInfo(available);
+        })
+        .catch(() => {
+          // Update checks are best-effort and never block chat startup.
+        });
+    };
+    const initialUpdateTimer = window.setTimeout(checkUpdate, 2000);
+    const updateInterval = window.setInterval(checkUpdate, 15 * 60 * 1000);
     onCleanup(() => {
       window.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('keydown', onKeyDown);
+      window.clearTimeout(initialUpdateTimer);
+      window.clearInterval(updateInterval);
       relayConnection.disconnect(false);
     });
   });
@@ -437,6 +452,9 @@ export default function App() {
           onCancelSelection={clearSelection}
           onCopySelected={copySelected}
           onDeleteSelected={deleteSelected}
+          updateVersion={updateInfo()?.version}
+          updateChecksum={updateInfo()?.checksum}
+          onReloadUpdate={() => window.location.reload()}
         />
         <MessageList
           room={activeRoom()}

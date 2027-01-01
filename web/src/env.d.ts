@@ -68,4 +68,8 @@ declare module '@toloo-wasm' {
   export function encode_api_message_json(json: string): Uint8Array;
   export function decode_thumbhash_preview(thumbhash: Uint8Array): Uint8Array;
   export function runtime_info_json(): string;
+  export function verify_release_head_json(
+    headJson: string,
+    proofJson: string,
+  ): string;
 }

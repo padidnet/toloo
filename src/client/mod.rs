@@ -25,3 +25,4 @@ pub mod store;
 pub mod theme;
 pub mod tunnel;
 pub mod ui;
+pub mod update;

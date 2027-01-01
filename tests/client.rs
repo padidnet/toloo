@@ -2019,3 +2019,108 @@ fn bundle_cli_commands_and_pending_bubble_state_parse() {
     assert!(!failed.pending);
     assert!(failed.failed);
 }
+
+mod adaptive_path {
+    use toloo::client::bootstrap_worker::PathTuner;
+
+    #[test]
+    fn starts_safe_and_ramps_probe_then_backs_off_without_manual_slow() {
+        let mut tuner = PathTuner::new(false);
+        assert_eq!(tuner.page_limit(), 1);
+        assert_eq!(tuner.poll_interval().as_millis(), 600);
+        assert_eq!(tuner.request_timeout().as_millis(), 12_000);
+
+        for _ in 0..8 {
+            tuner.on_success(120, 1_000);
+        }
+        assert_eq!(tuner.page_limit(), 2);
+        for _ in 0..10 {
+            tuner.on_success(130, 2_100);
+        }
+        assert_eq!(tuner.page_limit(), 4);
+        for _ in 0..12 {
+            tuner.on_success(140, 4_200);
+        }
+        assert_eq!(tuner.page_limit(), 8);
+        assert_eq!(tuner.poll_interval().as_millis(), 600);
+
+        // A timeout at page 4 remembers that size as a ceiling, drops back to
+        // one-record requests, and slows cadence automatically.
+        let mut tuner = PathTuner::new(false);
+        for _ in 0..18 {
+            tuner.on_success(100, 3_000);
+        }
+        assert_eq!(tuner.page_limit(), 4);
+        tuner.on_failure();
+        assert_eq!(tuner.page_limit(), 1);
+        assert_eq!(tuner.poll_interval().as_millis(), 1_500);
+        assert!(tuner.request_timeout().as_millis() >= 9_000);
+        for _ in 0..64 {
+            tuner.on_success(100, 1_000);
+        }
+        assert_eq!(
+            tuner.page_limit(),
+            2,
+            "failed larger page size must not be probed again"
+        );
+        assert!(tuner.failure_count() == 0);
+    }
+
+    #[test]
+    fn forced_slow_keeps_conservative_profile() {
+        let mut tuner = PathTuner::new(true);
+        for _ in 0..100 {
+            tuner.on_success(50, 900);
+        }
+        assert_eq!(tuner.page_limit(), 1);
+        assert_eq!(tuner.poll_interval().as_millis(), 1_500);
+        assert_eq!(tuner.request_timeout().as_millis(), 20_000);
+    }
+}
+
+mod update_status {
+    use toloo::client::update::UpdateStatus;
+
+    #[test]
+    fn badge_labels_and_progress_are_reactive_and_actionable() {
+        let downloading = UpdateStatus::Downloading {
+            version: "1.2.3".to_owned(),
+            downloaded: 50,
+            total: 100,
+        };
+        assert_eq!(downloading.percent(), 50);
+        assert_eq!(downloading.pill_label().as_deref(), Some("Updating 50%"));
+        assert!(downloading.is_visible());
+        let paused = UpdateStatus::Paused {
+            version: "1.2.3".to_owned(),
+            downloaded: 25,
+            total: 100,
+        };
+        assert_eq!(paused.pill_label().as_deref(), Some("Paused 25%"));
+        assert!(!paused.detail().contains("BLAKE3"));
+        let available = UpdateStatus::Available {
+            version: "1.2.3".to_owned(),
+            size: 5 * 1024 * 1024,
+            blake3: "0123456789abcdef0123456789abcdef".to_owned(),
+            url: "https://example.invalid".to_owned(),
+            manual: false,
+        };
+        assert_eq!(available.pill_label().as_deref(), Some("Update v1.2.3"));
+        assert!(available.detail().contains("BLAKE3 0123456789abcdef…"));
+        let ready = UpdateStatus::Ready {
+            version: "1.2.3".to_owned(),
+            asset_path: std::path::PathBuf::from("/tmp/update"),
+        };
+        assert_eq!(ready.pill_label().as_deref(), Some("Install v1.2.3"));
+        assert_eq!(UpdateStatus::Idle.pill_label(), None);
+        assert_eq!(UpdateStatus::UpToDate.pill_label(), None);
+        assert_eq!(
+            UpdateStatus::Failed {
+                message: "checksum mismatch".to_owned()
+            }
+            .pill_label()
+            .as_deref(),
+            Some("Retry update")
+        );
+    }
+}

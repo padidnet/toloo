@@ -89,6 +89,15 @@ example code.
 - Mobile layout adapts the same palette and components for phone widths: a
   full-width room drawer opened from the header, compact header/composer
   spacing, wider bubbles, and safe-area insets on both platforms.
+- On the mobile rooms + privates listing an island navigation bar provides
+  **Chats, Contacts, Settings, and Profile**; it is hidden inside thread/chat
+  views. **Profile** (and the chat header Profile button on mobile) opens the
+  identity switcher; desktop exposes the same destinations through a hamburger
+  menu before the "Toloo" sidebar title (Identities/User Switcher, Contacts,
+  Settings & Updates, update check, Share, Scan).
+- Local identities are stored under `<state_dir>/identities/`; the identity
+  switcher can activate any stored identity or create a new one, and the
+  bootstrap worker reconnects with the selected seed.
 - The Android APK bundles Noto fallback fonts (Arabic/Persian/Urdu, Devanagari,
   Bengali, Tamil, Hebrew, Thai, Latin/Greek/Cyrillic, and CBDT color emoji)
   and registers them at startup, so complex scripts do not depend on vendor
@@ -153,14 +162,24 @@ and private-chat support:
   for relay` bubble until RoomHistory acknowledges the signed envelope; failed
   sends turn into a red-accented `Not delivered — relay did not acknowledge`
   bubble instead of disappearing.
-- History pages use **one-record pagination** via `before_timestamp_ms` so the
-  active thread loads 8 messages as eight tiny request/response exchanges rather
-  than one multi-kilobyte response. Steady-state polling uses one-record
-  latest-EID probes (one thread per 600ms, active full refresh only on change).
-  `--slow` switches to a conservative 1500ms polling cadence for extremely
-  lossy links. `--verbose` logs every RoomHistory request and response (stream,
-  limit, cursor, records, bytes, elapsed ms), frame send/receive sizes, and send
-  acknowledgement stage.
+- History pages start with **one-record pagination** via `before_timestamp_ms`
+  so the active thread loads 8 messages as tiny request/response exchanges
+  rather than one multi-kilobyte response. The client automatically tunes its
+  path parameters: it probes larger pages only after a run of fast successes,
+  remembers page sizes that timed out so they are never retried on that path,
+  backs off to 1-record requests and a 1500ms cadence after a timeout, and
+  recovers automatically. No manual `--slow` flag is required; `--slow` remains
+  available to force the conservative profile. `--verbose` logs every
+  RoomHistory request/response (stream, limit, cursor, records, bytes, elapsed
+  ms), adaptive page/limit/timeout/cadence parameters, frame send/receive
+  sizes, and send acknowledgement stage.
+- **Server payload limits:** `MAX_ENVELOPE_BYTES` (4 KiB) bounds one protocol
+  envelope, while `MAX_REPORT_ENVELOPE_BYTES` is 64 KiB for report entries and
+  API frames carry a `u16` payload length. WebSocket binary messages may be up
+  to `MAX_WS_MESSAGE_BYTES` (512 KiB) with up to 32 coalesced frames. A 7.3 KiB
+  RoomHistory response was therefore valid on the server and was not a buffer
+  violation; the client now adapts page size because many TCP segments stall on
+  lossy paths.
 - The composer is a wrapping multi-line editor (12 lines desktop, 6 mobile,
   Enter sends, Shift+Enter inserts a newline) with a merged icon-only send
   action, and loads conversations behind an explicit spinner. Desktop sidebars
@@ -405,23 +424,45 @@ offline using `verify_strict` Ed25519 checks without relay/network access.
 Relay and proxy invite links now use the `fanak://` scheme (`fanak://relay/` and
 `fanak://proxy/`), while legacy `toloo://` invite URIs remain parseable.
 
+## Self-update
+
+All clients verify updates against the developer-signed release head
+(`release-head.json` + `release-head.sig`) pinned to `RELEASE_SIGNER`; there is
+no unsigned `lastupdate` channel. A background worker checks the latest signed
+release and shows a reactive update badge and Settings/Updates panel:
+
+- **Download** starts a resumable download to a `.part` file. **Pause** stops at
+  a chunk boundary while keeping the partial file, **Resume** continues with
+  HTTP `Range` requests, and **Cancel** aborts and deletes partial/staged data.
+- Before staging, the artifact is verified against the signed head's exact
+  size and BLAKE3 hash (`verify_asset`). Tampered mirrors are rejected and the
+  downloader falls back to the next configured source.
+- **Install** hands off to the platform updater: Linux/macOS extract and swap
+  the binary through a detached rollback-capable shell helper; Windows uses a
+  detached PowerShell swap helper; Android opens the verified APK in the system
+  package installer via `FileProvider`; iOS opens the official release page
+  (App Store/TestFlight distribution); the web client verifies the signed head
+  in WASM and shows an update/reload pill.
+- Update state is reactive: available, downloading percentage, paused,
+  verifying, ready-to-install, installed, failed/retry, and cancel controls.
+
 ## Release
 
 Pushing a `v*` tag runs `.github/workflows/release.yml`. The workflow builds and packages release binaries for Linux x86_64, Android arm64 (test-signed APK), iOS arm64 (unsigned IPA), macOS x86_64 (runs on Apple Silicon via Rosetta 2), and Windows x86_64. As soon as the Linux build finishes, `publish-linux` creates (or updates) the GitHub release with the Linux archive and generated release notes, and the `sync-arch-package` job immediately updates the Arch package. Android publishes its unsigned APK to the same release; iOS, macOS, and Windows run in parallel as best-effort extras. If an extra fails or gets cancelled due to runner pressure, the Linux release and Arch package still complete:
 
 ```bash
-git tag v0.6.3
-git push origin v0.6.3
+git tag v0.7.0
+git push origin v0.7.0
 ```
 
-Expected assets for `v0.6.3`: `toloo-v0.6.3-linux-x86_64.tar.gz`, `toloo-v0.6.3-android-arm64.apk`, `toloo-v0.6.3-ios-arm64-unsigned.ipa`, `toloo-v0.6.3-macos-x86_64.tar.gz`, `toloo-v0.6.3-windows-x86_64.zip`, and the static `toloo-server-v0.6.3-linux-x86_64-musl.tar.gz`.
+Expected assets for `v0.7.0`: `toloo-v0.7.0-linux-x86_64.tar.gz`, `toloo-v0.7.0-android-arm64.apk`, `toloo-v0.7.0-ios-arm64-unsigned.ipa`, `toloo-v0.7.0-macos-x86_64.tar.gz`, `toloo-v0.7.0-windows-x86_64.zip`, the static `toloo-server-v0.7.0-linux-x86_64-musl.tar.gz`, plus the signed `release-head.json` and `release-head.sig` update metadata.
 
 Manual releases can be started from the Actions tab (`Release` → `Run workflow`) or with `gh`. The `tag` input is created automatically by GitHub if it does not exist, and individual targets can be enabled or disabled:
 
 ```bash
-# Linux + Android test release: creates v0.6.3, publishes both artifacts and updates Arch package
+# Linux + Android test release: creates v0.7.0, publishes both artifacts and updates Arch package
 gh workflow run release.yml \
-  -f tag=v0.6.3 -f linux=true -f android=true -f ios=true \
+  -f tag=v0.7.0 -f linux=true -f android=true -f ios=true \
   -f macos=false -f windows=false -f server=true
 ```
 

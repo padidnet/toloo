@@ -4,22 +4,31 @@
 //! after its canonical bytes are verified against the developer identity pinned
 //! in [`crate::config::RELEASE_SIGNER`].
 
+#[cfg(not(target_arch = "wasm32"))]
 pub mod fetch;
 pub mod head;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod registry_store;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod updater;
 pub mod version;
 
 pub use crate::config::{RELEASE_HEAD_FILE, RELEASE_PROOF_FILE};
-pub use fetch::{FetchError, FetchResponse, Fetcher, HttpFetcher, resolve_source_url};
+#[cfg(not(target_arch = "wasm32"))]
+pub use fetch::{
+    DownloadControl, DownloadOutcome, DownloadPhase, DownloadProgress, FetchError, FetchResponse,
+    Fetcher, HttpFetcher, resolve_source_url,
+};
 pub use head::{
     AcceptedRelease, RELEASE_HEAD_FORMAT, RELEASE_HEAD_SIGNATURE_DOMAIN, ReleaseAsset, ReleaseHead,
     ReleaseProof, UpdateError, VerifiedReleaseHead, encode_hex, release_head_digest,
     sign_release_head, verify_asset, verify_release_head, verify_transition,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use registry_store::{
     REGISTRY_ACTIVE_FILE, REGISTRY_PREVIOUS_FILE, RegistryStore, RegistryStoreError,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use updater::{
     DEFAULT_POLL_INTERVAL_MS, DEFAULT_POLL_JITTER_MS, DEFAULT_REQUEST_TIMEOUT_MS,
     InstalledManifest, InstalledUpdate, PollOutcome, StagedUpdate, UpdateConfig, UpdatePoller,

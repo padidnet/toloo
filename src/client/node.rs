@@ -88,6 +88,7 @@ pub struct NodeClient {
     transport: NodeTransport,
     pending_frames: VecDeque<(FrameHeader, Vec<u8>)>,
     next_request_id: u32,
+    io_timeout: Duration,
 }
 
 impl NodeClient {
@@ -160,6 +161,7 @@ impl NodeClient {
             },
             pending_frames: VecDeque::new(),
             next_request_id: 1,
+            io_timeout: IO_TIMEOUT,
         })
     }
 
@@ -237,12 +239,40 @@ impl NodeClient {
             },
             pending_frames: VecDeque::new(),
             next_request_id: 1,
+            io_timeout: IO_TIMEOUT,
         })
     }
 
     /// Transport name for verbose diagnostics.
     pub fn transport_label(&self) -> &'static str {
         self.transport.label()
+    }
+
+    /// Adjust the per-frame IO timeout used by adaptive path probing.
+    pub fn set_io_timeout(&mut self, timeout: Duration) -> Result<(), String> {
+        match &mut self.transport {
+            NodeTransport::Native { stream, .. } => {
+                stream
+                    .set_read_timeout(Some(timeout))
+                    .map_err(|error| format!("native read timeout: {error}"))?;
+                stream
+                    .set_write_timeout(Some(timeout))
+                    .map_err(|error| format!("native write timeout: {error}"))?;
+            }
+            NodeTransport::WebSocket { ws, .. } => {
+                ws.set_read_timeout(Some(timeout))
+                    .map_err(|error| format!("websocket read timeout: {error}"))?;
+                ws.set_write_timeout(Some(timeout))
+                    .map_err(|error| format!("websocket write timeout: {error}"))?;
+            }
+        }
+        self.io_timeout = timeout;
+        Ok(())
+    }
+
+    /// Current per-frame IO timeout.
+    pub fn io_timeout(&self) -> Duration {
+        self.io_timeout
     }
 
     /// Exchange API Hello with the relay and verify protocol compatibility.
@@ -424,6 +454,7 @@ impl NodeClient {
             reserved: 0,
         };
         let label = self.transport.label();
+        let io_timeout = self.io_timeout;
         let result = match &mut self.transport {
             NodeTransport::Native {
                 stream,
@@ -443,7 +474,7 @@ impl NodeClient {
                     &mut local_buffer,
                 ) {
                     Ok(packet) => write_tcp_packet(stream, packet, *tcp_mask).map_err(|error| {
-                        format!("frame write: {}", io_message(&error, IO_TIMEOUT))
+                        format!("frame write: {}", io_message(&error, io_timeout))
                     }),
                     Err(error) => Err(format!("frame seal: {error}")),
                 };
@@ -462,7 +493,7 @@ impl NodeClient {
                     payload.len()
                 ));
                 ws.send_binary(&encrypted)
-                    .map_err(|error| format!("ws frame write: {}", io_message(&error, IO_TIMEOUT)))
+                    .map_err(|error| format!("ws frame write: {}", io_message(&error, io_timeout)))
             }
         };
         if result.is_ok() {
@@ -481,6 +512,7 @@ impl NodeClient {
             return Ok(frame);
         }
         let mut queued = Vec::new();
+        let io_timeout = self.io_timeout;
         let result = match &mut self.transport {
             NodeTransport::Native {
                 stream,
@@ -491,7 +523,7 @@ impl NodeClient {
                 ..
             } => loop {
                 let packet = read_tcp_packet(stream, *tcp_mask)
-                    .map_err(|error| format!("frame read: {}", io_message(&error, IO_TIMEOUT)))?
+                    .map_err(|error| format!("frame read: {}", io_message(&error, io_timeout)))?
                     .ok_or_else(|| "relay closed connection".to_owned())?;
                 let packet_len = packet.len();
                 let (header, payload) =
@@ -511,7 +543,7 @@ impl NodeClient {
             NodeTransport::WebSocket { ws, session } => loop {
                 let message = ws
                     .recv_binary()
-                    .map_err(|error| format!("ws frame read: {}", io_message(&error, IO_TIMEOUT)))?
+                    .map_err(|error| format!("ws frame read: {}", io_message(&error, io_timeout)))?
                     .ok_or_else(|| "relay closed connection".to_owned())?;
                 let message_len = message.len();
                 let frames = session

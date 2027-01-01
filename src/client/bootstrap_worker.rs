@@ -26,14 +26,198 @@ use crate::protocol::envelope::statement_stream_id;
 use crate::protocol::types::TYPE_IDENTITY;
 use crate::transport::proxy::{ProxyEndpoint, ProxyScheme};
 
-const ACTIVE_POLL_INTERVAL: Duration = Duration::from_millis(600);
-const BACKGROUND_POLL_INTERVAL: Duration = Duration::from_millis(600);
 const RECONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(1500);
 const PROFILE_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const COMMAND_WAIT: Duration = Duration::from_millis(80);
 const HISTORY_ACTIVE_LIMIT: u16 = 8;
 const HISTORY_BACKGROUND_LIMIT: u16 = 1;
 const HISTORY_PROBE_LIMIT: u16 = 1;
+const SLOW_POLL_INTERVAL_MS: u64 = 1500;
+const FAST_POLL_INTERVAL_MS: u64 = 600;
+const RECOVERY_POLL_INTERVAL_MS: u64 = 900;
+const MIN_REQUEST_TIMEOUT_MS: u64 = 6_000;
+const INITIAL_REQUEST_TIMEOUT_MS: u64 = 12_000;
+const MAX_REQUEST_TIMEOUT_MS: u64 = 20_000;
+const MAX_ADAPTIVE_PAGE_LIMIT: u16 = 8;
+
+/// Client-side adaptive path controller for response sizing and cadence.
+///
+/// The client starts with safe one-record RoomHistory responses, probes
+/// progressively larger multi-record pages only after a run of fast successes,
+/// and remembers any page size that timed out so it never repeats that mistake
+/// on the same path. Failures also slow polling down automatically; no manual
+/// `--slow` flag is required, though `--slow` still forces the conservative
+/// profile.
+#[derive(Clone, Debug)]
+pub struct PathTuner {
+    forced_slow: bool,
+    page_limit: u16,
+    max_page_limit: u16,
+    poll_interval_ms: u64,
+    request_timeout_ms: u64,
+    success_streak: u32,
+    failure_count: u32,
+    smoothed_latency_ms: u64,
+    last_bytes: usize,
+}
+
+impl PathTuner {
+    pub fn new(forced_slow: bool) -> Self {
+        Self {
+            forced_slow,
+            page_limit: 1,
+            max_page_limit: MAX_ADAPTIVE_PAGE_LIMIT,
+            poll_interval_ms: if forced_slow {
+                SLOW_POLL_INTERVAL_MS
+            } else {
+                FAST_POLL_INTERVAL_MS
+            },
+            request_timeout_ms: if forced_slow {
+                MAX_REQUEST_TIMEOUT_MS
+            } else {
+                INITIAL_REQUEST_TIMEOUT_MS
+            },
+            success_streak: 0,
+            failure_count: 0,
+            smoothed_latency_ms: 0,
+            last_bytes: 0,
+        }
+    }
+
+    pub fn page_limit(&self) -> u16 {
+        if self.forced_slow { 1 } else { self.page_limit }
+    }
+
+    pub fn poll_interval(&self) -> Duration {
+        Duration::from_millis(if self.forced_slow {
+            SLOW_POLL_INTERVAL_MS
+        } else {
+            self.poll_interval_ms
+        })
+    }
+
+    pub fn request_timeout(&self) -> Duration {
+        Duration::from_millis(if self.forced_slow {
+            MAX_REQUEST_TIMEOUT_MS
+        } else {
+            self.request_timeout_ms
+        })
+    }
+
+    pub fn smoothed_latency_ms(&self) -> u64 {
+        self.smoothed_latency_ms
+    }
+
+    pub fn failure_count(&self) -> u32 {
+        self.failure_count
+    }
+
+    pub fn last_bytes(&self) -> usize {
+        self.last_bytes
+    }
+
+    pub fn parameters(&self) -> String {
+        format!(
+            "mode={} page_limit={} max_page_limit={} poll_ms={} timeout_ms={} latency_ms={} successes={} failures={} bytes={}",
+            if self.forced_slow { "slow" } else { "adaptive" },
+            self.page_limit(),
+            if self.forced_slow {
+                1
+            } else {
+                self.max_page_limit
+            },
+            self.poll_interval().as_millis(),
+            self.request_timeout().as_millis(),
+            self.smoothed_latency_ms,
+            self.success_streak,
+            self.failure_count,
+            self.last_bytes
+        )
+    }
+
+    fn next_page_limit(&self, page_limit: u16) -> Option<u16> {
+        if self.forced_slow || page_limit >= self.max_page_limit {
+            return None;
+        }
+        match page_limit {
+            1 => (self.max_page_limit >= 2).then_some(2),
+            2 => (self.max_page_limit >= 4).then_some(4),
+            4 => (self.max_page_limit >= 8).then_some(8),
+            _ => None,
+        }
+    }
+
+    fn ramp_threshold(&self) -> u32 {
+        match self.page_limit {
+            1 => 8,
+            2 => 10,
+            4 => 12,
+            _ => u32::MAX,
+        }
+    }
+
+    /// Record one successful RoomHistory exchange.
+    pub fn on_success(&mut self, latency_ms: u64, bytes: usize) {
+        self.last_bytes = bytes;
+        if self.forced_slow {
+            return;
+        }
+        self.success_streak = self.success_streak.saturating_add(1);
+        self.failure_count = 0;
+        if self.smoothed_latency_ms == 0 {
+            self.smoothed_latency_ms = latency_ms;
+        } else {
+            self.smoothed_latency_ms = self
+                .smoothed_latency_ms
+                .saturating_mul(3)
+                .saturating_add(latency_ms)
+                / 4;
+        }
+        self.request_timeout_ms = self
+            .smoothed_latency_ms
+            .saturating_mul(6)
+            .saturating_add(2_000)
+            .clamp(MIN_REQUEST_TIMEOUT_MS, MAX_REQUEST_TIMEOUT_MS);
+        self.poll_interval_ms = if self.success_streak >= 4 {
+            FAST_POLL_INTERVAL_MS
+        } else {
+            RECOVERY_POLL_INTERVAL_MS
+        };
+        if self.poll_interval_ms <= FAST_POLL_INTERVAL_MS
+            && self.smoothed_latency_ms <= 800
+            && self.success_streak >= self.ramp_threshold()
+            && let Some(next) = self.next_page_limit(self.page_limit)
+        {
+            self.page_limit = next;
+            self.success_streak = 0;
+        }
+    }
+
+    /// Record a failed/timed-out RoomHistory exchange and back off safely.
+    pub fn on_failure(&mut self) {
+        if self.forced_slow {
+            self.failure_count = self.failure_count.saturating_add(1);
+            return;
+        }
+        self.failure_count = self.failure_count.saturating_add(1);
+        self.success_streak = 0;
+        if self.page_limit > 1 {
+            self.max_page_limit = match self.page_limit {
+                2 => 1,
+                4 => 2,
+                8 => 4,
+                _ => 1,
+            };
+        }
+        self.page_limit = 1;
+        self.poll_interval_ms = SLOW_POLL_INTERVAL_MS;
+        self.request_timeout_ms = self
+            .request_timeout_ms
+            .saturating_mul(3)
+            .saturating_div(2)
+            .clamp(MIN_REQUEST_TIMEOUT_MS, MAX_REQUEST_TIMEOUT_MS);
+    }
+}
 
 type HistorySignature = ([u8; 32], u64, usize);
 
@@ -76,22 +260,6 @@ fn bootstrap_verbose() -> bool {
 /// Enable conservative polling cadence for extremely lossy links.
 pub fn set_bootstrap_slow(enabled: bool) {
     SLOW_MODE.store(enabled, Ordering::Relaxed);
-}
-
-fn active_poll_interval() -> Duration {
-    if SLOW_MODE.load(Ordering::Relaxed) {
-        Duration::from_millis(1500)
-    } else {
-        ACTIVE_POLL_INTERVAL
-    }
-}
-
-fn background_poll_interval() -> Duration {
-    if SLOW_MODE.load(Ordering::Relaxed) {
-        Duration::from_millis(1500)
-    } else {
-        BACKGROUND_POLL_INTERVAL
-    }
 }
 
 fn configured_proxies() -> Vec<ProxyEndpoint> {
@@ -144,6 +312,7 @@ pub enum BootstrapCommand {
     Subscribe { stream_id: [u8; 32] },
     SendMessage { stream_id: [u8; 32], text: String },
     FetchProfile { public_key: [u8; 32] },
+    ReloadIdentity { initial_stream: [u8; 32] },
 }
 
 /// Events sent from the bootstrap network worker back to the GPUI view.
@@ -197,6 +366,7 @@ struct Worker {
     last_connect_attempt: Instant,
     connect_cursor: usize,
     advance_connect_cursor: bool,
+    tuner: PathTuner,
 }
 
 impl Worker {
@@ -285,11 +455,24 @@ impl Worker {
             "[{label}] verifying identity via RoomHistory (stream {})",
             crate::api::encode_hex(&stream)
         ));
-        let history = client.room_history(&stream, 1)?;
+        let history_result = client.room_history(&stream, 1);
+        let history_elapsed = history_started.elapsed().as_millis() as u64;
+        let history = match history_result {
+            Ok(history) => {
+                let bytes: usize = history.iter().map(|record| record.bytes.len()).sum();
+                self.tuner.on_success(history_elapsed, bytes);
+                history
+            }
+            Err(error) => {
+                self.tuner.on_failure();
+                return Err(error);
+            }
+        };
         self.log(format!(
-            "[{label}] identity RoomHistory returned {} records ({} ms)",
+            "[{label}] identity RoomHistory returned {} records ({} ms, {})",
             history.len(),
-            history_started.elapsed().as_millis()
+            history_elapsed,
+            self.tuner.parameters()
         ));
         let accepted = history.iter().any(|record| record.eid == identity_eid);
         let profile = WireProfile::from_state(&self.state);
@@ -366,9 +549,13 @@ impl Worker {
                     continue;
                 }
             };
+            if let Err(error) = client.set_io_timeout(self.tuner.request_timeout()) {
+                self.log(format!("{label} adaptive timeout setup failed: {error}"));
+            }
             self.log(format!(
-                "{label} Noise handshake completed in {} ms",
-                started.elapsed().as_millis()
+                "{label} Noise handshake completed in {} ms ({})",
+                started.elapsed().as_millis(),
+                self.tuner.parameters()
             ));
             let peer = match self.bootstrap_session(&mut client) {
                 Ok(peer) => peer,
@@ -395,8 +582,9 @@ impl Worker {
                         poll_started.elapsed().as_millis()
                     ));
                     let now = Instant::now();
+                    let poll_interval = self.tuner.poll_interval();
                     self.last_active_poll = now;
-                    self.last_background_poll = now - background_poll_interval();
+                    self.last_background_poll = now - poll_interval;
                     self.last_connect_attempt = now;
                     self.status(
                         "Online",
@@ -444,29 +632,53 @@ impl Worker {
             .as_ref()
             .map(|client| client.transport_label())
             .unwrap_or("none");
-        let page_size = 1u16;
         self.log(format!(
-            "[{purpose}] RoomHistory paged request stream={stream_hex} total_limit={limit} page_limit={page_size} transport={transport}"
+            "[{purpose}] RoomHistory adaptive request stream={stream_hex} total_limit={limit} transport={transport} {}",
+            self.tuner.parameters()
         ));
         let mut records = Vec::new();
         let mut seen = BTreeSet::new();
         let mut cursor: Option<u64> = None;
         let mut pages = 0usize;
-        while pages < usize::from(limit) {
-            let page = {
+        while pages < usize::from(limit) && records.len() < usize::from(limit) {
+            let remaining = limit.saturating_sub(records.len() as u16).max(1);
+            let page_size = self.tuner.page_limit().min(remaining).max(1);
+            let request_started = Instant::now();
+            let page_result = {
                 let Some(client) = self.client.as_mut() else {
                     return Err("not connected".to_owned());
                 };
-                match client.room_history_before(stream_id, page_size, cursor) {
-                    Ok(page) => page,
-                    Err(error) => {
-                        self.log(format!(
-                            "[{purpose}] RoomHistory page {} failed stream={stream_hex} after {} ms: {error}",
-                            pages + 1,
-                            started.elapsed().as_millis()
-                        ));
-                        return Err(error);
-                    }
+                if let Err(error) = client.set_io_timeout(self.tuner.request_timeout()) {
+                    self.log(format!(
+                        "[{purpose}] adaptive timeout update failed stream={stream_hex}: {error}"
+                    ));
+                }
+                client.room_history_before(stream_id, page_size, cursor)
+            };
+            let page = match page_result {
+                Ok(page) => {
+                    let elapsed = request_started.elapsed().as_millis() as u64;
+                    let bytes: usize = page.iter().map(|record| record.bytes.len()).sum();
+                    self.tuner.on_success(elapsed, bytes);
+                    self.log(format!(
+                        "[{purpose}] adaptive page {} stream={stream_hex} limit={page_size} records={} bytes={} elapsed={}ms {}",
+                        pages + 1,
+                        page.len(),
+                        bytes,
+                        elapsed,
+                        self.tuner.parameters()
+                    ));
+                    page
+                }
+                Err(error) => {
+                    self.tuner.on_failure();
+                    self.log(format!(
+                        "[{purpose}] adaptive page {} failed stream={stream_hex} limit={page_size} after {} ms: {error}; backoff {}",
+                        pages + 1,
+                        started.elapsed().as_millis(),
+                        self.tuner.parameters()
+                    ));
+                    return Err(error);
                 }
             };
             pages += 1;
@@ -517,8 +729,9 @@ impl Worker {
         }
         messages.sort_by_key(|message| (message.timestamp_ms, message.eid));
         self.log(format!(
-            "[{purpose}] RoomHistory paged response stream={stream_hex} records={record_count} pages={pages} bytes={byte_count} elapsed={} ms",
-            started.elapsed().as_millis()
+            "[{purpose}] RoomHistory adaptive response stream={stream_hex} records={record_count} pages={pages} bytes={byte_count} elapsed={} ms {}",
+            started.elapsed().as_millis(),
+            self.tuner.parameters()
         ));
         Ok((messages, eids))
     }
@@ -547,11 +760,38 @@ impl Worker {
             return Ok(());
         }
         let stream = statement_stream_id(public_key, TYPE_IDENTITY);
-        let records = {
+        let started = Instant::now();
+        let result = {
             let Some(client) = self.client.as_mut() else {
                 return Err("not connected".to_owned());
             };
-            client.room_history(&stream, 1)?
+            let _ = client.set_io_timeout(self.tuner.request_timeout());
+            client.room_history(&stream, 1)
+        };
+        let records = match result {
+            Ok(records) => {
+                let elapsed = started.elapsed().as_millis() as u64;
+                let bytes: usize = records.iter().map(|record| record.bytes.len()).sum();
+                self.tuner.on_success(elapsed, bytes);
+                self.log(format!(
+                    "[profile] RoomHistory stream={} records={} elapsed={}ms {}",
+                    crate::api::encode_hex(&stream),
+                    records.len(),
+                    elapsed,
+                    self.tuner.parameters()
+                ));
+                records
+            }
+            Err(error) => {
+                self.tuner.on_failure();
+                self.log(format!(
+                    "[profile] RoomHistory failed stream={} after {}ms: {error}; {}",
+                    crate::api::encode_hex(&stream),
+                    started.elapsed().as_millis(),
+                    self.tuner.parameters()
+                ));
+                return Err(error);
+            }
         };
         self.profile_attempts.insert(public_key, Instant::now());
         for record in records.into_iter().rev() {
@@ -680,6 +920,7 @@ impl Worker {
                 self.error("not connected");
                 return;
             };
+            let _ = client.set_io_timeout(self.tuner.request_timeout());
             client.send_envelope(&envelope)
         };
         if let Err(error) = send_result {
@@ -759,7 +1000,7 @@ impl Worker {
             BootstrapCommand::Subscribe { stream_id } => {
                 let newly_added = self.streams.insert(stream_id);
                 if newly_added && self.client.is_some() {
-                    self.last_background_poll = Instant::now() - BACKGROUND_POLL_INTERVAL;
+                    self.last_background_poll = Instant::now() - self.tuner.poll_interval();
                 }
             }
             BootstrapCommand::SendMessage { stream_id, text } => {
@@ -772,6 +1013,41 @@ impl Worker {
                 }
                 if let Err(error) = self.fetch_profile(public_key) {
                     self.connection_lost(error);
+                }
+            }
+            BootstrapCommand::ReloadIdentity { initial_stream } => {
+                match BootstrapState::load_or_create() {
+                    Ok(state) => {
+                        self.state = state;
+                        if self.client.take().is_some() {
+                            self.advance_connect_cursor = true;
+                        }
+                        self.pending_profiles.clear();
+                        self.active_stream = initial_stream;
+                        self.streams = BOOTSTRAP_CHANNELS
+                            .iter()
+                            .map(|channel| channel.room_id)
+                            .collect::<BTreeSet<_>>();
+                        self.streams.insert(initial_stream);
+                        self.background_cursor = 0;
+                        self.history_signatures.clear();
+                        self.latest_eids.clear();
+                        self.seen_streams.clear();
+                        self.profiles.clear();
+                        self.profile_attempts.clear();
+                        self.advance_connect_cursor = false;
+                        self.connect_cursor = 0;
+                        let now = Instant::now();
+                        self.last_active_poll = now;
+                        self.last_background_poll = now;
+                        self.last_connect_attempt = now - RECONNECT_RETRY_INTERVAL;
+                        self.status(
+                            "Connecting",
+                            format!("Switched to identity {}", self.state.handle),
+                        );
+                        self.tick();
+                    }
+                    Err(error) => self.error(format!("switch identity failed: {error}")),
                 }
             }
         }
@@ -790,7 +1066,8 @@ impl Worker {
             return;
         }
 
-        if now.duration_since(self.last_active_poll) >= active_poll_interval() {
+        let poll_interval = self.tuner.poll_interval();
+        if now.duration_since(self.last_active_poll) >= poll_interval {
             self.last_active_poll = now;
             let stream_id = self.active_stream;
             if let Err(error) =
@@ -801,7 +1078,7 @@ impl Worker {
             }
         }
 
-        if now.duration_since(self.last_background_poll) >= background_poll_interval() {
+        if now.duration_since(self.last_background_poll) >= poll_interval {
             self.last_background_poll = now;
             let streams = self.streams.iter().copied().collect::<Vec<_>>();
             if streams.len() > 1 {
@@ -874,6 +1151,9 @@ pub fn spawn_bootstrap_worker(
                     state.handle
                 );
             }
+            let forced_slow = SLOW_MODE.load(Ordering::Relaxed);
+            let tuner = PathTuner::new(forced_slow);
+            let poll_interval = tuner.poll_interval();
             let mut worker = Worker {
                 state,
                 events: event_tx,
@@ -887,11 +1167,12 @@ pub fn spawn_bootstrap_worker(
                 profiles: BTreeMap::new(),
                 profile_attempts: BTreeMap::new(),
                 pending_profiles: VecDeque::new(),
-                last_active_poll: Instant::now() - active_poll_interval(),
-                last_background_poll: Instant::now() - background_poll_interval(),
+                last_active_poll: Instant::now() - poll_interval,
+                last_background_poll: Instant::now() - poll_interval,
                 last_connect_attempt: Instant::now() - RECONNECT_RETRY_INTERVAL,
                 connect_cursor: 0,
                 advance_connect_cursor: false,
+                tuner,
             };
             worker.streams.insert(initial_stream);
             worker.tick();

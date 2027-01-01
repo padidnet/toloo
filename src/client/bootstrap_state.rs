@@ -9,7 +9,18 @@ use crate::api::{decode_hex, encode_hex};
 use crate::client::identity::ClientIdentity;
 
 const STATE_FILE: &str = "bootstrap_identity.txt";
+const IDENTITIES_DIR: &str = "identities";
 const PREFS_FILE: &str = "bootstrap_prefs.txt";
+
+/// Summary of one locally stored bootstrap identity for the user switcher.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentitySummary {
+    pub public_key: [u8; 32],
+    pub public_key_hex: String,
+    pub handle: String,
+    pub device_id: u64,
+    pub active: bool,
+}
 
 /// Persistent client bootstrap state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,21 +52,93 @@ impl BootstrapState {
     pub fn create_with_seed(seed: [u8; 32]) -> Result<Self, String> {
         let state = fresh_state_with_seed(seed)?;
         write_state(&state)?;
+        register_profile(&state)?;
         Ok(state)
     }
 
     /// Load the persisted bootstrap identity or create a fresh one.
     pub fn load_or_create() -> Result<Self, String> {
         if let Some(state) = Self::load() {
+            let _ = register_profile(&state);
             return Ok(state);
         }
         let state = fresh_state_with_seed(random_seed()?)?;
+        write_state(&state)?;
+        register_profile(&state)?;
+        Ok(state)
+    }
+
+    /// Create a fresh local identity, preserve previously stored identities,
+    /// and make the new one active.
+    pub fn create_new() -> Result<Self, String> {
+        let state = fresh_state_with_seed(random_seed()?)?;
+        write_state(&state)?;
+        register_profile(&state)?;
+        Ok(state)
+    }
+
+    /// List all locally stored identities with the active one flagged.
+    pub fn list_identities() -> Result<Vec<IdentitySummary>, String> {
+        let active = Self::load();
+        let active_key = active.as_ref().map(|state| state.identity().public_key);
+        let mut states: BTreeMap<[u8; 32], BootstrapState> = BTreeMap::new();
+        let dir = identities_dir()?;
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("txt") {
+                    continue;
+                }
+                let Ok(text) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Some(state) = parse_state(&text) else {
+                    continue;
+                };
+                states.insert(state.identity().public_key, state);
+            }
+        }
+        if let Some(state) = active {
+            states.insert(state.identity().public_key, state);
+        }
+        let mut list = states
+            .into_values()
+            .map(|state| {
+                let public_key = state.identity().public_key;
+                IdentitySummary {
+                    public_key,
+                    public_key_hex: encode_hex(&public_key),
+                    handle: state.handle,
+                    device_id: state.device_id,
+                    active: active_key == Some(public_key),
+                }
+            })
+            .collect::<Vec<_>>();
+        list.sort_by(|left, right| {
+            right
+                .active
+                .cmp(&left.active)
+                .then_with(|| left.handle.cmp(&right.handle))
+        });
+        Ok(list)
+    }
+
+    /// Activate a previously stored identity.
+    pub fn switch_identity(public_key: [u8; 32]) -> Result<Self, String> {
+        let path = identities_dir()?.join(format!("{}.txt", encode_hex(&public_key)));
+        let text = fs::read_to_string(&path)
+            .map_err(|error| format!("identity file {} is missing: {error}", path.display()))?;
+        let state = parse_state(&text)
+            .ok_or_else(|| format!("stored identity {} is invalid", path.display()))?;
+        if state.identity().public_key != public_key {
+            return Err("stored identity file does not match its public key".to_owned());
+        }
         write_state(&state)?;
         Ok(state)
     }
 }
 
-fn state_dir() -> Result<PathBuf, String> {
+pub fn state_dir() -> Result<PathBuf, String> {
     if let Ok(dir) = std::env::var("TOLOO_BOOTSTRAP_STATE_DIR")
         && !dir.trim().is_empty()
     {
@@ -77,6 +160,18 @@ fn state_dir() -> Result<PathBuf, String> {
 
 fn state_path() -> Result<PathBuf, String> {
     Ok(state_dir()?.join(STATE_FILE))
+}
+
+fn identities_dir() -> Result<PathBuf, String> {
+    Ok(state_dir()?.join(IDENTITIES_DIR))
+}
+
+fn register_profile(state: &BootstrapState) -> Result<(), String> {
+    let dir = identities_dir()?;
+    fs::create_dir_all(&dir).map_err(|error| format!("cannot create identities dir: {error}"))?;
+    let path = dir.join(format!("{}.txt", state.public_key_hex()));
+    fs::write(&path, encode_state(state))
+        .map_err(|error| format!("cannot write identity {}: {error}", path.display()))
 }
 
 /// Persisted bootstrap UI preferences (last selected thread per room).

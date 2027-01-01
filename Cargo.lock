@@ -8174,7 +8174,7 @@ dependencies = [
 
 [[package]]
 name = "toloo"
-version = "0.6.3"
+version = "0.7.0"
 dependencies = [
  "android-activity",
  "android_logger",
@@ -8187,6 +8187,7 @@ dependencies = [
  "gpui-kit",
  "gpui-mobile",
  "image",
+ "jni",
  "js-sys",
  "libc",
  "log",
